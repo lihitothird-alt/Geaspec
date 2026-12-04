@@ -60,7 +60,28 @@ class SmtpMailer(Mailer):
             return False
 
 
+class StagingMailer(Mailer):
+    """テスト環境用: SMTP の設定があっても外部には送らず、ログと sent にだけ残す。"""
+
+    enabled = False
+
+    def __init__(self, app_env: str = "staging") -> None:
+        super().__init__()
+        self.app_env = app_env
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        self.sent.append((to, subject, body))
+        log.info("[%s] 外部メール送信を抑止しました to=%s subject=%s", self.app_env, to, subject)
+
+
 def build_mailer(settings: Settings) -> Mailer:
+    if settings.is_staging:
+        if settings.smtp_user or settings.smtp_password:
+            log.warning(
+                "APP_ENV=%s のため SMTP 設定があっても外部メールは送りません",
+                settings.app_env,
+            )
+        return StagingMailer(settings.app_env)
     if settings.smtp_user and settings.smtp_password:
         return SmtpMailer(settings)
     return Mailer()

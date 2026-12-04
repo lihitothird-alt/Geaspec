@@ -191,6 +191,19 @@ class PayPalPayments:
 
 
 def build_payments(settings: Settings) -> dict[str, PaymentGateway]:
+    if settings.is_staging:
+        if settings.stripe_secret_key.startswith("sk_live_"):
+            raise RuntimeError("APP_ENV=staging で本番用 Stripe 秘密鍵 (sk_live_) は使用できません")
+        if settings.paypal_env == "live" and (settings.paypal_client_id or settings.paypal_client_secret):
+            raise RuntimeError("APP_ENV=staging で本番用 PayPal (PAYPAL_ENV=live) は使用できません")
+        non_fake = [name for name in settings.payment_providers if name != "fake"]
+        if non_fake:
+            log.warning(
+                "APP_ENV=%s のため決済手段 %s を無効にし、fake のみを有効にします",
+                settings.app_env,
+                ",".join(non_fake),
+            )
+        return {"fake": FakePayments()}
     gateways: dict[str, PaymentGateway] = {}
     for name in settings.payment_providers:
         if name == "stripe":

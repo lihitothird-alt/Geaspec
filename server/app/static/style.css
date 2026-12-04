@@ -1892,3 +1892,34 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
 .badge.pending { background: color-mix(in srgb, var(--link) 12%, var(--surface)); color: var(--link); border-color: color-mix(in srgb, var(--link) 35%, transparent); }
 .vr-hero-copy .soon-note { justify-content: center; }
 .tester-link { margin: 12px 0 0; font-size: .92rem; color: var(--text-muted); }
+
+/* テスト環境（staging）の帯: 本番と取り違えないよう、どのテーマ・画面幅でも最上部に目立つ色で固定 */
+.staging-bar {
+  position: sticky;
+  top: 0;
+  z-index: 200;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  margin: 0;
+  padding: 8px 16px;
+  background: #b91c1c;
+  color: #ffffff;
+  border-bottom: 2px solid #7f1d1d;
+  font-size: .85rem;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+}
+.staging-bar .staging-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef08a;
+  color: #7f1d1d;
+  font-size: .78rem;
+  font-weight: 800;
+  letter-spacing: .04em;
+}

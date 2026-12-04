@@ -4,5 +4,9 @@ __pycache__/
 *.reg
 *.db
 .env
+.env.staging
+.env.local
+.env.*.local
+staging_data/
 .pytest_cache/
 media/

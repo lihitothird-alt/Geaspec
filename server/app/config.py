@@ -14,6 +14,9 @@ def _split(value: str | None) -> frozenset[str]:
 
 @dataclass(frozen=True)
 class Settings:
+    # 動作環境: "production" (本番) / "staging" (テスト環境)。本番以外では「テスト環境」の帯を出し、外部通知を止める
+    app_env: str = "production"
+    staging_banner_label: str = ""
     service_name: str = "Geaspec"
     base_url: str = "http://localhost:8000"
     # Geaspec VR を別の住所 (例: https://vr.geaspec.com) で見せる。空なら同じ住所の /vrchat などで見せる
@@ -66,6 +69,11 @@ class Settings:
     smtp_password: str = ""
     mail_from: str = ""
 
+    @property
+    def is_staging(self) -> bool:
+        """本番以外の環境 (staging / test など) か。"""
+        return self.app_env.strip().lower() not in ("", "production", "prod")
+
     @classmethod
     def from_env(cls) -> "Settings":
         secret = os.environ.get("SECRET_KEY", "")
@@ -73,7 +81,10 @@ class Settings:
             warnings.warn("SECRET_KEY が未設定です。再起動するとログインが切れます (開発用のみ)")
             secret = secrets.token_hex(32)
         base_url = os.environ.get("BASE_URL", cls.base_url).rstrip("/")
+        app_env = (os.environ.get("APP_ENV", cls.app_env).strip().lower() or cls.app_env)
         return cls(
+            app_env=app_env,
+            staging_banner_label=os.environ.get("STAGING_BANNER_LABEL", "").strip(),
             service_name=os.environ.get("SERVICE_NAME", cls.service_name),
             base_url=base_url,
             vr_base_url=os.environ.get("VR_BASE_URL", "").rstrip("/"),

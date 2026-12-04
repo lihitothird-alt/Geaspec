@@ -1,0 +1,24 @@
+# Geaspec テスト環境（2 つ目の systemd サービス）の設定例
+# 本番サービス (geaspec-site.service, port 8000, ~/GeaspecSite) とは完全に分離しています。
+# 通常は server/deploy/setup-staging-linux.sh が自動生成します。
+#
+# 配置先: /etc/systemd/system/geaspec-staging.service
+# 環境ファイル: /home/<USER>/GeaspecSite-staging/.env.staging (chmod 600)
+
+[Unit]
+Description=Geaspec staging booking site (APP_ENV=staging, no Discord bot / no external mail)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=YOUR_LINUX_USER
+WorkingDirectory=/opt/geaspec-staging/src/server
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/home/YOUR_LINUX_USER/GeaspecSite-staging/.env.staging
+ExecStart=/opt/geaspec-staging/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1
+StandardInput=null
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
