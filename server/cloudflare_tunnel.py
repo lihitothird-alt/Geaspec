@@ -62,7 +62,8 @@ def tunnel_id(data: Path) -> str:
         return ""
 
 
-def ensure_tunnel(exe: Path, data: Path, domain: str, run: Runner = subprocess.run) -> bool:
+def ensure_tunnel(exe: Path, data: Path, domain: str, run: Runner = subprocess.run,
+                  tunnel_name: str = TUNNEL_NAME) -> bool:
     """トンネルを用意して、ドメインをこのトンネルにつなぐ。はじめてのときだけブラウザでの許可がいる。"""
     d = tunnel_dir(data)
     d.mkdir(parents=True, exist_ok=True)
@@ -80,14 +81,14 @@ def ensure_tunnel(exe: Path, data: Path, domain: str, run: Runner = subprocess.r
     base = [str(exe), "tunnel", "--origincert", str(cert)]
     if not cred.exists():
         # 前に同じ名前のトンネルを作っていて鍵がないときは、消して作り直す (鍵は作ったときにしか受け取れない)
-        result = run(base + ["create", "--credentials-file", str(cred), TUNNEL_NAME], check=False)
+        result = run(base + ["create", "--credentials-file", str(cred), tunnel_name], check=False)
         if result.returncode != 0 or not cred.exists():
-            run(base + ["delete", "-f", TUNNEL_NAME], check=False)
-            run(base + ["create", "--credentials-file", str(cred), TUNNEL_NAME], check=False)
+            run(base + ["delete", "-f", tunnel_name], check=False)
+            run(base + ["create", "--credentials-file", str(cred), tunnel_name], check=False)
         if not cred.exists():
             print("Cloudflare のトンネルを作れませんでした。この画面の写真を運営（開発）に送ってください。")
             return False
-    result = run(base + ["route", "dns", "--overwrite-dns", tunnel_id(data) or TUNNEL_NAME, domain], check=False)
+    result = run(base + ["route", "dns", "--overwrite-dns", tunnel_id(data) or tunnel_name, domain], check=False)
     if result.returncode != 0:
         print(f"「{domain}」をトンネルにつなげませんでした。Cloudflare でこのドメインを使っているか確かめてください。")
         return False

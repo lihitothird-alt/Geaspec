@@ -95,6 +95,12 @@ class TailscaleVpn:
 
 def build_vpn(settings: Settings) -> VpnProvider:
     if settings.vpn_mode == "tailscale":
+        if settings.is_staging:
+            log.warning(
+                "APP_ENV=%s のため Tailscale VPN API への外部アクセスを無効にし、ManualVpn を使います",
+                settings.app_env,
+            )
+            return ManualVpn()
         return TailscaleVpn(settings.tailscale_api_key, settings.tailscale_tailnet)
     if settings.vpn_mode == "manual":
         return ManualVpn()

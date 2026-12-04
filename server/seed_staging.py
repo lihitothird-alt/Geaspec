@@ -1,0 +1,480 @@
+"""テスト環境（staging）のデータを 1 コマンドで初期化・再投入するスクリプト。
+
+使い方:
+    python server/seed_staging.py
+    python server/seed_staging.py --env-file .env.staging
+
+安全装置:
+    - APP_ENV=production が指定されているときは実行を拒否します。
+    - 本番用の既定パス (~/GeaspecSite/geaspec.db など) は上書きしません。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import os
+import shutil
+import struct
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+SERVER_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SERVER_DIR.parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from app import clock  # noqa: E402
+from app.backup import sqlite_path  # noqa: E402
+from app.config import Settings  # noqa: E402
+from app.db import Base, add_missing_columns, make_engine, make_sessionmaker  # noqa: E402
+from app.models import Booking, BookingStatus, Host, Slot, User  # noqa: E402
+from app.security import hash_password, hash_token  # noqa: E402
+from app.tester_store import TesterStore  # noqa: E402
+
+# テスト環境専用の固定アカウント・トークン（本番では絶対に使わない値）
+STAGING_ADMIN_EMAIL = "admin@staging.geaspec.local"
+STAGING_ADMIN_PASSWORD = "staging-admin-pass"
+STAGING_USER_PASSWORD = "staging-pass-123"
+
+STAGING_USERS = (
+    {
+        "role": "admin",
+        "email": STAGING_ADMIN_EMAIL,
+        "password": STAGING_ADMIN_PASSWORD,
+        "meta_username": "staging_admin",
+        "nickname": "運営テスト",
+    },
+    {
+        "role": "lender",
+        "email": "lender1@staging.geaspec.local",
+        "password": STAGING_USER_PASSWORD,
+        "meta_username": "staging_lender1",
+        "nickname": "テスト貸し手A",
+    },
+    {
+        "role": "lender",
+        "email": "lender2@staging.geaspec.local",
+        "password": STAGING_USER_PASSWORD,
+        "meta_username": "staging_lender2",
+        "nickname": "テスト貸し手B",
+    },
+    {
+        "role": "borrower",
+        "email": "borrower1@staging.geaspec.local",
+        "password": STAGING_USER_PASSWORD,
+        "meta_username": "staging_borrower1",
+        "nickname": "テスト借り手1",
+    },
+    {
+        "role": "borrower",
+        "email": "borrower2@staging.geaspec.local",
+        "password": STAGING_USER_PASSWORD,
+        "meta_username": "staging_borrower2",
+        "nickname": "テスト借り手2",
+    },
+)
+
+STAGING_HOST_TOKENS = {
+    "pc1": "pcvr_staging_host_1",
+    "pc2": "pcvr_staging_host_2",
+    "pc3": "pcvr_staging_host_3",
+}
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    """シンプルな .env ファイルを読み込む（標準ライブラリのみ）。"""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    return values
+
+
+def make_tiny_png(rgb: tuple[int, int, int] = (46, 160, 120), size: int = 8) -> bytes:
+    """標準ライブラリだけで有効な極小 PNG 画像を作る（サンプル写真 zip 用）。"""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    row = b"\x00" + bytes(rgb) * size
+    raw = row * size
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def make_sample_screenshots_zip(count: int = 2) -> bytes:
+    """VRChat スクリーンショット風の小さな偽 zip を作る。"""
+    palette = ((46, 160, 120), (70, 140, 205), (210, 130, 60))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i in range(max(1, count)):
+            zf.writestr(f"VRChat_staging_{i + 1:02d}.png", make_tiny_png(palette[i % len(palette)]))
+    return buf.getvalue()
+
+
+def _looks_like_production_db(db_file: Path) -> bool:
+    """本番の既定ディレクトリ (~/GeaspecSite や %LocalAppData%/GeaspecSite) の DB なら True。"""
+    resolved = db_file.resolve()
+    candidates = [Path.home() / "GeaspecSite"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "GeaspecSite")
+    for prod_dir in candidates:
+        try:
+            prod_resolved = prod_dir.resolve()
+        except OSError:
+            continue
+        if resolved == prod_resolved / "geaspec.db" or prod_resolved in resolved.parents:
+            return True
+    return False
+
+
+def _remove_sqlite_files(db_file: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = Path(f"{db_file}{suffix}")
+        target.unlink(missing_ok=True)
+
+
+def reset_and_seed(
+    settings: Settings,
+    *,
+    now: dt.datetime | None = None,
+) -> dict:
+    """テスト環境の DB・メディア・テスター DB を初期化し、サンプルデータを投入する。"""
+    if not settings.is_staging:
+        raise RuntimeError(
+            f"APP_ENV={settings.app_env!r} ではテストデータ初期化を実行できません（APP_ENV=staging にしてください）"
+        )
+
+    db_file = sqlite_path(settings.database_url)
+    if db_file is not None:
+        if _looks_like_production_db(db_file):
+            raise RuntimeError(f"本番用パスとみられる DB ({db_file}) は初期化できません")
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        _remove_sqlite_files(db_file)
+        shutil.rmtree(db_file.parent / "backups", ignore_errors=True)
+
+    media_root = Path(settings.media_dir)
+    shots_dir = media_root / "screenshots"
+    shutil.rmtree(shots_dir, ignore_errors=True)
+    shots_dir.mkdir(parents=True, exist_ok=True)
+
+    if settings.tester_db:
+        tester_path = Path(settings.tester_db)
+        tester_path.parent.mkdir(parents=True, exist_ok=True)
+        _remove_sqlite_files(tester_path)
+        shutil.rmtree(tester_path.parent / "tester_screenshots", ignore_errors=True)
+        store = TesterStore(str(tester_path))
+        store.close()
+
+    engine = make_engine(settings.database_url)
+    Base.metadata.create_all(engine)
+    add_missing_columns(engine)
+    Session = make_sessionmaker(engine)
+
+    cur = now or clock.utcnow()
+    cur = cur.replace(microsecond=0)
+    hour_floor = cur.replace(minute=0, second=0, microsecond=0)
+
+    try:
+        with Session() as db:
+            users: dict[str, User] = {}
+            for spec in STAGING_USERS:
+                user = User(
+                    email=spec["email"],
+                    password_hash=hash_password(spec["password"]),
+                    meta_username=spec["meta_username"],
+                    nickname=spec["nickname"],
+                    email_verified=True,
+                )
+                db.add(user)
+                users[spec["email"]] = user
+            db.flush()
+
+            lender1 = users["lender1@staging.geaspec.local"]
+            lender2 = users["lender2@staging.geaspec.local"]
+            borrower1 = users["borrower1@staging.geaspec.local"]
+            borrower2 = users["borrower2@staging.geaspec.local"]
+
+            pc1 = Host(
+                name="テストPC-1 (RTX 4070)",
+                token_hash=hash_token(STAGING_HOST_TOKENS["pc1"]),
+                vpn_address="100.64.0.101",
+                vpn_borrower_tag="tag:staging-pc1",
+                active=True,
+                pending=False,
+                owner_id=lender1.id,
+                machine_id="staging-machine-pc1",
+                last_seen_at=cur,
+                specs=json.dumps(
+                    {"gpu": "NVIDIA GeForce RTX 4070", "vram_gb": 12, "cpu": "AMD Ryzen 7 7700", "ram_gb": 32},
+                    ensure_ascii=False,
+                ),
+            )
+            pc2 = Host(
+                name="テストPC-2 (RTX 4090 / オフライン)",
+                token_hash=hash_token(STAGING_HOST_TOKENS["pc2"]),
+                vpn_address="100.64.0.102",
+                vpn_borrower_tag="tag:staging-pc2",
+                active=True,
+                pending=False,
+                owner_id=lender2.id,
+                machine_id="staging-machine-pc2",
+                last_seen_at=None,
+                specs=json.dumps(
+                    {"gpu": "NVIDIA GeForce RTX 4090", "vram_gb": 24, "cpu": "Intel Core i9-14900K", "ram_gb": 64},
+                    ensure_ascii=False,
+                ),
+            )
+            pc3 = Host(
+                name="テストPC-3 (承認待ち)",
+                token_hash=hash_token(STAGING_HOST_TOKENS["pc3"]),
+                vpn_address="",
+                vpn_borrower_tag="",
+                active=False,
+                pending=True,
+                owner_id=lender2.id,
+                machine_id="staging-machine-pc3",
+                last_seen_at=None,
+                specs=json.dumps(
+                    {"gpu": "NVIDIA GeForce RTX 4060 Ti", "vram_gb": 16, "cpu": "Intel Core i5-14600K", "ram_gb": 32},
+                    ensure_ascii=False,
+                ),
+            )
+            db.add_all([pc1, pc2, pc3])
+            db.flush()
+
+            # 1) 過去の完了済み予約（スクリーンショット zip 付き）
+            past_slot = Slot(
+                host=pc1,
+                start_at=hour_floor - dt.timedelta(hours=2),
+                end_at=hour_floor - dt.timedelta(hours=1),
+                price_yen=500,
+            )
+            db.add(past_slot)
+            db.flush()
+
+            sample_zip_rel = f"screenshots/staging-sample-past.zip"
+            (media_root / sample_zip_rel).write_bytes(make_sample_screenshots_zip(count=2))
+            past_report = {
+                "session_id": f"booking-sample-past",
+                "host": pc1.name,
+                "started_at": (past_slot.start_at).isoformat(timespec="seconds"),
+                "ended_at": (past_slot.play_end_at).isoformat(timespec="seconds"),
+                "planned_duration_min": 55.0,
+                "end_reason": "duration_elapsed",
+                "streamer": "vd",
+                "clean": True,
+                "errors": [],
+                "warnings": [],
+                "dry_run": True,
+                "simulated": True,
+            }
+            past_booking = Booking(
+                slot=past_slot,
+                user=borrower1,
+                status=BookingStatus.COMPLETED,
+                created_at=past_slot.start_at - dt.timedelta(minutes=30),
+                paid_at=past_slot.start_at - dt.timedelta(minutes=30),
+                started_at=past_slot.start_at,
+                finished_at=past_slot.play_end_at,
+                payment_provider="free",
+                amount_yen=0,
+                end_reason="duration_elapsed",
+                clean=True,
+                report_json=json.dumps(past_report, ensure_ascii=False),
+                screenshots_file=sample_zip_rel,
+                screenshots_count=2,
+                screenshots_expires_at=cur + dt.timedelta(days=settings.screenshot_days),
+            )
+            db.add(past_booking)
+
+            # 2) まもなく開始する予約（シミュレーター起動後すぐ拾えるように lead 時間内）
+            imminent_start = cur + dt.timedelta(minutes=2)
+            imminent_end = imminent_start + dt.timedelta(hours=1)
+            imminent_slot = Slot(host=pc1, start_at=imminent_start, end_at=imminent_end, price_yen=500)
+            db.add(imminent_slot)
+            db.flush()
+            imminent_booking = Booking(
+                slot=imminent_slot,
+                user=borrower1,
+                status=BookingStatus.CONFIRMED,
+                created_at=cur - dt.timedelta(minutes=10),
+                paid_at=cur - dt.timedelta(minutes=10),
+                payment_provider="free",
+                amount_yen=0,
+            )
+            db.add(imminent_booking)
+
+            # 3) PC-1 の今後の 1 時間枠（正時区切り）: うち 1 つは borrower2 の予約済み、残りは空き枠
+            first_future_hour = imminent_end.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
+            pc1_future_slots: list[Slot] = []
+            for offset in range(6):
+                s = first_future_hour + dt.timedelta(hours=offset)
+                slot = Slot(host=pc1, start_at=s, end_at=s + dt.timedelta(hours=1), price_yen=500)
+                db.add(slot)
+                pc1_future_slots.append(slot)
+            # 明日分も 4 枠
+            tomorrow_base = first_future_hour + dt.timedelta(days=1)
+            for offset in range(4):
+                s = tomorrow_base + dt.timedelta(hours=offset)
+                db.add(Slot(host=pc1, start_at=s, end_at=s + dt.timedelta(hours=1), price_yen=500))
+            db.flush()
+
+            future_booking = Booking(
+                slot=pc1_future_slots[1],
+                user=borrower2,
+                status=BookingStatus.CONFIRMED,
+                created_at=cur - dt.timedelta(minutes=5),
+                paid_at=cur - dt.timedelta(minutes=5),
+                payment_provider="free",
+                amount_yen=0,
+            )
+            db.add(future_booking)
+
+            # 4) PC-2（オフライン PC）の空き枠 4 つ
+            for offset in range(4):
+                s = first_future_hour + dt.timedelta(hours=offset)
+                db.add(Slot(host=pc2, start_at=s, end_at=s + dt.timedelta(hours=1), price_yen=700))
+
+            db.commit()
+
+            return {
+                "database_url": settings.database_url,
+                "media_dir": str(media_root),
+                "tester_db": settings.tester_db,
+                "users": [
+                    {
+                        "role": spec["role"],
+                        "email": spec["email"],
+                        "password": spec["password"],
+                        "meta_username": spec["meta_username"],
+                    }
+                    for spec in STAGING_USERS
+                ],
+                "hosts": [
+                    {"id": pc1.id, "name": pc1.name, "token": STAGING_HOST_TOKENS["pc1"], "state": "online"},
+                    {"id": pc2.id, "name": pc2.name, "token": STAGING_HOST_TOKENS["pc2"], "state": "offline"},
+                    {"id": pc3.id, "name": pc3.name, "token": STAGING_HOST_TOKENS["pc3"], "state": "pending"},
+                ],
+                "bookings": {
+                    "past_completed_id": past_booking.id,
+                    "imminent_confirmed_id": imminent_booking.id,
+                    "future_confirmed_id": future_booking.id,
+                },
+            }
+    finally:
+        engine.dispose()
+
+
+def resolve_staging_env(env_file: Path | None = None) -> dict[str, str]:
+    """テスト環境用の環境変数をまとめる（既存の環境変数が優先）。"""
+    staging_dir = SERVER_DIR / "staging_data"
+    defaults = {
+        "APP_ENV": "staging",
+        "BASE_URL": "http://localhost:8001",
+        "DATABASE_URL": f"sqlite:///{(staging_dir / 'geaspec.db').as_posix()}",
+        "MEDIA_DIR": str(staging_dir / "media"),
+        "TESTER_DB": str(staging_dir / "tester_bot.db"),
+        "ADMIN_EMAILS": STAGING_ADMIN_EMAIL,
+        "SECRET_KEY": "staging-local-seed-key",
+        "FREE_MODE": "1",
+        "SIMPLE_MODE": "1",
+        "PAYMENT_PROVIDERS": "fake",
+        "VPN_MODE": "manual",
+    }
+    candidates = [env_file] if env_file else [REPO_ROOT / ".env.staging", SERVER_DIR / ".env.staging"]
+    file_vals: dict[str, str] = {}
+    for path in candidates:
+        if path and path.is_file():
+            file_vals = load_env_file(path)
+            break
+    merged = {**defaults, **file_vals}
+    for key, value in os.environ.items():
+        if value != "":
+            merged[key] = value
+    # 相対パスは server/ 基準に統一し、リポジトリ直下から実行しても同じ場所を指すようにする
+    db_url = merged.get("DATABASE_URL", "")
+    if db_url.startswith("sqlite:///./"):
+        rel = db_url[len("sqlite:///./"):]
+        merged["DATABASE_URL"] = f"sqlite:///{(SERVER_DIR / rel).resolve().as_posix()}"
+    for key in ("MEDIA_DIR", "TESTER_DB"):
+        raw = merged.get(key, "")
+        if raw and not Path(raw).is_absolute():
+            merged[key] = str((SERVER_DIR / raw).resolve())
+    return merged
+
+
+def print_summary(result: dict) -> None:
+    print("=" * 64)
+    print(" Geaspec テスト環境データを初期化しました")
+    print("=" * 64)
+    print(f" DB:        {result['database_url']}")
+    print(f" Media:     {result['media_dir']}")
+    if result["tester_db"]:
+        print(f" Tester DB: {result['tester_db']}")
+    print()
+    print(" [テスト用アカウント]")
+    for u in result["users"]:
+        print(f"  - ({u['role']:8s}) {u['email']}  /  パスワード: {u['password']}  (Meta: {u['meta_username']})")
+    print()
+    print(" [テスト用 PC と Agent トークン]")
+    for h in result["hosts"]:
+        print(f"  - #{h['id']} {h['name']} [{h['state']}] -> トークン: {h['token']}")
+    print()
+    b = result["bookings"]
+    print(" [初期予約]")
+    print(f"  - 予約 #{b['imminent_confirmed_id']}: まもなく開始 (confirmed, PC-1, borrower1) ← シミュレーターですぐ拾えます")
+    print(f"  - 予約 #{b['future_confirmed_id']}: 今後の予約 (confirmed, PC-1, borrower2)")
+    print(f"  - 予約 #{b['past_completed_id']}: 終了済み + 写真 zip あり (completed, PC-1, borrower1)")
+    print("=" * 64)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Geaspec テスト環境データを初期化・再投入します。")
+    parser.add_argument("--env-file", type=Path, default=None, help="読み込む .env.staging ファイルのパス")
+    parser.add_argument("--json", action="store_true", help="結果を JSON で出力する")
+    args = parser.parse_args(argv)
+
+    env = resolve_staging_env(args.env_file)
+    old_env = dict(os.environ)
+    try:
+        os.environ.update(env)
+        settings = Settings.from_env()
+        result = reset_and_seed(settings)
+    except RuntimeError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print_summary(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

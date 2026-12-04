@@ -15,7 +15,7 @@
   {% else %}
   <meta name="robots" content="noindex, nofollow">
   {% endif %}
-  <title>{% block title %}{{ settings.service_name }} | みんなで使う、みんなのパソコン{% endblock %}</title>
+  <title>{% if settings.is_staging %}[{{ "TEST" if en else "テスト環境" }}] {% endif %}{% block title %}{{ settings.service_name }} | みんなで使う、みんなのパソコン{% endblock %}</title>
   <meta name="description" content="{% block description %}使っていない時間のパソコンを、必要な人と分け合う。AI・ゲーム開発・VR に使えるパソコンのシェアサービスです。{% endblock %}">
   <meta property="og:site_name" content="{{ settings.service_name }}">
   <meta property="og:type" content="website">
@@ -87,6 +87,16 @@
   {%- endmacro -%}
 
   <a class="skip" href="#main">本文へスキップ</a>
+  {% if settings.is_staging %}
+  <div class="staging-bar" role="status" data-env="{{ settings.app_env }}">
+    <span class="staging-badge">{{ settings.staging_banner_label or ("TEST ENVIRONMENT" if en else "テスト環境") }}</span>
+    {% if en %}
+    <span>This is not production ({{ settings.app_env }}). External emails and Discord notifications are disabled.</span>
+    {% else %}
+    <span>ここは本番ではありません（{{ settings.app_env }}）。メール・Discord などの外部通知は送られません。</span>
+    {% endif %}
+  </div>
+  {% endif %}
   {% if free_mode %}
   {% if en %}<p class="experiment-bar">{{ settings.service_name }} is in a <strong>free test</strong>. Everything is free while the test runs.</p>
   {% else %}<p class="experiment-bar">{{ settings.service_name }} は、いま<strong>{{ "コミュニティ限定の" if settings.invite_only or settings.site_password else "" }}実験段階</strong>です。実験のあいだ、利用はすべて無料です。<a href="/legal/terms" class="nowrap">実験について</a></p>{% endif %}

@@ -114,8 +114,8 @@ def create_app(
         return await call_next(request)
 
     def indexable(path: str) -> bool:
-        """検索エンジンに載せてよいページか (合言葉や招待制のときは、どこも載せない)。"""
-        return not (settings.site_password or settings.invite_only) and path in INDEXABLE_PATHS
+        """検索エンジンに載せてよいページか (テスト環境・合言葉・招待制のときは、どこも載せない)。"""
+        return not settings.is_staging and not (settings.site_password or settings.invite_only) and path in INDEXABLE_PATHS
 
     @app.middleware("http")
     async def private_site(request: Request, call_next):
@@ -224,6 +224,8 @@ def create_app(
     templates.env.globals["main_url"] = settings.base_url if settings.vr_base_url else ""
     templates.env.globals["simple"] = settings.simple_mode
     templates.env.globals["mail_enabled"] = app.state.mailer.enabled
+    templates.env.globals["is_staging"] = settings.is_staging
+    templates.env.globals["app_env"] = settings.app_env
 
     # --- 共通 ---------------------------------------------------------------
 
@@ -529,7 +531,7 @@ def create_app(
 
     @app.get("/robots.txt", response_class=PlainTextResponse)
     def robots():
-        if site_gated():
+        if site_gated() or settings.is_staging:
             return "User-agent: *\nDisallow: /\n"
         private = ("/admin", "/api/", "/account", "/bookings", "/join", "/site-login", "/login", "/signup")
         return "User-agent: *\n" + "".join(f"Disallow: {p}\n" for p in private) + \
@@ -537,7 +539,7 @@ def create_app(
 
     @app.get("/sitemap.xml")
     def sitemap():
-        if site_gated():
+        if site_gated() or settings.is_staging:
             raise HTTPException(404)
         urls = "".join(f"<url><loc>{public_address(p)}</loc></url>" for p in INDEXABLE_PATHS)
         xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'

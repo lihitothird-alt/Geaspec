@@ -17,8 +17,8 @@
 | ディレクトリ | 中身 |
 | --- | --- |
 | `server/` | Webサイト・予約・管理画面・Agent API・テスター用 Discord ボット（Python / FastAPI） |
-| `agent/` | 貸し手 PC で動く Agent（Windows / Python 標準ライブラリ + psutil） |
-| `docs/` | 画面のスクリーンショット |
+| `agent/` | 貸し手 PC で動く Agent とテスト用シミュレーター（Windows / Python 標準ライブラリ + psutil） |
+| `docs/` | テスト環境・手順書・画面のスクリーンショット |
 
 ## 仕組み
 
@@ -190,6 +190,24 @@ Tailscale Funnel は海外の中継を通ることがあって遅いので、自
 
 FPS を測るワールドははじめ「日本語話者向け集会場」「Japan Shrine」「Nagisa」の 3 つ（`/geaspec-setup worlds:A, B, C` で 3 つまで変えられる）、テストができる時間は `/geaspec-setup hours:…` で決めます。VD の一覧に出る PC の名前ははじめ `LG`。違うときは `/geaspec-setup pc_name:名前` で変えられます。チャンネルを消してしまったときも `/geaspec-setup` で作り直せます（`here:True` にすると、実行したチャンネルにボタンを置きます）。自動の準備が終わったら、ボットの「ロールの管理」「チャンネルの管理」はオフに戻してもかまいません。
 
+## テスト環境（staging）で動かす
+
+本番のサイト・データ・メール・Discord に影響を与えずに、手元の PC や本番サーバー上の 2 つ目のサービスでテスト環境を動かせます。
+画面最上部に赤い「テスト環境」の帯が常時表示され、外部へのメール送信・Discord ボット・Tailscale VPN API は自動で止まります。
+
+```bash
+# テスト環境を起動（初回はテスト用の借り手・貸し手・PC・予約を自動投入、http://localhost:8001）
+python server/staging.py
+
+# テストデータを 1 コマンドで初期化（入れ直し）
+python server/seed_staging.py
+
+# 偽の貸し手 PC（Agent シミュレーター）で予約 → 開始 → 写真 zip → 終了を通す
+python agent/simulator.py --server http://localhost:8001 --token pcvr_staging_host_1 --scenario online --once
+```
+
+くわしい使い方・シミュレーターの全シナリオ（`online` / `offline` / `crash-restart` / `cancel`）・本番サーバーへの 2 つ目のサービス追加手順・本番反映前の確認チェックリストは **[docs/staging.md](docs/staging.md)** を参照してください。
+
 ## 開発環境で動かす
 
 ```bash
@@ -230,6 +248,8 @@ cd agent && python -m unittest discover -s tests
 
 | 変数 | 説明 | 既定値 |
 | --- | --- | --- |
+| `APP_ENV` | 動作環境。`staging` にすると「テスト環境」の帯が出て、メール・Tailscale VPN API・検索エンジン登録を自動で止める | `production` |
+| `STAGING_BANNER_LABEL` | テスト環境の帯に出すラベル | `テスト環境` |
 | `SECRET_KEY` | ログイン用の秘密鍵。**本番では必ず長いランダム値に** | （未設定なら起動ごとに生成） |
 | `BASE_URL` | 公開 URL（接続コードやリンクに入る URL）。`https://` なら Cookie を Secure にする | `http://localhost:8000` |
 | `SIMPLE_MODE` | `1`（はじめから）だと試作版としてシンプルに見せ、フォロー・貸し手の紹介ページと評価・「アプリとして使う」を隠す。`0` で元に戻る（データは消えない） | `1` |
