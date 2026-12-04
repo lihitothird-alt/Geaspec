@@ -16,7 +16,6 @@ import datetime as dt
 import io
 import json
 import os
-import shutil
 import struct
 import sys
 import tempfile
@@ -157,9 +156,41 @@ def _looks_like_production_path(path: Path) -> bool:
     return False
 
 
-def _is_staging_location(path: Path) -> bool:
-    """パスが staging 専用の場所（またはテスト用の一時ディレクトリ）にあるか。"""
-    resolved = path.resolve()
+def _staging_root_from_env() -> Path | None:
+    """GEASPEC_DATA_DIR が明示指定されていれば、その解決済みパスを返す。"""
+    raw = os.environ.get("GEASPEC_DATA_DIR", "").strip()
+    if not raw:
+        return None
+    try:
+        return Path(raw).resolve()
+    except OSError:
+        return None
+
+
+def _is_staging_dir(directory: Path) -> bool:
+    """ディレクトリ自体が staging 専用の場所（またはテスト用一時フォルダ）にあるか。
+
+    ファイル名は一切判定に使わず、ディレクトリ部分のパスだけで判定する。
+    """
+    resolved = directory.resolve()
+    # ホームディレクトリ直下やルートディレクトリ直下は常に不可
+    try:
+        if resolved == Path.home().resolve() or resolved.parent == resolved:
+            return False
+    except OSError:
+        pass
+
+    env_root = _staging_root_from_env()
+    if env_root is not None:
+        if _looks_like_production_path(env_root):
+            return False
+        try:
+            if env_root == Path.home().resolve() or env_root.parent == env_root:
+                return False
+        except OSError:
+            pass
+        return resolved == env_root or env_root in resolved.parents
+
     parts_lower = [p.lower() for p in resolved.parts]
     if any(
         marker in part
@@ -177,27 +208,42 @@ def _is_staging_location(path: Path) -> bool:
 
 
 def validate_staging_paths(settings: Settings) -> tuple[Path | None, Path, Path | None]:
-    """削除処理の前に DB・MEDIA_DIR・TESTER_DB の全パスを検証する。
+    """削除処理の前に DB・MEDIA_DIR・TESTER_DB と各親フォルダをすべて検証する。
 
-    1 つでも本番パスまたは staging 以外の場所なら例外を投げ、一切削除しない。
+    ファイル名ではなく親フォルダが staging 専用の場所にあることを必須にし、
+    1 つでも本番パスまたは staging 以外の場所なら例外を投げて一切削除しない。
     """
     db_file = sqlite_path(settings.database_url)
     media_root = Path(settings.media_dir)
     tester_path = Path(settings.tester_db) if settings.tester_db else None
 
-    targets: list[tuple[str, Path]] = [("MEDIA_DIR", media_root)]
+    # 本番ディレクトリ（およびその親・配下）との衝突チェック
+    prod_targets: list[tuple[str, Path]] = [
+        ("MEDIA_DIR", media_root),
+        ("MEDIA_DIR の親フォルダ", media_root.parent),
+    ]
     if db_file is not None:
-        targets.insert(0, ("DATABASE_URL", db_file))
+        prod_targets.insert(0, ("DATABASE_URL の親フォルダ", db_file.parent))
+        prod_targets.insert(0, ("DATABASE_URL", db_file))
     if tester_path is not None:
-        targets.append(("TESTER_DB", tester_path))
-        targets.append(("TESTER_DB の親ディレクトリ", tester_path.parent))
+        prod_targets.append(("TESTER_DB", tester_path))
+        prod_targets.append(("TESTER_DB の親フォルダ", tester_path.parent))
 
-    for label, target in targets:
+    for label, target in prod_targets:
         if _looks_like_production_path(target):
             raise RuntimeError(f"本番用パスとみられる {label} ({target}) があるため初期化を中止しました")
-        if not _is_staging_location(target):
+
+    # 親フォルダが staging 専用の場所にあることを必須化（ファイル名は判定に使わない）
+    dir_targets: list[tuple[str, Path]] = [("MEDIA_DIR の親フォルダ", media_root.parent)]
+    if db_file is not None:
+        dir_targets.insert(0, ("DATABASE_URL の親フォルダ", db_file.parent))
+    if tester_path is not None:
+        dir_targets.append(("TESTER_DB の親フォルダ", tester_path.parent))
+
+    for label, directory in dir_targets:
+        if not _is_staging_dir(directory):
             raise RuntimeError(
-                f"{label} ({target}) がテスト環境用のフォルダ（staging_data / GeaspecSite-staging 等）配下ではないため初期化を中止しました"
+                f"{label} ({directory}) がテスト環境用のフォルダ（staging_data / GeaspecSite-staging / GEASPEC_DATA_DIR 等）ではないため初期化を中止しました"
             )
 
     return db_file, media_root, tester_path
@@ -207,6 +253,44 @@ def _remove_sqlite_files(db_file: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         target = Path(f"{db_file}{suffix}")
         target.unlink(missing_ok=True)
+
+
+def _remove_db_backups(db_file: Path) -> None:
+    """この DB 自身のバックアップファイルだけを削除する（無関係なファイルには触れない）。"""
+    backups_dir = db_file.parent / "backups"
+    if not backups_dir.is_dir():
+        return
+    for pattern in (f"{db_file.stem}-*.db", f"{db_file.stem}-*.tmp"):
+        for item in backups_dir.glob(pattern):
+            if item.is_file():
+                item.unlink(missing_ok=True)
+    try:
+        backups_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _clear_staging_screenshots(shots_dir: Path) -> None:
+    """screenshots フォルダ内の Geaspec スクリーンショット zip のみを削除する。"""
+    if not shots_dir.is_dir():
+        return
+    for item in shots_dir.glob("*.zip"):
+        if item.is_file():
+            item.unlink(missing_ok=True)
+
+
+def _clear_tester_screenshots(tester_shots_dir: Path) -> None:
+    """tester_screenshots フォルダ内のテスト用画像のみを削除する。"""
+    if not tester_shots_dir.is_dir():
+        return
+    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+        for item in tester_shots_dir.glob(ext):
+            if item.is_file():
+                item.unlink(missing_ok=True)
+    try:
+        tester_shots_dir.rmdir()
+    except OSError:
+        pass
 
 
 def reset_and_seed(
@@ -220,22 +304,22 @@ def reset_and_seed(
             f"APP_ENV={settings.app_env!r} ではテストデータ初期化を実行できません（APP_ENV=staging にしてください）"
         )
 
-    # 削除を始める前に、DB・MEDIA_DIR・TESTER_DB のすべてを検証する（どれか 1 つでも NG なら何も消さない）
+    # 削除を始める前に、DB・MEDIA_DIR・TESTER_DB の親フォルダをすべて検証する（1 つでも NG なら何も消さない）
     db_file, media_root, tester_path = validate_staging_paths(settings)
 
     if db_file is not None:
         db_file.parent.mkdir(parents=True, exist_ok=True)
         _remove_sqlite_files(db_file)
-        shutil.rmtree(db_file.parent / "backups", ignore_errors=True)
+        _remove_db_backups(db_file)
 
     shots_dir = media_root / "screenshots"
-    shutil.rmtree(shots_dir, ignore_errors=True)
+    _clear_staging_screenshots(shots_dir)
     shots_dir.mkdir(parents=True, exist_ok=True)
 
     if tester_path is not None:
         tester_path.parent.mkdir(parents=True, exist_ok=True)
         _remove_sqlite_files(tester_path)
-        shutil.rmtree(tester_path.parent / "tester_screenshots", ignore_errors=True)
+        _clear_tester_screenshots(tester_path.parent / "tester_screenshots")
         store = TesterStore(str(tester_path))
         store.close()
 

@@ -498,24 +498,51 @@ def test_seed_staging_refuses_production_and_resets_cleanly(tmp_path, frozen_now
     assert staging_db.read_bytes() == b"keep-me-when-aborted"
     assert prod_shot.read_bytes() == b"prod-photo"
 
-    # ケース 3: staging/pytest/tmp 配下ではない通常ディレクトリも拒否する
+    # ケース 3: ファイル名に "staging" があっても親フォルダが通常フォルダやホーム直下なら拒否する
     plain_dir = Path.home() / "geaspec_unrelated_dir"
-    assert seed_staging._is_staging_location(plain_dir / "geaspec.db") is False
+    assert seed_staging._is_staging_dir(plain_dir) is False
     bad_non_staging = make_staging_settings(
         staging_dir,
-        database_url=f"sqlite:///{(plain_dir / 'geaspec.db').as_posix()}",
+        database_url=f"sqlite:///{(plain_dir / 'staging.db').as_posix()}",
     )
     with pytest.raises(RuntimeError, match="テスト環境用のフォルダ"):
         seed_staging.reset_and_seed(bad_non_staging, now=frozen_now["t"])
 
-    # 正常系: すべて安全な staging パスなら何度でも初期化できる
+    # ケース 4: DATABASE_URL=~/staging.db のようにホーム直下に置かれた場合も拒否する（親の backups などを消さない）
+    bad_home_db = make_staging_settings(
+        staging_dir,
+        database_url=f"sqlite:///{(Path.home() / 'staging.db').as_posix()}",
+    )
+    with pytest.raises(RuntimeError, match="DATABASE_URL の親フォルダ"):
+        seed_staging.reset_and_seed(bad_home_db, now=frozen_now["t"])
+
+    # ケース 5: GEASPEC_DATA_DIR を明示した場合、その配下以外は拒否し、配下のみ許可する
+    custom_root = tmp_path / "custom_env_dir"
+    custom_root.mkdir()
+    monkeypatch.setenv("GEASPEC_DATA_DIR", str(custom_root))
+    outside_settings = make_staging_settings(staging_dir)
+    with pytest.raises(RuntimeError, match="テスト環境用のフォルダ"):
+        seed_staging.reset_and_seed(outside_settings, now=frozen_now["t"])
+    custom_settings = make_staging_settings(custom_root)
+    custom_res = seed_staging.reset_and_seed(custom_settings, now=frozen_now["t"])
+    assert len(custom_res["hosts"]) == 3
+    monkeypatch.delenv("GEASPEC_DATA_DIR")
+
+    # 正常系: すべて安全な staging パスなら何度でも初期化でき、無関係なファイルは消さない
     staging_settings = make_staging_settings(staging_dir)
     first = seed_staging.reset_and_seed(staging_settings, now=frozen_now["t"])
+    (staging_dir / "backups").mkdir(exist_ok=True)
+    own_backup = staging_dir / "backups" / "staging-2026-11-01.db"
+    other_file = staging_dir / "backups" / "unrelated-note.txt"
+    own_backup.write_bytes(b"old-backup")
+    other_file.write_text("keep", encoding="utf-8")
     second = seed_staging.reset_and_seed(staging_settings, now=frozen_now["t"])
     assert len(second["users"]) == len(seed_staging.STAGING_USERS)
     assert len(second["hosts"]) == 3
     assert first["bookings"]["imminent_confirmed_id"] == second["bookings"]["imminent_confirmed_id"]
     assert (staging_dir / "tester_bot.db").is_file()
+    assert not own_backup.exists()
+    assert other_file.read_text(encoding="utf-8") == "keep"
 
 
 def test_payments_blocked_or_forced_fake_in_staging(tmp_path):
