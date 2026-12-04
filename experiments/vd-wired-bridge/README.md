@@ -15,6 +15,8 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 全部で **約 90 分**（準備 25 分・事前チェック 10 分・手順 A 30 分・手順 B 15 分・片づけ 10 分）。
 
+> **途中でやめたくなったら・エラーで止まったら** → [7. 元に戻す](#7-元に戻す最後に必ず)。まずノート PC で `.\bridge-off.ps1` を実行すれば、スクリプトが変えたものは戻ります（**USB を抜く・ホットスポットを止める「前」に**）。
+
 ---
 
 ## 0. 先に読む：分かっていること・分からないこと
@@ -76,7 +78,7 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 1. home-pc に **ベータ版 Streamer** を入れる：`https://download.vrdesktop.net/files/beta/VirtualDesktop.Streamer.Setup.exe`
 2. Streamer の画面で、ユーザー名の欄（「**Meta Username**」など）に **杉井さんの Meta ユーザー名** を入れて「**SAVE**」。
-3. 「**Allow remote connections**」に **チェックを入れる**（手順 A-2 で外して比べます）。
+3. 「**Allow remote connections**」に **チェックを入れる**（手順 A-4-2 で外して比べます）。
 4. home-pc は **起動したまま・スリープしない** ようにしておく。
 
 ### 1-4. Quest の VD をベータに
@@ -116,7 +118,8 @@ Quest（VD を操作するだけ。開発者モードなし）
    | 往復の遅れ（平均） | 20 ms 未満 | 40 ms 未満 | 60 ms 以上 |
    | home-pc → ノート PC の速さ | 80 Mbps 以上 | 40 Mbps 以上 | 30 Mbps 未満 |
 
-4. home-pc の speed-server は 5 回測ると自動で終わります（Ctrl+C でも終わります。どちらでも一時ルールは消えます）。
+4. home-pc の speed-server は 5 回測ると自動で終わります。途中でやめるときは **Ctrl+C** で止めてください（どちらでも一時ルールは消えます）。
+   **ウィンドウの × で閉じると、ファイアウォールの一時ルールが残ります。** 閉じてしまったら、home-pc の管理者ターミナルで `.\speed-server.ps1 -Cleanup` を実行してください。
 
 **direct にならないとき**：ノート PC の回線を変える（スマホのテザリング ↔ 別の Wi-Fi）。`tailscale netcheck` に `MappingVariesByDestIP: true` や `UDP: false` が出る回線は直接になりにくいです。DERP のままでも実験は進められますが、記録表に「DERP」と書いてください（遅れの数字がまったく変わるため）。
 
@@ -161,19 +164,25 @@ Quest がアドレスをもらえず、インターネットにも出られな�
 
 ### A-3. 転送を有効にする
 
+**先に止めておくもの**：WSL（`wsl --shutdown`）、Docker Desktop、Hyper-V の仮想マシン、Tailscale 以外の VPN。動いていると、スクリプトが「ぶつかるかもしれない」と止まります。
+
+A-1 で記録した **番号** を付けて実行します（`23` のところを自分の番号に）：
+
 ```powershell
-.\bridge-on.ps1 -Side Usb
+.\bridge-on.ps1 -Side Usb -InterfaceIndex 23
 ```
 
-1. 「**これから次のことをします**」に、(1) IP 転送を有効、(2) NAT を作る、と出る。内容を見て `y`。
-   - 自動で決められないときは、ネットワークの一覧が出るので、A-1 で記録した **番号** を入れる。
-   - 「すでに Windows の NAT があります」で止まったら → 「6. うまくいかないとき」の該当行へ。
-2. 「**できました**」と出たら、**もう 1 つ** 管理者ターミナルを開いて見張りを動かす：
+1. 「**選びました:**」の行が、A-1 で新しく出たアダプター（USB のもの）か確かめる。ちがったら `N` でやめる。
+2. 「**これから次のことをします**」に、(1) IP 転送を有効、(2) NAT を作る、と出る。内容を見て `y`。
+   - ふだんの Wi-Fi・有線・USB の LAN アダプター（ドック）・vEthernet・VPN は「**選べません**」と止まります（安全のため）。
+   - 「すでに Windows の NAT があります」「ぶつかるかもしれないネットワーク」で止まったら → 「6. うまくいかないとき」の該当行へ。
+   - 途中で「失敗しました」と出たときは、スクリプトがその場で元に戻します。「一部戻せませんでした」と出たときだけ `.\bridge-off.ps1` を実行。
+3. 「**できました**」と出たら、**もう 1 つ** 管理者ターミナルを開いて見張りを動かす：
    ```powershell
    cd C:\geaspec-exp; Set-ExecutionPolicy -Scope Process Bypass -Force
    .\watch.ps1
    ```
-3. **home-pc で**、見張りを動かす（管理者でなくてよい）：
+4. **home-pc で**、見張りを動かす（管理者でなくてよい）：
    ```powershell
    .\show-vd-connection.ps1 -Watch
    ```
@@ -214,7 +223,7 @@ Quest がアドレスをもらえず、インターネットにも出られな�
 ```powershell
 .\bridge-off.ps1
 ```
-`y` →「元に戻しました」。A-2 をした場合は、`ncpa.cpl` →「Wi-Fi」→「プロパティ」→「共有」→ チェックを外す →「OK」。USB を抜く。
+**USB を抜く前に** 実行します。`y` →「元に戻しました」。A-2 をした場合は、`ncpa.cpl` →「Wi-Fi」→「プロパティ」→「共有」→ チェックを外す →「OK」。そのあと USB を抜く。
 
 ---
 
@@ -229,7 +238,7 @@ Quest がアドレスをもらえず、インターネットにも出られな�
    `y`。範囲が `192.168.137.0/24` と出るはずです。
 4. もう 1 つのターミナルで `.\watch.ps1`、home-pc で `.\show-vd-connection.ps1 -Watch`。
 5. **B-1**（Allow remote オン）、**B-2**（Allow remote オフ）を、A-4 と同じように試して記録する。
-6. 片づけ：`.\bridge-off.ps1` → ホットスポットのスイッチを **オフ**。
+6. 片づけ：**ホットスポットを止める前に** `.\bridge-off.ps1` → そのあとホットスポットのスイッチを **オフ**。
 
 ---
 
@@ -257,7 +266,9 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 | `Computer is unreachable`／`Unable to connect` など「届かない」 | 見つかったが道が通っていない | `watch.ps1` の「NAT を通った通信」に `← Tailscale へ` が **出ない** → Quest がノート PC を通っていない（Wi-Fi 側へ出た／USB が出口になっていない）。**出るのにつながらない** → home-pc のファイアウォール（VD Streamer の許可が「パブリック」で止まっている等）か Tailscale の ACL |
 | つながるが **カクつく** | DERP 中継／速さ不足／ホットスポットの電波 | `tailscale ping` で DERP か確認。VD のビットレートを下げる（例：50 Mbps）。速さが足りないときは回線を変える |
 | `bridge-on.ps1` が「**すでに Windows の NAT があります**」で止まる | Hyper-V・WSL・Docker などが NAT を使っている（Windows の NAT は 1 つだけ） | `.\bridge-on.ps1 -Side Usb -Mode Route` を試す（Tailscale の管理画面の「Machines」→ ノート PC →「**Edit route settings**」で `192.168.137.0/24` などを承認。home-pc は Tailscale の「Use Tailscale subnets」がオン）。または一時的にその NAT を使うソフトを止める |
-| `bridge-on.ps1` が「**すでに転送が有効です**」で止まる | 前回の片づけ忘れ | `.\bridge-off.ps1` を先に実行 |
+| `bridge-on.ps1` が「**ぶつかるかもしれないネットワークが動いています**」で止まる | WSL2・Hyper-V（vEthernet）や別の VPN が動いている。これらは見えない NAT を使うことがある | `wsl --shutdown`、Docker Desktop を終了、VPN を切ってからもう一度。止められないときは `-Mode Route` |
+| `bridge-on.ps1` が「**選べません**」で止まる | 選んだ番号がふだんのインターネットの出口（Wi-Fi・有線・USB の LAN・ドック）や vEthernet・VPN | `.\adapters.ps1` で、USB をつないだあとに **新しく出た** 番号を選び直す |
+| `bridge-on.ps1` が「**すでに転送が有効です**」「**前回の NAT が残っています**」で止まる | 前回の片づけ忘れ | `.\bridge-off.ps1` を先に実行 |
 | 「**Tailscale のネットワークが見つかりません／切れています**」 | Tailscale が止まっている | タスクバーの Tailscale →「Connect」 |
 | `precheck.ps1` の速さが「**未測定**」 | home-pc で speed-server が動いていない／終わった | home-pc で `.\speed-server.ps1` を動かしてからもう一度 |
 
@@ -275,13 +286,22 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 
 ## 7. 元に戻す（最後に必ず）
 
-1. ノート PC：`.\bridge-off.ps1`（「戻すものはありません」と出れば OK）。
+1. ノート PC：**USB を抜く・ホットスポットを止める前に** `.\bridge-off.ps1`（「元に戻しました」か「NAT はありません」と出れば OK）。
+   - 記録ファイルが無くても安全に動きます（名前 `GeaspecVdBridge` の NAT を探して消し、残りの確認方法を表示します）。
+   - IP 転送は「いまだけ」の設定なので、**PC を再起動すれば必ず元に戻ります**。
 2. ノート PC：A-2 の「共有」のチェックを外す。モバイル ホットスポットを オフ。
-3. ノート PC：A-0 で Streamer を入れた場合は、タスクバーから終了（いらなければ「アプリ」からアンインストール）。
-4. Exit Node を試した場合は、上の「戻す」を実行。
-5. home-pc：Allow remote connections を、実験前の状態に戻す。
-6. Quest：Wi-Fi をふだんのものに戻す。VD をベータから戻したいときは、アイコン長押し →「設定」→「リリースチャンネル」で LIVE（ふつうの版）に戻す。
-7. `C:\geaspec-exp` にできた `bridge-state.json` / `adapters-before.json` は消してかまいません（秘密の値は入っていません）。
+3. ノート PC：`-Mode Route` を使った場合は、Tailscale の管理画面（https://login.tailscale.com/admin/machines）→ ノート PC の「…」→「**Edit route settings**」で、実験で承認したルート（`192.168.137.0/24` など）のチェックを外す。
+4. ノート PC：A-0 で Streamer を入れた場合は、タスクバーから終了（いらなければ「アプリ」からアンインストール）。
+5. Exit Node を試した場合は、上の「戻す」を実行。
+6. home-pc：Allow remote connections を、実験前の状態に戻す。
+7. home-pc：speed-server の一時ルールが残っていないか確かめる（× で閉じた場合の保険。管理者ターミナルで）：
+   ```powershell
+   .\speed-server.ps1 -Cleanup
+   ```
+   「一時ルール…はありません」か「消しました」と出れば OK。
+8. home-pc：ベータ版 Streamer をふつうの版に戻したいときは、https://www.vrdesktop.net/ からふつうの版の Streamer を入れ直す（上書きでよい）。
+9. Quest：Wi-Fi をふだんのものに戻す。VD をベータから戻したいときは、アイコン長押し →「設定」→「リリースチャンネル」で LIVE（ふつうの版）に戻す。
+10. `C:\geaspec-exp` にできた `bridge-state.json` / `adapters-before.json` は消してかまいません（秘密の値は入っていません）。
 
 ---
 
@@ -290,10 +310,11 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 | ファイル | どこで | 管理者 | 変更するか | 中身 |
 |---|---|---|---|---|
 | `precheck.ps1` | ノート PC | いらない | しない | Tailscale の direct/DERP・遅れ・速さ |
-| `speed-server.ps1` | home-pc | いる | 一時ルールを作って最後に消す | 速さを測るためにデータを送る |
+| `speed-server.ps1` | home-pc | いる | 一時ルールを作って最後に消す（残ったら `-Cleanup`） | 速さを測るためにデータを送る |
 | `adapters.ps1` | ノート PC | いらない | しない | USB で新しく出たネットワークを表示 |
-| `bridge-on.ps1` | ノート PC | いる | する（記録して確認を取る） | Quest の側と Tailscale の側をつなぐ（IP 転送＋NAT、または Tailscale のサブネット ルート） |
+| `bridge-on.ps1` | ノート PC | いる | する（記録して確認を取る。失敗したらその場で戻す） | Quest の側と Tailscale の側をつなぐ（IP 転送＋NAT、または Tailscale のサブネット ルート） |
 | `bridge-off.ps1` | ノート PC | いる | 元に戻す | bridge-on の変更を戻す |
+| `bridge-common.ps1` | — | — | — | bridge-on / bridge-off が使う共通の関数（直接は実行しない） |
 | `watch.ps1` | ノート PC | いる | しない | 流れる量・Quest のアドレス・NAT の通信を 2 秒ごとに表示 |
 | `show-vd-connection.ps1` | home-pc | いらない | しない | VD に「どこから」つながっているか |
 | `record-sheet.md` | — | — | — | 記録表 |
