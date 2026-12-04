@@ -44,6 +44,47 @@ def is_staging(config: dict | None = None) -> bool:
     return app_env(config) not in ("", "production", "prod")
 
 
+def default_production_data_dirs() -> list[Path]:
+    """本番用の既定データフォルダ一覧。"""
+    candidates = [Path.home() / "GeaspecSite"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "GeaspecSite")
+    dirs: list[Path] = []
+    for p in candidates:
+        try:
+            dirs.append(p.resolve())
+        except OSError:
+            continue
+    return dirs
+
+
+def is_production_data_dir(path: Path) -> bool:
+    """指定フォルダが本番のデータフォルダ (GeaspecSite) と同じかその配下・親なら True。"""
+    resolved = path.resolve()
+    for prod in default_production_data_dirs():
+        if resolved == prod or prod in resolved.parents or resolved in prod.parents:
+            return True
+    return False
+
+
+def validate_staging_launch(config: dict | None = None) -> str | None:
+    """staging 起動時の安全チェック。問題があれば理由メッセージを返し、問題なければ None。"""
+    if not is_staging(config):
+        return None
+    custom_dir = os.environ.get("GEASPEC_DATA_DIR", "").strip()
+    if not custom_dir:
+        return (
+            "テスト環境 (APP_ENV=staging) では GEASPEC_DATA_DIR に本番とは別のフォルダを指定してください "
+            "（手元での起動は `python server/staging.py` を推奨）。"
+        )
+    if is_production_data_dir(Path(custom_dir)):
+        return f"テスト環境では本番のデータフォルダ ({custom_dir}) は使えません。"
+    if listen_port() == PORT:
+        return f"テスト環境では本番と同じポート ({PORT}) は使えません。GEASPEC_PORT=8001 などを指定してください。"
+    return None
+
+
 def data_dir() -> Path:
     custom = os.environ.get("GEASPEC_DATA_DIR", "").strip()
     if custom:
@@ -93,6 +134,9 @@ def clean_domain(raw: str) -> str:
 
 def public_url(config: dict, funnel_address: str) -> str:
     """ほかの人に伝えるサイトのアドレス。自分のドメインがあればそれ、なければ Tailscale のアドレス。"""
+    if is_staging(config):
+        domain = clean_domain(str(config.get("staging_domain") or ""))
+        return f"https://{domain}" if domain else funnel_address
     domain = str(config.get("domain") or "")
     return f"https://{domain}" if domain else funnel_address
 
@@ -215,8 +259,18 @@ def site_environment(config: dict, address: str, data: Path, vr_address: str = "
         env.update({str(k): str(v) for k, v in extra.items()})
     if staging:
         env["APP_ENV"] = env_name
-        env["SMTP_USER"] = ""
-        env["SMTP_PASSWORD"] = ""
+        env["PAYMENT_PROVIDERS"] = "fake"
+        env["VR_BASE_URL"] = ""
+        for blocked in (
+            "SMTP_USER",
+            "SMTP_PASSWORD",
+            "STRIPE_SECRET_KEY",
+            "STRIPE_WEBHOOK_SECRET",
+            "PAYPAL_CLIENT_ID",
+            "PAYPAL_CLIENT_SECRET",
+            "TAILSCALE_API_KEY",
+        ):
+            env[blocked] = ""
     return env
 
 
@@ -265,14 +319,30 @@ def tunnel_name_for(config: dict) -> str:
     return f"geaspec-site-{env_name}" if env_name not in ("", "production", "prod") else "geaspec-site"
 
 
+PRODUCTION_DOMAINS = frozenset({"geaspec.com", "vr.geaspec.com", "www.geaspec.com"})
+
+
+def cloudflare_domain_for(config: dict) -> str:
+    """Cloudflare で公開するドメイン。staging では本番の domain は使わず staging_domain のみ許可する。"""
+    if is_staging(config):
+        domain = clean_domain(str(config.get("staging_domain") or ""))
+        if not domain or domain in PRODUCTION_DOMAINS:
+            return ""
+        return domain
+    return clean_domain(str(config.get("domain") or ""))
+
+
 def prepare_cloudflare(config: dict, data: Path):
     """自分のドメインがあれば、Cloudflare のトンネルを用意する。用意できたら cloudflared の場所を返す。
 
     サイトを起動する前に確かめる。用意できなかったときは、自分のドメインのリンクを配らない (開けないため)。
     """
-    domain = str(config.get("domain") or "")
+    domain = cloudflare_domain_for(config)
     if not domain:
-        print("自分のドメインは設定されていません（次の起動で「ドメイン」と聞かれたら、geaspec.com のように入れてください）。")
+        if is_staging(config):
+            print("テスト環境のため、本番ドメインの Cloudflare トンネルは起動しません（staging_domain 未設定）。")
+        else:
+            print("自分のドメインは設定されていません（次の起動で「ドメイン」と聞かれたら、geaspec.com のように入れてください）。")
         return None
     import cloudflare_tunnel as cf
 
@@ -282,13 +352,14 @@ def prepare_cloudflare(config: dict, data: Path):
         print(f"【注意】https://{domain} に公開できませんでした。しばらくは前のアドレスで動かします。")
         print_diagnosis(data, domain, exe)
         return None
-    vr = vr_domain_for(config)
     VR_DOMAIN.clear()
-    if vr:
-        if cf.route_dns(exe, data, vr):
-            VR_DOMAIN.append(vr)
-        else:
-            print(f"【注意】https://{vr} をつなげませんでした。Geaspec VR は https://{domain}/vrchat で見せます。")
+    if not is_staging(config):
+        vr = vr_domain_for(config)
+        if vr:
+            if cf.route_dns(exe, data, vr):
+                VR_DOMAIN.append(vr)
+            else:
+                print(f"【注意】https://{vr} をつなげませんでした。Geaspec VR は https://{domain}/vrchat で見せます。")
     return exe
 
 
@@ -304,10 +375,16 @@ def print_diagnosis(data: Path, domain: str, exe) -> None:
 def start_cloudflare(config: dict, data: Path, exe) -> bool:
     if exe is None:
         return False
+    domain = cloudflare_domain_for(config)
+    if not domain:
+        return False
     import cloudflare_tunnel as cf
 
-    cf.stop_leftovers(exe)
-    proc = cf.start_tunnel(exe, data, str(config["domain"]), listen_port(), extra_hosts=tuple(VR_DOMAIN))
+    # staging では taskkill による本番 cloudflared.exe の巻き込み停止を防ぐ
+    if not is_staging(config):
+        cf.stop_leftovers(exe)
+    extra = () if is_staging(config) else tuple(VR_DOMAIN)
+    proc = cf.start_tunnel(exe, data, domain, listen_port(), extra_hosts=extra)
     if proc is not None:
         TUNNELS.append(proc)
     return proc is not None
@@ -383,7 +460,7 @@ def after_start(tailscale: str | None, address: str, data: Path, bot_on: bool = 
 
 def start_discord_bot(config: dict, address: str, data: Path) -> bool:
     """トークンが設定されていれば、テスター用の Discord ボットを動かす。動かせなくてもサイトは動かす。"""
-    if is_staging(config) and not config.get("allow_staging_discord"):
+    if is_staging(config):
         print("テスト環境のため、Discord ボットは起動しません（本番サーバーへの誤送信を防ぐため）。")
         return False
     token = str(config.get("discord_token") or "").strip()
@@ -449,6 +526,10 @@ def main() -> int:
     print("=" * 60)
     print(f" Geaspec 予約サイト {VERSION}")
     print("=" * 60)
+    err = validate_staging_launch()
+    if err:
+        print(f"エラー: {err}")
+        return 1
     port = listen_port()
     if port_in_use(port):
         # 前の版の黒い画面が開いたままだと、新しい版はサイトもボットも動かせない (前の版が動き続ける)
@@ -469,19 +550,25 @@ def main() -> int:
     elif after_update:
         print("新しい版に入れ替えました。")
     data = data_dir()
-    data.mkdir(parents=True, exist_ok=True)
     config_path = data / "site_config.json"
-    config = ask_first_settings(load_config(config_path), interactive=False if after_update else None)
+    existing_config = load_config(config_path)
+    err = validate_staging_launch(existing_config)
+    if err:
+        print(f"エラー: {err}")
+        return 1
+    data.mkdir(parents=True, exist_ok=True)
+    config = ask_first_settings(existing_config, interactive=False if after_update else None)
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     if "--setup" in sys.argv[1:]:  # サーバーに入れるとき: 設定と Cloudflare の許可だけ済ませて終わる (あとは自動で起動する)
         print(f"設定を保存しました: {config_path}")
-        if config.get("domain"):
+        cf_domain = cloudflare_domain_for(config)
+        if cf_domain:
             import cloudflare_tunnel as cf
 
             exe = cf.find_cloudflared(data)
-            if exe is None or not cf.ensure_tunnel(exe, data, config["domain"], tunnel_name=tunnel_name_for(config)):
+            if exe is None or not cf.ensure_tunnel(exe, data, cf_domain, tunnel_name=tunnel_name_for(config)):
                 return 1
-            print(f"Cloudflare の準備ができました: https://{config['domain']}")
+            print(f"Cloudflare の準備ができました: https://{cf_domain}")
         return 0
 
     address = ""

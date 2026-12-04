@@ -81,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         print("エラー: staging.py は APP_ENV=production では起動できません。", file=sys.stderr)
         return 1
 
+    # テスト用アカウントは公開リポジトリに書かれた固定パスワードを使うため、外部公開時は合言葉を必須にする
+    if args.command == "start" and args.host not in ("127.0.0.1", "localhost", "::1") and not env.get("SITE_PASSWORD", "").strip():
+        print(
+            "エラー: 127.0.0.1 以外 (--host "
+            f"{args.host}) で待ち受ける場合は、.env.staging または環境変数で SITE_PASSWORD を設定してください。",
+            file=sys.stderr,
+        )
+        return 1
+
     os.environ.update(env)
     settings = Settings.from_env()
     db_file = sqlite_path(settings.database_url)

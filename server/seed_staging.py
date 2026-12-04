@@ -19,6 +19,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import zipfile
 import zlib
 from pathlib import Path
@@ -132,21 +133,74 @@ def make_sample_screenshots_zip(count: int = 2) -> bytes:
     return buf.getvalue()
 
 
-def _looks_like_production_db(db_file: Path) -> bool:
-    """本番の既定ディレクトリ (~/GeaspecSite や %LocalAppData%/GeaspecSite) の DB なら True。"""
-    resolved = db_file.resolve()
-    candidates = [Path.home() / "GeaspecSite"]
+def _production_dirs() -> list[Path]:
+    """本番データが置かれうるディレクトリ一覧。"""
+    dirs = [Path.home() / "GeaspecSite", Path("/opt/geaspec")]
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
-        candidates.append(Path(local_app) / "GeaspecSite")
-    for prod_dir in candidates:
+        dirs.append(Path(local_app) / "GeaspecSite")
+    out: list[Path] = []
+    for d in dirs:
         try:
-            prod_resolved = prod_dir.resolve()
+            out.append(d.resolve())
         except OSError:
             continue
-        if resolved == prod_resolved / "geaspec.db" or prod_resolved in resolved.parents:
+    return out
+
+
+def _looks_like_production_path(path: Path) -> bool:
+    """指定パス（またはその配下・親）が本番ディレクトリに該当すれば True。"""
+    resolved = path.resolve()
+    for prod_dir in _production_dirs():
+        if resolved == prod_dir or prod_dir in resolved.parents or resolved in prod_dir.parents:
             return True
     return False
+
+
+def _is_staging_location(path: Path) -> bool:
+    """パスが staging 専用の場所（またはテスト用の一時ディレクトリ）にあるか。"""
+    resolved = path.resolve()
+    parts_lower = [p.lower() for p in resolved.parts]
+    if any(
+        marker in part
+        for part in parts_lower
+        for marker in ("staging_data", "geaspecsite-staging", "staging", "pytest")
+    ):
+        return True
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if tmp_root in resolved.parents:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_staging_paths(settings: Settings) -> tuple[Path | None, Path, Path | None]:
+    """削除処理の前に DB・MEDIA_DIR・TESTER_DB の全パスを検証する。
+
+    1 つでも本番パスまたは staging 以外の場所なら例外を投げ、一切削除しない。
+    """
+    db_file = sqlite_path(settings.database_url)
+    media_root = Path(settings.media_dir)
+    tester_path = Path(settings.tester_db) if settings.tester_db else None
+
+    targets: list[tuple[str, Path]] = [("MEDIA_DIR", media_root)]
+    if db_file is not None:
+        targets.insert(0, ("DATABASE_URL", db_file))
+    if tester_path is not None:
+        targets.append(("TESTER_DB", tester_path))
+        targets.append(("TESTER_DB の親ディレクトリ", tester_path.parent))
+
+    for label, target in targets:
+        if _looks_like_production_path(target):
+            raise RuntimeError(f"本番用パスとみられる {label} ({target}) があるため初期化を中止しました")
+        if not _is_staging_location(target):
+            raise RuntimeError(
+                f"{label} ({target}) がテスト環境用のフォルダ（staging_data / GeaspecSite-staging 等）配下ではないため初期化を中止しました"
+            )
+
+    return db_file, media_root, tester_path
 
 
 def _remove_sqlite_files(db_file: Path) -> None:
@@ -166,21 +220,19 @@ def reset_and_seed(
             f"APP_ENV={settings.app_env!r} ではテストデータ初期化を実行できません（APP_ENV=staging にしてください）"
         )
 
-    db_file = sqlite_path(settings.database_url)
+    # 削除を始める前に、DB・MEDIA_DIR・TESTER_DB のすべてを検証する（どれか 1 つでも NG なら何も消さない）
+    db_file, media_root, tester_path = validate_staging_paths(settings)
+
     if db_file is not None:
-        if _looks_like_production_db(db_file):
-            raise RuntimeError(f"本番用パスとみられる DB ({db_file}) は初期化できません")
         db_file.parent.mkdir(parents=True, exist_ok=True)
         _remove_sqlite_files(db_file)
         shutil.rmtree(db_file.parent / "backups", ignore_errors=True)
 
-    media_root = Path(settings.media_dir)
     shots_dir = media_root / "screenshots"
     shutil.rmtree(shots_dir, ignore_errors=True)
     shots_dir.mkdir(parents=True, exist_ok=True)
 
-    if settings.tester_db:
-        tester_path = Path(settings.tester_db)
+    if tester_path is not None:
         tester_path.parent.mkdir(parents=True, exist_ok=True)
         _remove_sqlite_files(tester_path)
         shutil.rmtree(tester_path.parent / "tester_screenshots", ignore_errors=True)
@@ -412,6 +464,11 @@ def resolve_staging_env(env_file: Path | None = None) -> dict[str, str]:
     merged = {**defaults, **file_vals}
     for key, value in os.environ.items():
         if value != "":
+            if key in ("DATABASE_URL", "MEDIA_DIR", "TESTER_DB") and key in file_vals and file_vals[key] != value:
+                print(
+                    f"注意: 環境変数 {key} が .env.staging の設定を上書きしています（{value}）",
+                    file=sys.stderr,
+                )
             merged[key] = value
     # 相対パスは server/ 基準に統一し、リポジトリ直下から実行しても同じ場所を指すようにする
     db_url = merged.get("DATABASE_URL", "")

@@ -15,6 +15,7 @@
 | データベース | SQLite (`geaspec.db` + `tester_bot.db`) | テスト専用の SQLite（本番とは完全分離） |
 | お知らせメール (SMTP) | 設定があれば送信 | **自動で抑止**（`SMTP_USER` が入っていても外部送信しない） |
 | Discord ボット | トークンがあれば起動 | **自動で起動しない**（本番チャンネルへの誤投稿を防止） |
+| 決済 (Stripe / PayPal) | 設定した手段を使用 | **自動で `fake` に固定**（本番キー `sk_live_` / `PAYPAL_ENV=live` があれば起動を拒否） |
 | Tailscale VPN API | `VPN_MODE=tailscale` なら API 呼び出し | **自動で抑止**（`ManualVpn` にフォールバック） |
 | 検索エンジン | 案内ページのみ公開 | **すべて拒否**（`noindex, nofollow` / `robots.txt` で `Disallow: /`） |
 

@@ -22,11 +22,13 @@ for p in (SERVER_DIR, AGENT_DIR):
 import seed_staging  # noqa: E402
 import simulator as sim_mod  # noqa: E402
 import site_launcher  # noqa: E402
+import staging as staging_cli  # noqa: E402
 from app import clock  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.mail import StagingMailer, build_mailer  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.models import Booking, BookingStatus, Host, Slot, User  # noqa: E402
+from app.payments import FakePayments, build_payments  # noqa: E402
 from app.vpn import ManualVpn, build_vpn  # noqa: E402
 
 BASE_NOW = dt.datetime(2026, 11, 1, 3, 0, 0)  # UTC = JST 12:00
@@ -378,27 +380,76 @@ def test_staging_banner_noindex_and_notification_guards(tmp_path):
 
 
 def test_site_launcher_disables_discord_and_smtp_in_staging(tmp_path, monkeypatch):
-    """site_launcher は staging で Discord ボット起動・SMTP 送信・本番トンネル名の衝突を防ぐ。"""
+    """site_launcher は staging で Discord/SMTP/決済/本番フォルダ/本番 Cloudflare/taskkill を防ぐ。"""
+    import cloudflare_tunnel as cf
+
+    prod_root = tmp_path / "localapp"
+    staging_dir = tmp_path / "GeaspecSite-staging"
+    monkeypatch.setenv("LOCALAPPDATA", str(prod_root))
     monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.delenv("GEASPEC_DATA_DIR", raising=False)
+    monkeypatch.delenv("GEASPEC_PORT", raising=False)
+
+    # GEASPEC_DATA_DIR が未設定なら拒否
+    assert site_launcher.validate_staging_launch() is not None
+    # 本番フォルダと同じなら拒否
+    monkeypatch.setenv("GEASPEC_DATA_DIR", str(prod_root / "GeaspecSite"))
     monkeypatch.setenv("GEASPEC_PORT", "8001")
+    assert site_launcher.validate_staging_launch() is not None
+    # 本番と同じポート 8000 なら拒否
+    monkeypatch.setenv("GEASPEC_DATA_DIR", str(staging_dir))
+    monkeypatch.setenv("GEASPEC_PORT", "8000")
+    assert site_launcher.validate_staging_launch() is not None
+    # 別フォルダ + 別ポートなら許可
+    monkeypatch.setenv("GEASPEC_PORT", "8001")
+    assert site_launcher.validate_staging_launch() is None
+
     config = {
         "secret_key": "k",
         "admin_email": "admin@staging.geaspec.local",
         "mail_user": "prod@gmail.com",
         "mail_password": "secret",
         "discord_token": "prod-discord-token",
+        "allow_staging_discord": True,
+        "domain": "geaspec.com",
+        "payment_providers": "stripe,paypal",
+        "env": {
+            "STRIPE_SECRET_KEY": "sk_live_should_be_stripped",
+            "PAYPAL_CLIENT_SECRET": "pp_secret",
+            "TAILSCALE_API_KEY": "ts_key",
+        },
     }
-    env = site_launcher.site_environment(config, "", tmp_path)
+    env = site_launcher.site_environment(config, "", staging_dir, "https://vr.geaspec.com")
     assert env["APP_ENV"] == "staging"
     assert env["BASE_URL"] == "http://localhost:8001"
+    assert env["VR_BASE_URL"] == ""
+    assert env["PAYMENT_PROVIDERS"] == "fake"
     assert env["SMTP_USER"] == ""
     assert env["SMTP_PASSWORD"] == ""
+    assert env["STRIPE_SECRET_KEY"] == ""
+    assert env["PAYPAL_CLIENT_SECRET"] == ""
+    assert env["TAILSCALE_API_KEY"] == ""
     assert site_launcher.tunnel_name_for(config) == "geaspec-site-staging"
-    assert site_launcher.start_discord_bot(config, "", tmp_path) is False
+    # allow_staging_discord があっても staging では絶対に起動しない
+    assert site_launcher.start_discord_bot(config, "", staging_dir) is False
+    # 本番ドメイン (domain=geaspec.com) は無視して Cloudflare を起動しない
+    assert site_launcher.public_url(config, "") == ""
+    assert site_launcher.prepare_cloudflare(config, staging_dir) is None
+    assert site_launcher.start_cloudflare(config, staging_dir, Path("cloudflared.exe")) is False
+
+    # staging_domain を明示しても stop_leftovers (taskkill) は絶対に呼ばない
+    stopped = []
+    started = []
+    monkeypatch.setattr(cf, "stop_leftovers", lambda exe: stopped.append(exe))
+    monkeypatch.setattr(cf, "start_tunnel", lambda exe, data, domain, port, extra_hosts=(): started.append((domain, port, extra_hosts)) or object())
+    staging_cf_cfg = {**config, "staging_domain": "staging.geaspec.com"}
+    assert site_launcher.start_cloudflare(staging_cf_cfg, staging_dir, Path("cloudflared.exe")) is True
+    assert stopped == []
+    assert started == [("staging.geaspec.com", 8001, ())]
 
 
-def test_seed_staging_refuses_production_and_resets_cleanly(tmp_path, frozen_now):
-    """seed_staging は production では拒否し、staging では何度実行してもきれいに初期化できる。"""
+def test_seed_staging_refuses_production_and_resets_cleanly(tmp_path, frozen_now, monkeypatch):
+    """seed_staging は production や本番パス (DB/MEDIA_DIR/TESTER_DB) では何も消さずに拒否する。"""
     prod_settings = Settings(
         app_env="production",
         database_url=f"sqlite:///{(tmp_path / 'prod.db').as_posix()}",
@@ -408,10 +459,118 @@ def test_seed_staging_refuses_production_and_resets_cleanly(tmp_path, frozen_now
     with pytest.raises(RuntimeError, match="APP_ENV"):
         seed_staging.reset_and_seed(prod_settings)
 
-    staging_settings = make_staging_settings(tmp_path)
+    # 本番ディレクトリ配下の MEDIA_DIR / TESTER_DB が 1 つでも混ざっていたら、DB を含めて一切削除せずに止まる
+    prod_root = tmp_path / "fake_localapp"
+    prod_dir = prod_root / "GeaspecSite"
+    (prod_dir / "media" / "screenshots").mkdir(parents=True)
+    prod_shot = prod_dir / "media" / "screenshots" / "important.zip"
+    prod_shot.write_bytes(b"prod-photo")
+    prod_tester_db = prod_dir / "tester_bot.db"
+    prod_tester_db.write_bytes(b"prod-tester")
+    monkeypatch.setenv("LOCALAPPDATA", str(prod_root))
+
+    staging_dir = tmp_path / "staging_data"
+    staging_dir.mkdir()
+    staging_db = staging_dir / "geaspec.db"
+    staging_db.write_bytes(b"keep-me-when-aborted")
+
+    # ケース 1: TESTER_DB が本番パス → DB も tester_bot.db も消えない
+    bad_tester = make_staging_settings(
+        tmp_path,
+        database_url=f"sqlite:///{staging_db.as_posix()}",
+        media_dir=str(staging_dir / "media"),
+        tester_db=str(prod_tester_db),
+    )
+    with pytest.raises(RuntimeError, match="TESTER_DB"):
+        seed_staging.reset_and_seed(bad_tester, now=frozen_now["t"])
+    assert staging_db.read_bytes() == b"keep-me-when-aborted"
+    assert prod_tester_db.read_bytes() == b"prod-tester"
+
+    # ケース 2: MEDIA_DIR が本番パス → DB も写真も消えない
+    bad_media = make_staging_settings(
+        tmp_path,
+        database_url=f"sqlite:///{staging_db.as_posix()}",
+        media_dir=str(prod_dir / "media"),
+        tester_db=str(staging_dir / "tester_bot.db"),
+    )
+    with pytest.raises(RuntimeError, match="MEDIA_DIR"):
+        seed_staging.reset_and_seed(bad_media, now=frozen_now["t"])
+    assert staging_db.read_bytes() == b"keep-me-when-aborted"
+    assert prod_shot.read_bytes() == b"prod-photo"
+
+    # ケース 3: staging/pytest/tmp 配下ではない通常ディレクトリも拒否する
+    plain_dir = Path.home() / "geaspec_unrelated_dir"
+    assert seed_staging._is_staging_location(plain_dir / "geaspec.db") is False
+    bad_non_staging = make_staging_settings(
+        staging_dir,
+        database_url=f"sqlite:///{(plain_dir / 'geaspec.db').as_posix()}",
+    )
+    with pytest.raises(RuntimeError, match="テスト環境用のフォルダ"):
+        seed_staging.reset_and_seed(bad_non_staging, now=frozen_now["t"])
+
+    # 正常系: すべて安全な staging パスなら何度でも初期化できる
+    staging_settings = make_staging_settings(staging_dir)
     first = seed_staging.reset_and_seed(staging_settings, now=frozen_now["t"])
     second = seed_staging.reset_and_seed(staging_settings, now=frozen_now["t"])
     assert len(second["users"]) == len(seed_staging.STAGING_USERS)
     assert len(second["hosts"]) == 3
     assert first["bookings"]["imminent_confirmed_id"] == second["bookings"]["imminent_confirmed_id"]
-    assert (tmp_path / "tester_bot.db").is_file()
+    assert (staging_dir / "tester_bot.db").is_file()
+
+
+def test_payments_blocked_or_forced_fake_in_staging(tmp_path):
+    """staging では Stripe/PayPal を fake に強制し、本番決済キーが入っていれば起動を拒否する。"""
+    test_stripe = make_staging_settings(
+        tmp_path,
+        payment_providers=("stripe", "paypal"),
+        stripe_secret_key="sk_test_123",
+        stripe_webhook_secret="whsec_test",
+        paypal_env="sandbox",
+    )
+    gateways = build_payments(test_stripe)
+    assert list(gateways.keys()) == ["fake"]
+    assert isinstance(gateways["fake"], FakePayments)
+
+    live_stripe = make_staging_settings(tmp_path, stripe_secret_key="sk_live_real_secret")
+    with pytest.raises(RuntimeError, match="sk_live_"):
+        build_payments(live_stripe)
+
+    live_paypal = make_staging_settings(
+        tmp_path,
+        paypal_env="live",
+        paypal_client_id="live-id",
+        paypal_client_secret="live-secret",
+    )
+    with pytest.raises(RuntimeError, match="PayPal"):
+        build_payments(live_paypal)
+
+
+def test_staging_cli_requires_site_password_for_non_localhost(monkeypatch, capsys):
+    """staging.py は 127.0.0.1 以外で待ち受けるとき SITE_PASSWORD を必須にする。"""
+    monkeypatch.delenv("SITE_PASSWORD", raising=False)
+    rc = staging_cli.main(["start", "--host", "0.0.0.0"])
+    assert rc == 1
+    assert "SITE_PASSWORD" in capsys.readouterr().err
+
+
+def test_simulator_blocks_production_hosts_and_ignores_pcvr_agent_token(monkeypatch, capsys):
+    """simulator は本番ホストへの誤接続と PCVR_AGENT_TOKEN の誤流用を防ぐ。"""
+    with pytest.raises(RuntimeError, match="本番ホスト"):
+        sim_mod.check_target_server("https://geaspec.com")
+    with pytest.raises(RuntimeError, match="本番ホスト"):
+        sim_mod.check_target_server("https://vr.geaspec.com")
+    with pytest.raises(RuntimeError, match="Tailscale"):
+        sim_mod.check_target_server("https://lg.tail0f59a0.ts.net")
+
+    # テスト環境 URL は許可
+    sim_mod.check_target_server("http://localhost:8001")
+    sim_mod.check_target_server("https://staging.geaspec.com")
+    sim_mod.check_target_server("https://lg.tail0f59a0.ts.net:8443")
+    sim_mod.check_target_server("https://geaspec.com", allow_production=True)
+
+    # PCVR_AGENT_TOKEN が環境にあっても simulator は流用しない
+    monkeypatch.setenv("PCVR_AGENT_TOKEN", "pcvr_real_lender_secret")
+    monkeypatch.delenv("GEASPEC_SIM_TOKEN", raising=False)
+    rc = sim_mod.main(["--server", "http://localhost:8001", "--once"])
+    assert rc == 2
+    assert "--token" in capsys.readouterr().err

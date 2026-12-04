@@ -18,7 +18,7 @@
 #   bash server/deploy/setup-staging-linux.sh [ブランチ名 or タグ名] [公開URL]
 # 例:
 #   bash server/deploy/setup-staging-linux.sh main https://staging.geaspec.com
-#   bash server/deploy/setup-staging-linux.sh main https://lg.tail0f59a0.ts.net:8443
+#   bash server/deploy/setup-staging-linux.sh main https://lg.<your-tailnet>.ts.net:8443
 set -euo pipefail
 
 REPO="https://github.com/lihitothird-alt/Geaspec"

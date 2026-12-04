@@ -29,6 +29,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
@@ -507,12 +508,36 @@ class AgentSimulator:
             self.sleep(self.cfg.poll_interval)
 
 
+PRODUCTION_HOSTS = frozenset({"geaspec.com", "vr.geaspec.com", "www.geaspec.com"})
+
+
+def check_target_server(server_url: str, *, allow_production: bool = False) -> None:
+    """本番サーバーへの誤送信を防ぐガード。"""
+    if allow_production:
+        return
+    parsed = urllib.parse.urlsplit(server_url)
+    host = (parsed.hostname or "").strip().lower()
+    if host in PRODUCTION_HOSTS:
+        raise RuntimeError(
+            f"本番ホスト ({host}) への接続は既定でブロックされています。"
+            "テスト環境の URL を指定するか、意図的な場合は --i-know-this-is-production を付けてください。"
+        )
+    is_default_port = parsed.port in (None, 80, 443)
+    if host.endswith(".ts.net") and is_default_port and "staging" not in host and "test" not in host:
+        raise RuntimeError(
+            f"本番用の可能性がある Tailscale アドレス ({server_url}) への接続は既定でブロックされています。"
+            "テスト環境はポート 8443 等を使うか、意図的な場合は --i-know-this-is-production を付けてください。"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Geaspec 偽貸し手 PC（Agent シミュレーター）")
     parser.add_argument("--server", default=os.environ.get("GEASPEC_STAGING_URL", "http://localhost:8001"),
                         help="接続先サーバー URL (既定: http://localhost:8001)")
-    parser.add_argument("--token", default=os.environ.get("PCVR_AGENT_TOKEN", ""),
-                        help="Agent トークン (例: pcvr_staging_host_1)")
+    parser.add_argument("--token", default=os.environ.get("GEASPEC_SIM_TOKEN", ""),
+                        help="テスト用 Agent トークン (例: pcvr_staging_host_1。環境変数 GEASPEC_SIM_TOKEN でも可)")
+    parser.add_argument("--i-know-this-is-production", action="store_true",
+                        help="本番ホストへの接続ガードを明示的に解除する（通常は使わない）")
     parser.add_argument("--login-email", default="", help="トークンの代わりに貸し手メールでログインする")
     parser.add_argument("--login-password", default="", help="--login-email のパスワード")
     parser.add_argument("--pc-name", default="シミュレーターPC", help="--login-email で登録する PC 名")
@@ -534,6 +559,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+
+    try:
+        check_target_server(args.server, allow_production=args.i_know_this_is_production)
+    except RuntimeError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 2
 
     client = SimulatorClient(args.server, args.token)
     if not client.token:
