@@ -52,6 +52,13 @@
     <strong data-countdown-text>あと {{ until_text((booking.slot.start_at - now).total_seconds()) }} で開始します</strong>
     <span class="sub">{{ booking.slot.start_at|jst("%m/%d %H:%M") }} 開始。下の手順 1 は先に済ませておけます。</span>
   </div>
+  {% if is_borrower and borrower_may_cancel(booking) %}
+  <form method="post" action="/bookings/{{ booking.id }}/cancel" class="end-now"
+        onsubmit="return confirm('この予約をキャンセルしますか？ 枠は空きに戻ります。')">
+    <button class="btn ghost small">予約をキャンセルする</button>
+    <span class="muted small">開始前なら、いつでも取り消せます</span>
+  </form>
+  {% endif %}
   {% elif booking.status in live_states and booking.slot.play_end_at > now %}
   <div class="countdown live" data-countdown="{{ booking.slot.play_end_at|iso }}" data-template="利用中 · 残り {}" role="timer">
     <strong data-countdown-text>利用中 · 残り {{ until_text((booking.slot.play_end_at - now).total_seconds()) }}</strong>

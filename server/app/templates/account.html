@@ -11,7 +11,7 @@
       <label>ニックネーム（ほかの人に見える名前）
         <input name="nickname" value="{{ user.nickname }}" maxlength="32" autocomplete="nickname" placeholder="例：ひかり" aria-describedby="nick-hint">
       </label>
-      <p class="hint" id="nick-hint">フォローや評価のときに表示されます。空のままだと「ユーザー{{ user.id }}」になります。メールアドレスはほかの人に見せません。</p>
+      <p class="hint" id="nick-hint">{{ "貸し手に表示されます。" if simple else "フォローや評価のときに表示されます。" }}空のままだと「ユーザー{{ user.id }}」になります。メールアドレスはほかの人に見せません。</p>
       <label>Meta (Quest) のユーザー名
         <input name="meta_username" value="{{ user.meta_username }}" required pattern="[A-Za-z0-9._\-]{2,64}" autocomplete="username" autocapitalize="off" spellcheck="false" aria-describedby="meta-hint">
       </label>

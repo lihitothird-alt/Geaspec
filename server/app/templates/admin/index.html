@@ -65,6 +65,14 @@
             <input name="vpn_borrower_tag" placeholder="tag:borrower-pc1" aria-label="借り手タグ">
             <button class="btn small">承認する</button>
           </form>
+          {% else %}
+          <details class="vpn-edit"><summary class="small">接続先を変える</summary>
+            <form method="post" action="/admin/hosts/{{ h.id }}/vpn" class="approve-form">
+              <input name="vpn_address" value="{{ h.vpn_address }}" placeholder="接続先 100.x.y.z（空なら直接接続）" aria-label="接続先 (Tailscale の IP)">
+              <input name="vpn_borrower_tag" value="{{ h.vpn_borrower_tag }}" placeholder="tag:borrower-pc1" aria-label="借り手タグ">
+              <button class="btn small">保存</button>
+            </form>
+          </details>
           {% endif %}
           <div class="actions">
             <a class="btn small" href="/admin/hosts/{{ h.id }}/schedule">貸し出す時間</a>
