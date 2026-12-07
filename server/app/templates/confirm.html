@@ -20,7 +20,8 @@
       <dl class="kv">
         <dt>PC</dt><dd>{{ slot.host.name }}{% if slot.host.spec_text %}<br><span class="muted small">{{ slot.host.spec_text }}</span>{% endif %}</dd>
         <dt>利用時間</dt><dd>{{ play_minutes|minutes_text }}<small class="muted">（最後の {{ turnover_minutes }}分は PC の片づけと次の人の準備）</small></dd>
-        <dt>Meta ユーザー名</dt><dd>{{ user.meta_username }}</dd>
+        <dt>Meta ユーザー名</dt>
+        <dd>{% if user.meta_username %}{{ user.meta_username }} <a class="small muted meta-change" href="/account?next=/slots/{{ slot.id }}/confirm{% if until %}%3Funtil%3D{{ until }}{% endif %}">変更</a>{% else %}<span class="muted">未設定（下で先に入れてください）</span>{% endif %}</dd>
       </dl>
     </div>
     <div class="ticket-stub">
@@ -29,6 +30,24 @@
     </div>
   </div>
 
+  {% if needs_meta %}
+  <div class="card meta-inline-card" id="meta-setup">
+    <div class="meta-inline-head">
+      <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg>
+      <h2>先に Meta（Quest）のユーザー名を入れてください</h2>
+    </div>
+    <p class="muted small">貸し手が Virtual Desktop Streamer に登録して、あなたの Quest だけが接続できるようにします。Quest の「設定 → アカウント」で確認できます。<strong>VRChat のユーザー名ではありません。</strong></p>
+    <p class="path" aria-hidden="true"><span class="chip">設定</span>→<span class="chip">アカウント</span></p>
+    <form method="post" action="/account" class="meta-inline-form">
+      <input type="hidden" name="next" value="/slots/{{ slot.id }}/confirm{% if until %}?until={{ until }}{% endif %}">
+      <div class="meta-inline-row">
+        <input type="text" name="meta_username" required pattern="[A-Za-z0-9._\-]{2,64}" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="例：taro_quest" aria-label="Meta（Quest）のユーザー名">
+        <button class="btn">保存して予約へ進む</button>
+      </div>
+      <p class="muted small">英数字と . _ - で 2〜64 文字です。<a href="/guide#meta">見つけ方（画像つき）</a></p>
+    </form>
+  </div>
+  {% else %}
   {% if not free_mode %}
   <div class="card">
     <dl class="quote">
@@ -71,6 +90,7 @@
       {% endfor %}
     </div>
     <p class="muted">お支払い画面に移動します。お支払いが終わるまでの間、この枠は一時的に確保されます。</p>
+  {% endif %}
   {% endif %}
 </section>
 {% endblock %}

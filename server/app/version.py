@@ -1,12 +1,18 @@
 """予約サイト一式の版。agent/host_agent.py の AGENT_VERSION と同じにする (リリースは同じタグで出る)。"""
 
-VERSION = "0.7.56"
+VERSION = "0.7.57"
 RELEASE_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/tag/agent-v{VERSION}"
 # 貸す人の Windows アプリ (サイトと同じ版のもの)
 AGENT_SETUP_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/download/agent-v{VERSION}/GeaspecAgent-Setup-{VERSION}.exe"
 
 # Discord の「更新情報」に書く変更点 (テスターと運営が読む)。新しい版を出すときに足す
 CHANGES: dict[str, list[str]] = {
+    "0.7.57": [
+        "予約が入ったとき、貸し手の Geaspec アプリの画面と通知で「次の人の Meta ユーザー名」を案内し、ワンクリックコピー・Streamer を開く・貼り終わった ✓（準備済み）を返せるようにしました",
+        "Virtual Desktop Streamer の上限（最大 4 人）を超える予約があるときに、入れ替えの案内を出すようにしました",
+        "借りる人が Meta ユーザー名をまだ入れていないときは、予約ページ（空き枠・確認画面）でそのまま先に入れられるようにしました",
+        "予約ごとに借り手の Meta ユーザー名と Streamer の準備済み状態を記録するようにしました",
+    ],
     "0.7.56": [
         "Geaspec VR の入口に、空き枠があるときだけ「テストに参加している方は 空き枠を見て予約する」を出しました",
         "貸す人が、始まっている時間も（残りが 25 分以上あれば）貸し出しにできるようにしました",

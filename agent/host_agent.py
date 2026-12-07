@@ -57,7 +57,8 @@ else:  # テスト・dry-run 用に Windows 以外でも import できるよう�
     winreg = None  # type: ignore[assignment]
 
 AGENT_NAME = "GeaspecAgent"
-AGENT_VERSION = "0.7.56"
+AGENT_VERSION = "0.7.57"
+VD_MAX_USERNAMES = 4
 log = logging.getLogger(AGENT_NAME)
 
 # ---------------------------------------------------------------------------
@@ -118,6 +119,8 @@ class AgentConfig:
     streamer_path: Path = Path(DEFAULT_VD_PATH)
     # サーバーモードで渡される借り手の Meta ユーザー名 (Virtual Desktop の接続許可用)
     borrower_meta_username: str | None = None
+    # 貸し手が Virtual Desktop Streamer に貼り終わって「準備済み」にしたか
+    vd_ready: bool = False
     # 利用中は、この PC のキーボードとマウスを止める (VR の操作には影響しない)
     block_input: bool = True
     launch_delay_sec: float = 2.0
@@ -1230,16 +1233,22 @@ class HostAgent:
                 log.info("=== 終了処理が完了しました。クリーンな状態です ===")
 
     def _authorize_borrower(self) -> None:
-        """借り手の Meta ユーザー名だけが接続できるようにする。
+        """借り手の Meta ユーザー名の準備状況を確認して記録する。
 
-        TODO: Virtual Desktop Streamer が許可ユーザー名をどこに保存しているか
-        (設定ファイルかレジストリか) を実機で確認して実装する。
-        それまでは、運営が VD Streamer の画面で手動設定する。
+        Virtual Desktop Streamer の設定ファイルやレジストリは書き換えない
+        (規約とアップデートで壊れるリスクを避けるため)。
+        貸し手が Agent の画面からコピーして Streamer に貼り、✓ (準備済み) を押す運用。
         """
         name = self.cfg.borrower_meta_username
         if not name or self.cfg.streamer != "vd":
             return
-        msg = f"VD の接続許可ユーザーの自動設定は未実装です。手動で '{name}' を設定してください"
+        if self.cfg.vd_ready:
+            log.info("借り手の Meta ユーザー名 '%s' は Virtual Desktop Streamer 準備済みです", name)
+            return
+        msg = (
+            f"借り手の Meta ユーザー名 '{name}' の Streamer 準備が未確認です。"
+            "Virtual Desktop Streamer の「Oculus/Meta Username(s)」に貼ってください"
+        )
         log.warning(msg)
         self.warnings.append(msg)
 
@@ -1513,18 +1522,36 @@ class AgentStatus:
     # 利用の長さ (秒)。画面の残り時間のバーに使う
     session_total_seconds: float = 0.0
     last_poll_at: dt.datetime | None = None
-    # 次の予約 (この PC のローカル時刻)。画面に「あと何分で開始」を出す
+    # 次の予約 (この PC のローカル時刻)。画面に「あと何分で開始」と Meta ユーザー名を出す
     next_booking_id: int | None = None
     next_starts_at: dt.datetime | None = None
     next_ends_at: dt.datetime | None = None
+    next_meta_username: str = ""
+    next_vd_ready: bool = False
+    upcoming_meta_usernames: list[str] = field(default_factory=list)
     # ok / pending (運営の承認待ち) / paused (運営が受付を止めている)
     host_state: str = "ok"
-    # 新しい予約に気づいた回数。GUI はこれが増えたらウィンドウを前に出す
+    # 新しい予約に気づいた回数。GUI はこれが増えたらウィンドウを前に出し、通知を出す
     new_bookings: int = 0
     seen_booking_ids: set = field(default_factory=set)
 
 
 STATUS = AgentStatus()
+
+
+def open_streamer_window(streamer_path: Path) -> str | None:
+    """Virtual Desktop Streamer の設定画面を開く (設定ファイルやレジストリには一切触らない)。
+
+    起動済みであれば Streamer のウィンドウを前に出し、未起動なら起動する。
+    問題があれば画面に出せるやさしい日本語の理由を返し、成功すれば None。
+    """
+    if not streamer_path.is_file():
+        return "Virtual Desktop Streamer が見つかりません。先にこの PC に入れてください"
+    try:
+        subprocess.Popen([str(streamer_path)], cwd=str(streamer_path.parent))
+    except OSError as exc:
+        return f"Streamer を開けませんでした: {exc}"
+    return None
 
 
 def server_time_to_local(value: str) -> dt.datetime:
@@ -1541,9 +1568,12 @@ def local_to_server_time(value: dt.datetime) -> str:
 
 
 def update_next_booking(info: dict | None) -> None:
-    """ポーリングの結果から、次の予約の表示を更新する。"""
+    """ポーリングの結果から、次の予約の表示と Meta ユーザー名・準備状態を更新する。"""
     if not info:
         STATUS.next_booking_id = STATUS.next_starts_at = STATUS.next_ends_at = None
+        STATUS.next_meta_username = ""
+        STATUS.next_vd_ready = False
+        STATUS.upcoming_meta_usernames = []
         return
     try:
         booking_id = int(info["booking_id"])
@@ -1551,11 +1581,22 @@ def update_next_booking(info: dict | None) -> None:
         ends_at = server_time_to_local(str(info["ends_at"]))
     except (KeyError, TypeError, ValueError):
         return
+    meta = str(info.get("borrower_meta_username") or "").strip()
+    vd_ready = bool(info.get("vd_ready", False))
+    raw_upcoming = info.get("upcoming_meta_usernames")
+    if isinstance(raw_upcoming, list):
+        upcoming_metas = [str(item).strip() for item in raw_upcoming if str(item).strip()]
+    else:
+        upcoming_metas = [meta] if meta else []
+    STATUS.next_booking_id, STATUS.next_starts_at, STATUS.next_ends_at = booking_id, starts_at, ends_at
+    STATUS.next_meta_username = meta
+    STATUS.next_vd_ready = vd_ready
+    STATUS.upcoming_meta_usernames = upcoming_metas
     if booking_id not in STATUS.seen_booking_ids:
         STATUS.seen_booking_ids.add(booking_id)
-        log.info("予約が入っています: #%s %s〜%s", booking_id, f"{starts_at:%m/%d %H:%M}", f"{ends_at:%H:%M}")
+        meta_note = f" (Meta: {meta})" if meta else ""
+        log.info("予約が入っています: #%s %s〜%s%s", booking_id, f"{starts_at:%m/%d %H:%M}", f"{ends_at:%H:%M}", meta_note)
         STATUS.new_bookings += 1
-    STATUS.next_booking_id, STATUS.next_starts_at, STATUS.next_ends_at = booking_id, starts_at, ends_at
 
 
 CONNECTION_CODE_PREFIX = "geaspec1:"
@@ -1671,6 +1712,15 @@ class ServerClient:
     def started(self, booking_id: int) -> None:
         self._request("POST", f"/api/agent/bookings/{booking_id}/started", {})
 
+    def mark_vd_ready(self, booking_id: int, ready: bool = True) -> dict | None:
+        """Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わったこと (準備済み) をサーバーへ返す。"""
+        return self._request(
+            "POST",
+            f"/api/agent/bookings/{booking_id}/vd-ready",
+            {"ready": bool(ready)},
+            error_body=True,
+        )
+
     def upload_screenshots(self, booking_id: int, data: bytes, count: int) -> bool:
         delay = 2.0
         for attempt in range(3):
@@ -1744,6 +1794,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         cfg,
         duration_min=remaining / 60,
         borrower_meta_username=job.get("borrower_meta_username") or None,
+        vd_ready=bool(job.get("vd_ready", False)),
         wipe_targets=list(cfg.wipe_targets),
     )
     agent = HostAgent(session_cfg, home)

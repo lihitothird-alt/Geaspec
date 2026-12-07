@@ -33,6 +33,10 @@ ADDED_COLUMNS = {
     "users": {"nickname": "VARCHAR(32) NOT NULL DEFAULT ''", "discord_thread": "VARCHAR(64) NOT NULL DEFAULT ''",
               # 足す前からいる人は、確認済みとして扱う (いきなり予約できなくならないように)
               "email_verified": "BOOLEAN NOT NULL DEFAULT TRUE"},
+    "bookings": {
+        "meta_username": "VARCHAR(64) NOT NULL DEFAULT ''",
+        "vd_ready_at": "DATETIME",
+    },
 }
 
 

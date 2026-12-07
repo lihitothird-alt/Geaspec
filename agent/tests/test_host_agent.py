@@ -720,3 +720,35 @@ class VpnIsOptionalTest(unittest.TestCase):
         with mock.patch.object(host_agent, "is_interface_up", return_value=False):
             self.assertTrue(agent.check_vpn())
         self.assertTrue(any("Tailscale" in w for w in agent.warnings))
+
+
+class VdAuthorizationPolicyTest(unittest.TestCase):
+    """Virtual Desktop の設定ファイルやレジストリを書き換えないことを確認する。"""
+
+    def test_authorize_borrower_only_logs_and_checks_vd_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_agent = HostAgent(
+                AgentConfig(1, dry_run=True, borrower_meta_username="alice_vr", vd_ready=True),
+                Path(tmp),
+            )
+            ready_agent._authorize_borrower()
+            self.assertEqual(ready_agent.warnings, [])
+
+            unready_agent = HostAgent(
+                AgentConfig(1, dry_run=True, borrower_meta_username="bob_vr", vd_ready=False),
+                Path(tmp),
+            )
+            unready_agent._authorize_borrower()
+            self.assertTrue(any("bob_vr" in w for w in unready_agent.warnings))
+
+    def test_server_client_mark_vd_ready_posts_expected_endpoint(self):
+        client = host_agent.ServerClient("https://example.test", "pcvr_secret")
+        with mock.patch.object(client, "_request", return_value={"ok": True, "vd_ready": True}) as req:
+            resp = client.mark_vd_ready(12, ready=True)
+        self.assertEqual(resp, {"ok": True, "vd_ready": True})
+        req.assert_called_once_with(
+            "POST",
+            "/api/agent/bookings/12/vd-ready",
+            {"ready": True},
+            error_body=True,
+        )
