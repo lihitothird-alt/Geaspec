@@ -4,7 +4,7 @@
   2 秒ごとに次を表示する：
    - Quest の側と Tailscale の側を流れる量（Mbps）。映像が流れると数十 Mbps になる
    - Quest の側に見える相手（Quest のアドレス）
-   - NAT を通った通信（Quest → home-pc の Tailscale アドレス など）
+   - NAT を通った通信（Quest → lender-pc の Tailscale アドレス など）
   Ctrl+C で止める。
 #>
 param([int]$IntervalSec = 2)

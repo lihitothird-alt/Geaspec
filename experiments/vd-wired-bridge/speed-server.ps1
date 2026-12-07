@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  速さを測るための「送り手」（home-pc で、管理者の PowerShell で実行）。
+  速さを測るための「送り手」（lender-pc で、管理者の PowerShell で実行）。
   precheck.ps1 がつなぎに来たら、10 秒間データを送り続ける。
 
 .DESCRIPTION

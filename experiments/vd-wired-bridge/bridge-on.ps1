@@ -16,10 +16,10 @@
 
   -Mode Nat（ふつうはこちら）
      Windows の NAT（New-NetNat）で、Quest の通信をノート PC の Tailscale の
-     アドレス（100.x.x.x）に置きかえて home-pc へ送る。home-pc 側の設定は不要。
+     アドレス（100.x.x.x）に置きかえて lender-pc へ送る。lender-pc 側の設定は不要。
   -Mode Route（予備）
      ノート PC を Tailscale の「サブネット ルーター」にする。Quest のアドレスが
-     そのまま home-pc に見える。Tailscale の管理画面でルートの承認が必要。
+     そのまま lender-pc に見える。Tailscale の管理画面でルートの承認が必要。
 
 .EXAMPLE
   .\bridge-on.ps1 -Side Usb -InterfaceIndex 23   # USB はこの形がおすすめ（番号は adapters.ps1 で確認）
@@ -175,15 +175,15 @@ Write-Step '3. これから次のことをします'
 Write-Host ("  (1) IP 転送を「有効」にする（いまだけ。再起動や抜き差しで消える）：{0}（今: {1}）と {2}（今: {3}）" -f $sideAdapter.Name, $sideIf.Forwarding, $tsAdapter.Name, $tsIf.Forwarding)
 if ($Mode -eq 'Nat') {
     Write-Host ("  (2) Windows の NAT を作る：New-NetNat -Name {0} -InternalIPInterfaceAddressPrefix {1}" -f $NatName, $sidePrefix)
-    Write-Host  '      → Quest から home-pc への通信は、このノート PC の Tailscale アドレスから来たように見えます。'
+    Write-Host  '      → Quest から lender-pc への通信は、このノート PC の Tailscale アドレスから来たように見えます。'
 }
 else {
     Write-Host ("  (2) Tailscale のルートを広告する：tailscale set --advertise-routes={0}" -f ($newRoutes -join ','))
     Write-Host ("      （今の広告：{0}）" -f $(if ($prevRoutes.Count) { $prevRoutes -join ',' } else { 'なし' }))
     Write-Host  '      → このあと Tailscale の管理画面（Machines → このノート PC → Edit route settings）で承認が必要です。'
-    Write-Host  '      → home-pc 側は「Use Tailscale subnets」（accept-routes）が有効である必要があります。'
+    Write-Host  '      → lender-pc 側は「Use Tailscale subnets」（accept-routes）が有効である必要があります。'
 }
-Write-Host  '  しないこと：home-pc の設定変更、ファイアウォールの変更、秘密の値の保存。'
+Write-Host  '  しないこと：lender-pc の設定変更、ファイアウォールの変更、秘密の値の保存。'
 Write-Host  '  途中で失敗したら：その場で自動的に元に戻します。'
 Write-Host ("  元に戻す方法：.\bridge-off.ps1（USB を抜く・ホットスポットを止める「前」に。記録ファイル: {0}）" -f $StateFile)
 
@@ -243,6 +243,6 @@ catch {
 }
 
 Write-Step '5. できました'
-Write-Host "  Quest の側の範囲 $sidePrefix から Tailscale（home-pc）へ通れるようにしました。"
+Write-Host "  Quest の側の範囲 $sidePrefix から Tailscale（lender-pc）へ通れるようにしました。"
 Write-Host '  次に：別の管理者 PowerShell で .\watch.ps1 を動かしながら、Quest の Virtual Desktop を開いてください。'
 Write-Host '  終わったら：.\bridge-off.ps1（USB を抜く・ホットスポットを止める前に）'

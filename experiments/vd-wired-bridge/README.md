@@ -2,10 +2,13 @@
 
 この実験で確かめたいことは 1 つです。
 
-> **Quest を USB でノート PC につなぎ、Virtual Desktop（VD）を開くだけで、Tailscale の先にある home-pc の画面が映るか。**
+> **貸し手の PC について**：この手順書の `lender-pc` は **貸し手の PC（杉井さんがコワーキングスペースに置く Windows の PC）** です。
+> `home-pc`（大学から借りている PC）は開発・テストに使えないので、貸し手役にも実験の相手にもしません。Tailscale の共有アカウント（tailnet）にも入れないでください。
+
+> **Quest を USB でノート PC につなぎ、Virtual Desktop（VD）を開くだけで、Tailscale の先にある lender-pc の画面が映るか。**
 
 ```
-home-pc（GPU、VD Streamer）
+lender-pc（GPU、VD Streamer）
    │  Tailscale（インターネットの上の専用の道）
 借り手のノート PC（Windows 11）  ← ここで「USB の側」と「Tailscale の側」をつなぐ
    │  USB ケーブル（VD ベータの有線モード＝USB NCM）  … 手順 A
@@ -36,9 +39,9 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 ### 分からないこと（この実験で確かめる）
 
-1. **VD の USB モードは「USB の先の PC（ノート PC）の Streamer」だけを相手にするのか、クラウドで見つけた別の PC（home-pc）にも USB を通って行くのか。**
+1. **VD の USB モードは「USB の先の PC（ノート PC）の Streamer」だけを相手にするのか、クラウドで見つけた別の PC（lender-pc）にも USB を通って行くのか。**
 2. **Quest の USB 側のアドレスを誰が配るのか**（ノート PC に Streamer がないとき、USB のネットワークが出てくるのかも含めて）。
-3. **home-pc の Streamer がクラウドに Tailscale のアドレス（100.x.x.x）も登録するか。** 登録すれば、Quest はノート PC 経由で 100.x へ行ける（下の仮説 1）。
+3. **lender-pc の Streamer がクラウドに Tailscale のアドレス（100.x.x.x）も登録するか。** 登録すれば、Quest はノート PC 経由で 100.x へ行ける（下の仮説 1）。
 4. Quest が USB をふつうのネットの出口として使うか（Wi-Fi を切ったとき、USB だけでクラウドに届くか）。
 5. 必要な OS の数字（v2.4 / v2.5）が、Quest の設定画面に出るバージョンのどれにあたるか。
 
@@ -46,9 +49,9 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 | 仮説 | 中身 | 当たったときの見え方 |
 |---|---|---|
-| 仮説 1（ねらい） | クラウドで home-pc が見つかり、Quest はノート PC 経由で home-pc の 100.x へ行く | つながる。home-pc の `show-vd-connection.ps1` に **相手 100.x.x.x「Tailscale 経由」** |
+| 仮説 1（ねらい） | クラウドで lender-pc が見つかり、Quest はノート PC 経由で lender-pc の 100.x へ行く | つながる。lender-pc の `show-vd-connection.ps1` に **相手 100.x.x.x「Tailscale 経由」** |
 | 仮説 2 | Allow remote connections のせいで、Tailscale を通らずインターネット直で行く | つながる。でも相手が **グローバル IP「インターネット直」** |
-| 仮説 3 | USB モードは USB の先の PC しか相手にしない | home-pc が一覧に出ない、または Wi-Fi で行く |
+| 仮説 3 | USB モードは USB の先の PC しか相手にしない | lender-pc が一覧に出ない、または Wi-Fi で行く |
 
 ---
 
@@ -57,7 +60,7 @@ Quest（VD を操作するだけ。開発者モードなし）
 ### 1-1. このフォルダを両方の PC に置く
 
 1. ブラウザで GitHub のこのブランチを開き、「**Code**」→「**Download ZIP**」。
-2. ZIP を開き、`experiments\vd-wired-bridge` を **ノート PC と home-pc の両方** の `C:\geaspec-exp` にコピーする。
+2. ZIP を開き、`experiments\vd-wired-bridge` を **ノート PC と lender-pc の両方** の `C:\geaspec-exp` にコピーする。
 3. スクリプトの動かし方（以下、毎回この形）：
    1. スタート ボタンを右クリック →「**ターミナル (管理者)**」。「このアプリがデバイスに変更を加えることを許可しますか?」→「**はい**」。
    2. 次の 3 行を入れる（1 行ずつ Enter）。
@@ -72,14 +75,14 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 1. https://tailscale.com/download から入れて、**同じアカウント（同じ tailnet）** でログインする。
 2. タスクバーの Tailscale アイコン → 自分の PC 名の下に「**Connected**」と出ていれば OK。
-3. home-pc の名前を確かめる：ノート PC で `tailscale status` → 2 列目が名前。この手順書は `home-pc` と書きます。ちがう名前なら、スクリプトに `-Target <名前>` を付けてください。
+3. lender-pc の名前を確かめる：ノート PC で `tailscale status` → 2 列目が名前。この手順書は `lender-pc`（貸し手の PC＝コワーキングの PC）と書きます。貸し手の PC の Tailscale のマシン名を `lender-pc` にしておくと、そのまま使えます。ちがう名前なら、スクリプトに `-Target <名前>` を付けてください。
 
-### 1-3. VD Streamer（home-pc）
+### 1-3. VD Streamer（lender-pc）
 
-1. home-pc に **ベータ版 Streamer** を入れる：`https://download.vrdesktop.net/files/beta/VirtualDesktop.Streamer.Setup.exe`
+1. lender-pc に **ベータ版 Streamer** を入れる：`https://download.vrdesktop.net/files/beta/VirtualDesktop.Streamer.Setup.exe`
 2. Streamer の画面で、ユーザー名の欄（「**Meta Username**」など）に **杉井さんの Meta ユーザー名** を入れて「**SAVE**」。
 3. 「**Allow remote connections**」に **チェックを入れる**（手順 A-4-2 で外して比べます）。
-4. home-pc は **起動したまま・スリープしない** ようにしておく。
+4. lender-pc は **起動したまま・スリープしない** ようにしておく。
 
 ### 1-4. Quest の VD をベータに
 
@@ -101,7 +104,7 @@ Quest（VD を操作するだけ。開発者モードなし）
 
 ## 2. 事前チェック（約 10 分）
 
-1. **home-pc で**（管理者のターミナル）：
+1. **lender-pc で**（管理者のターミナル）：
    ```powershell
    .\speed-server.ps1
    ```
@@ -116,14 +119,14 @@ Quest（VD を操作するだけ。開発者モードなし）
    |---|---|---|---|
    | Tailscale の経路 | `direct（直接）` | `最初は DERP、のちに direct` | `DERP（中継）` |
    | 往復の遅れ（平均） | 20 ms 未満 | 40 ms 未満 | 60 ms 以上 |
-   | home-pc → ノート PC の速さ | 80 Mbps 以上 | 40 Mbps 以上 | 30 Mbps 未満 |
+   | lender-pc → ノート PC の速さ | 80 Mbps 以上 | 40 Mbps 以上 | 30 Mbps 未満 |
 
-4. home-pc の speed-server は 5 回測ると自動で終わります。途中でやめるときは **Ctrl+C** で止めてください（どちらでも一時ルールは消えます）。
-   **ウィンドウの × で閉じると、ファイアウォールの一時ルールが残ります。** 閉じてしまったら、home-pc の管理者ターミナルで `.\speed-server.ps1 -Cleanup` を実行してください。
+4. lender-pc の speed-server は 5 回測ると自動で終わります。途中でやめるときは **Ctrl+C** で止めてください（どちらでも一時ルールは消えます）。
+   **ウィンドウの × で閉じると、ファイアウォールの一時ルールが残ります。** 閉じてしまったら、lender-pc の管理者ターミナルで `.\speed-server.ps1 -Cleanup` を実行してください。
 
 **direct にならないとき**：ノート PC の回線を変える（スマホのテザリング ↔ 別の Wi-Fi）。`tailscale netcheck` に `MappingVariesByDestIP: true` や `UDP: false` が出る回線は直接になりにくいです。DERP のままでも実験は進められますが、記録表に「DERP」と書いてください（遅れの数字がまったく変わるため）。
 
-> 実験のあいだに経路が変わることがあります。各テストの直前に `tailscale ping home-pc` を 1 回打ち、`via <数字>:<数字>` なら direct、`via DERP(...)` なら中継、と記録してください。
+> 実験のあいだに経路が変わることがあります。各テストの直前に `tailscale ping lender-pc` を 1 回打ち、`via <数字>:<数字>` なら direct、`via DERP(...)` なら中継、と記録してください。
 
 ---
 
@@ -182,29 +185,29 @@ A-1 で記録した **番号** を付けて実行します（`23` のところ�
    cd C:\geaspec-exp; Set-ExecutionPolicy -Scope Process Bypass -Force
    .\watch.ps1
    ```
-4. **home-pc で**、見張りを動かす（管理者でなくてよい）：
+4. **lender-pc で**、見張りを動かす（管理者でなくてよい）：
    ```powershell
    .\show-vd-connection.ps1 -Watch
    ```
 
-### A-4. Quest の VD で home-pc が出るか（テストの本番）
+### A-4. Quest の VD で lender-pc が出るか（テストの本番）
 
-各テストの前に `tailscale ping home-pc` で direct / DERP を記録します。
+各テストの前に `tailscale ping lender-pc` で direct / DERP を記録します。
 
-| テスト | Quest の Wi-Fi | home-pc の Allow remote connections | 見ること |
+| テスト | Quest の Wi-Fi | lender-pc の Allow remote connections | 見ること |
 |---|---|---|---|
-| **A-4-1** | オフ | **オン** | 一覧に home-pc が出るか。つながるか。相手は 100.x か |
+| **A-4-1** | オフ | **オン** | 一覧に lender-pc が出るか。つながるか。相手は 100.x か |
 | **A-4-2** | オフ | **オフ** | Tailscale だけで通るか（仮説 1 と 2 の区別） |
 | **A-4-3** | **オン**（ふだんの Wi-Fi） | オン | Wi-Fi があると USB を使うか、Wi-Fi で行くか |
 
-1. Quest で VD を開き、PC の一覧（「**Computers**」など）を見る。**home-pc が出るか** と、出た画面の文言を記録。
-2. home-pc を選んでつなぐ。つながったら：
-   - **home-pc の画面**：`show-vd-connection.ps1` の行を記録。
+1. Quest で VD を開き、PC の一覧（「**Computers**」など）を見る。**lender-pc が出るか** と、出た画面の文言を記録。
+2. lender-pc を選んでつなぐ。つながったら：
+   - **lender-pc の画面**：`show-vd-connection.ps1` の行を記録。
      - `相手 100.x.x.x … Tailscale 経由（ねらいどおり）` → **仮説 1 が当たり**
      - `インターネット直（Tailscale ではない）` → **仮説 2**。A-4-2 で Allow remote を外して比べる
    - **ノート PC の `watch.ps1`**：「Quest の側：Quest へ ○○ Mbps」が数十 Mbps になっていれば **映像は USB を流れている**。「NAT を通った通信」に `← Tailscale へ` の行が出ていれば、Quest → ノート PC → Tailscale の道を通っている。
 3. つながったら **遅れ・ビットレート・カクつき** を測る（下の「計り方」）。
-4. A-4-2 のときは、home-pc の Streamer で Allow remote connections を外して「SAVE」（あれば）→ Quest の VD をいったん閉じて開き直す。
+4. A-4-2 のときは、lender-pc の Streamer で Allow remote connections を外して「SAVE」（あれば）→ Quest の VD をいったん閉じて開き直す。
 
 #### 計り方（各テスト 5 分）
 
@@ -214,9 +217,9 @@ A-1 で記録した **番号** を付けて実行します（`23` のところ�
 
 #### 成功・失敗の見分け方
 
-- **成功（ねらいどおり）**：home-pc が一覧に出て映る ＋ `show-vd-connection` の相手が **100.x.x.x** ＋ `watch.ps1` の「Quest の側」が数十 Mbps。
+- **成功（ねらいどおり）**：lender-pc が一覧に出て映る ＋ `show-vd-connection` の相手が **100.x.x.x** ＋ `watch.ps1` の「Quest の側」が数十 Mbps。
 - **半分成功**：映るが、相手が **グローバル IP**（Tailscale を通っていない）、または Quest の側がほぼ 0 Mbps（Wi-Fi で流れている）。
-- **失敗**：home-pc が一覧に出ない、出てもつながらない。→ 「6. うまくいかないとき」で文言ごとに切り分け、出た文言を記録。
+- **失敗**：lender-pc が一覧に出ない、出てもつながらない。→ 「6. うまくいかないとき」で文言ごとに切り分け、出た文言を記録。
 
 ### A-5. 手順 A の片づけ
 
@@ -236,7 +239,7 @@ A-1 で記録した **番号** を付けて実行します（`23` のところ�
    .\bridge-on.ps1 -Side Hotspot
    ```
    `y`。範囲が `192.168.137.0/24` と出るはずです。
-4. もう 1 つのターミナルで `.\watch.ps1`、home-pc で `.\show-vd-connection.ps1 -Watch`。
+4. もう 1 つのターミナルで `.\watch.ps1`、lender-pc で `.\show-vd-connection.ps1 -Watch`。
 5. **B-1**（Allow remote オン）、**B-2**（Allow remote オフ）を、A-4 と同じように試して記録する。
 6. 片づけ：**ホットスポットを止める前に** `.\bridge-off.ps1` → そのあとホットスポットのスイッチを **オフ**。
 
@@ -246,8 +249,8 @@ A-1 で記録した **番号** を付けて実行します（`23` のところ�
 
 `record-sheet.md` に書きます。いちばん大事なのは次の 4 つです。
 
-1. **Tailscale が direct か DERP か**（各テストの直前の `tailscale ping home-pc`）
-2. **home-pc が一覧に出たか／つながったか／VD の画面の文言**
+1. **Tailscale が direct か DERP か**（各テストの直前の `tailscale ping lender-pc`）
+2. **lender-pc が一覧に出たか／つながったか／VD の画面の文言**
 3. **`show-vd-connection` の相手のアドレスと種類**（100.x か、それ以外か）
 4. **VD の表示する遅れ（Latency・Networking）とビットレート、体感（5 段階）**
 
@@ -259,28 +262,28 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 
 | 出たもの | 考えられること | やってみること |
 |---|---|---|
-| `adapters.ps1` で **何も新しく出ない**（**A-0**） | 充電専用の線／Quest で許可していない／VD は「USB の先の PC に Streamer があるとき」だけ USB を使う（分からないことの 1・2） | ①線を替える ②Quest の許可の画面を探す ③**ノート PC にもベータ版 Streamer を入れ**（同じ Meta ユーザー名）、VD で **ノート PC 自身** が USB で映るか試す。映るなら、Streamer を動かしたまま A-1 からやり直し、一覧で **home-pc のほう** を選ぶ |
-| PC の一覧に **何も出ない**／`No computers found` など | Quest がクラウドに届いていない（Wi-Fi オフで USB にインターネットがない）／ユーザー名ちがい | ①A-2（共有）をしたか ②home-pc の Streamer のユーザー名 ③A-4-3（Wi-Fi オン）で出るか |
-| 一覧にノート PC だけ出て **home-pc が出ない** | home-pc の Streamer が止まっている／ベータでない | home-pc で Streamer を開き直す。`show-vd-connection.ps1` に「VD のプロセス」が出るか |
+| `adapters.ps1` で **何も新しく出ない**（**A-0**） | 充電専用の線／Quest で許可していない／VD は「USB の先の PC に Streamer があるとき」だけ USB を使う（分からないことの 1・2） | ①線を替える ②Quest の許可の画面を探す ③**ノート PC にもベータ版 Streamer を入れ**（同じ Meta ユーザー名）、VD で **ノート PC 自身** が USB で映るか試す。映るなら、Streamer を動かしたまま A-1 からやり直し、一覧で **lender-pc のほう** を選ぶ |
+| PC の一覧に **何も出ない**／`No computers found` など | Quest がクラウドに届いていない（Wi-Fi オフで USB にインターネットがない）／ユーザー名ちがい | ①A-2（共有）をしたか ②lender-pc の Streamer のユーザー名 ③A-4-3（Wi-Fi オン）で出るか |
+| 一覧にノート PC だけ出て **lender-pc が出ない** | lender-pc の Streamer が止まっている／ベータでない | lender-pc で Streamer を開き直す。`show-vd-connection.ps1` に「VD のプロセス」が出るか |
 | `Not on same network` など「同じネットワークにない」 | クラウドでは見つかったが、遠い PC として扱われ、Allow remote が オフ | Allow remote を オン にして比べる（記録すること自体が結果です） |
-| `Computer is unreachable`／`Unable to connect` など「届かない」 | 見つかったが道が通っていない | `watch.ps1` の「NAT を通った通信」に `← Tailscale へ` が **出ない** → Quest がノート PC を通っていない（Wi-Fi 側へ出た／USB が出口になっていない）。**出るのにつながらない** → home-pc のファイアウォール（VD Streamer の許可が「パブリック」で止まっている等）か Tailscale の ACL |
+| `Computer is unreachable`／`Unable to connect` など「届かない」 | 見つかったが道が通っていない | `watch.ps1` の「NAT を通った通信」に `← Tailscale へ` が **出ない** → Quest がノート PC を通っていない（Wi-Fi 側へ出た／USB が出口になっていない）。**出るのにつながらない** → lender-pc のファイアウォール（VD Streamer の許可が「パブリック」で止まっている等）か Tailscale の ACL |
 | つながるが **カクつく** | DERP 中継／速さ不足／ホットスポットの電波 | `tailscale ping` で DERP か確認。VD のビットレートを下げる（例：50 Mbps）。速さが足りないときは回線を変える |
-| `bridge-on.ps1` が「**すでに Windows の NAT があります**」で止まる | Hyper-V・WSL・Docker などが NAT を使っている（Windows の NAT は 1 つだけ） | `.\bridge-on.ps1 -Side Usb -Mode Route` を試す（Tailscale の管理画面の「Machines」→ ノート PC →「**Edit route settings**」で `192.168.137.0/24` などを承認。home-pc は Tailscale の「Use Tailscale subnets」がオン）。または一時的にその NAT を使うソフトを止める |
+| `bridge-on.ps1` が「**すでに Windows の NAT があります**」で止まる | Hyper-V・WSL・Docker などが NAT を使っている（Windows の NAT は 1 つだけ） | `.\bridge-on.ps1 -Side Usb -Mode Route` を試す（Tailscale の管理画面の「Machines」→ ノート PC →「**Edit route settings**」で `192.168.137.0/24` などを承認。lender-pc は Tailscale の「Use Tailscale subnets」がオン）。または一時的にその NAT を使うソフトを止める |
 | `bridge-on.ps1` が「**ぶつかるかもしれないネットワークが動いています**」で止まる | WSL2・Hyper-V（vEthernet）や別の VPN が動いている。これらは見えない NAT を使うことがある | `wsl --shutdown`、Docker Desktop を終了、VPN を切ってからもう一度。止められないときは `-Mode Route` |
 | `bridge-on.ps1` が「**選べません**」で止まる | 選んだ番号がふだんのインターネットの出口（Wi-Fi・有線・USB の LAN・ドック）や vEthernet・VPN | `.\adapters.ps1` で、USB をつないだあとに **新しく出た** 番号を選び直す |
 | `bridge-on.ps1` が「**すでに転送が有効です**」「**前回の NAT が残っています**」で止まる | 前回の片づけ忘れ | `.\bridge-off.ps1` を先に実行 |
 | 「**Tailscale のネットワークが見つかりません／切れています**」 | Tailscale が止まっている | タスクバーの Tailscale →「Connect」 |
-| `precheck.ps1` の速さが「**未測定**」 | home-pc で speed-server が動いていない／終わった | home-pc で `.\speed-server.ps1` を動かしてからもう一度 |
+| `precheck.ps1` の速さが「**未測定**」 | lender-pc で speed-server が動いていない／終わった | lender-pc で `.\speed-server.ps1` を動かしてからもう一度 |
 
 ### 時間が余ったら（任意）：Exit Node
 
-調査メモのテスト③。home-pc をノート PC のインターネットの出口にすると、Quest も home-pc と同じグローバル IP から出るので、VD が「同じネットワーク」と思うかを見られます。
+調査メモのテスト③。lender-pc をノート PC のインターネットの出口にすると、Quest も lender-pc と同じグローバル IP から出るので、VD が「同じネットワーク」と思うかを見られます。
 
-1. home-pc：`tailscale set --advertise-exit-node` → Tailscale の管理画面で home-pc の「Edit route settings」→「Use as exit node」を承認。
-2. ノート PC：`tailscale set --exit-node=home-pc --exit-node-allow-lan-access`
+1. lender-pc：`tailscale set --advertise-exit-node` → Tailscale の管理画面で lender-pc の「Edit route settings」→「Use as exit node」を承認。
+2. ノート PC：`tailscale set --exit-node=lender-pc --exit-node-allow-lan-access`
 3. A-4 か B と同じように試す。
-4. 戻す：ノート PC `tailscale set --exit-node=`、home-pc `tailscale set --advertise-exit-node=false`。
-   ※このあいだ、ノート PC のインターネットは全部 home-pc 経由になります。
+4. 戻す：ノート PC `tailscale set --exit-node=`、lender-pc `tailscale set --advertise-exit-node=false`。
+   ※このあいだ、ノート PC のインターネットは全部 lender-pc 経由になります。
 
 ---
 
@@ -293,13 +296,13 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 3. ノート PC：`-Mode Route` を使った場合は、Tailscale の管理画面（https://login.tailscale.com/admin/machines）→ ノート PC の「…」→「**Edit route settings**」で、実験で承認したルート（`192.168.137.0/24` など）のチェックを外す。
 4. ノート PC：A-0 で Streamer を入れた場合は、タスクバーから終了（いらなければ「アプリ」からアンインストール）。
 5. Exit Node を試した場合は、上の「戻す」を実行。
-6. home-pc：Allow remote connections を、実験前の状態に戻す。
-7. home-pc：speed-server の一時ルールが残っていないか確かめる（× で閉じた場合の保険。管理者ターミナルで）：
+6. lender-pc：Allow remote connections を、実験前の状態に戻す。
+7. lender-pc：speed-server の一時ルールが残っていないか確かめる（× で閉じた場合の保険。管理者ターミナルで）：
    ```powershell
    .\speed-server.ps1 -Cleanup
    ```
    「一時ルール…はありません」か「消しました」と出れば OK。
-8. home-pc：ベータ版 Streamer をふつうの版に戻したいときは、https://www.vrdesktop.net/ からふつうの版の Streamer を入れ直す（上書きでよい）。
+8. lender-pc：ベータ版 Streamer をふつうの版に戻したいときは、https://www.vrdesktop.net/ からふつうの版の Streamer を入れ直す（上書きでよい）。
 9. Quest：Wi-Fi をふだんのものに戻す。VD をベータから戻したいときは、アイコン長押し →「設定」→「リリースチャンネル」で LIVE（ふつうの版）に戻す。
 10. `C:\geaspec-exp` にできた `bridge-state.json` / `adapters-before.json` は消してかまいません（秘密の値は入っていません）。
 
@@ -310,13 +313,13 @@ VD の英語の文言は版によって少しちがいます。**出た文言を
 | ファイル | どこで | 管理者 | 変更するか | 中身 |
 |---|---|---|---|---|
 | `precheck.ps1` | ノート PC | いらない | しない | Tailscale の direct/DERP・遅れ・速さ |
-| `speed-server.ps1` | home-pc | いる | 一時ルールを作って最後に消す（残ったら `-Cleanup`） | 速さを測るためにデータを送る |
+| `speed-server.ps1` | lender-pc | いる | 一時ルールを作って最後に消す（残ったら `-Cleanup`） | 速さを測るためにデータを送る |
 | `adapters.ps1` | ノート PC | いらない | しない | USB で新しく出たネットワークを表示 |
 | `bridge-on.ps1` | ノート PC | いる | する（記録して確認を取る。失敗したらその場で戻す） | Quest の側と Tailscale の側をつなぐ（IP 転送＋NAT、または Tailscale のサブネット ルート） |
 | `bridge-off.ps1` | ノート PC | いる | 元に戻す | bridge-on の変更を戻す |
 | `bridge-common.ps1` | — | — | — | bridge-on / bridge-off が使う共通の関数（直接は実行しない） |
 | `watch.ps1` | ノート PC | いる | しない | 流れる量・Quest のアドレス・NAT の通信を 2 秒ごとに表示 |
-| `show-vd-connection.ps1` | home-pc | いらない | しない | VD に「どこから」つながっているか |
+| `show-vd-connection.ps1` | lender-pc | いらない | しない | VD に「どこから」つながっているか |
 | `record-sheet.md` | — | — | — | 記録表 |
 
 ## 調べた資料

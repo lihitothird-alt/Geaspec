@@ -1,23 +1,23 @@
 ﻿<#
 .SYNOPSIS
   事前チェック（借り手のノート PC で実行。管理者でなくてよい）。
-  Tailscale で home-pc と「直接」つながるか、往復の遅れ、home-pc からの速さの目安を表示する。
+  Tailscale で lender-pc と「直接」つながるか、往復の遅れ、lender-pc からの速さの目安を表示する。
 
 .DESCRIPTION
-  1. tailscale status（自分がログインしているか、home-pc が見えるか）
+  1. tailscale status（自分がログインしているか、lender-pc が見えるか）
   2. tailscale netcheck（この回線で直接つながりやすいか）
   3. tailscale ping を 10 回（direct＝直接 か DERP＝中継 か、遅れ）
   4. ふつうの ping を 20 回（平均・最大・失敗の数）
-  5. 速さ：home-pc で speed-server.ps1 を動かしているときだけ、home-pc → ノート PC の速さを 10 秒測る
-     （VD の映像は home-pc の「上り」で送られるので、これが目安になる）
+  5. 速さ：lender-pc で speed-server.ps1 を動かしているときだけ、lender-pc → ノート PC の速さを 10 秒測る
+     （VD の映像は lender-pc の「上り」で送られるので、これが目安になる）
   何も変更しない。
 
 .EXAMPLE
   .\precheck.ps1
-  .\precheck.ps1 -Target home-pc
+  .\precheck.ps1 -Target lender-pc
 #>
 param(
-    [string]$Target = 'home-pc',
+    [string]$Target = 'lender-pc',
     [int]$SpeedPort = 38899
 )
 
@@ -70,10 +70,10 @@ if ($rtts.Count -gt 0) {
     $summary['ping 平均/最大/失敗'] = '{0:N0} ms / {1} ms / {2} 回' -f $avg, $max, $lost
 }
 else {
-    $summary['ping 平均/最大/失敗'] = '全部失敗（home-pc のファイアウォールが ping を止めているかも。tailscale ping の値を使う）'
+    $summary['ping 平均/最大/失敗'] = '全部失敗（lender-pc のファイアウォールが ping を止めているかも。tailscale ping の値を使う）'
 }
 
-Write-Step "5. home-pc からの速さ（ポート $SpeedPort）"
+Write-Step "5. lender-pc からの速さ（ポート $SpeedPort）"
 $mbps = $null
 $client = New-Object System.Net.Sockets.TcpClient
 try {
@@ -93,11 +93,11 @@ try {
     $mbps = ($total * 8 / 1e6) / [Math]::Max($sw.Elapsed.TotalSeconds, 0.001)
     Write-Host ''
     Write-Host ('  {0:N1} MB を {1:N1} 秒で受け取りました → {2:N0} Mbps' -f ($total / 1e6), $sw.Elapsed.TotalSeconds, $mbps)
-    $summary['home-pc → ノート PC の速さ'] = '{0:N0} Mbps' -f $mbps
+    $summary['lender-pc → ノート PC の速さ'] = '{0:N0} Mbps' -f $mbps
 }
 catch {
-    Write-Host "  測れませんでした。home-pc で speed-server.ps1 を動かしてから、もう一度実行すると測れます。" -ForegroundColor Yellow
-    $summary['home-pc → ノート PC の速さ'] = '未測定'
+    Write-Host "  測れませんでした。lender-pc で speed-server.ps1 を動かしてから、もう一度実行すると測れます。" -ForegroundColor Yellow
+    $summary['lender-pc → ノート PC の速さ'] = '未測定'
 }
 finally { $client.Close() }
 

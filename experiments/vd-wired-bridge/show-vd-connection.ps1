@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  home-pc で実行（管理者でなくてよい、何も変更しない）。
+  lender-pc で実行（管理者でなくてよい、何も変更しない）。
   Virtual Desktop Streamer に「どこから」つながっているかを表示する。
   つながった相手が 100.x.x.x なら Tailscale 経由、それ以外ならインターネット直や LAN 経由。
 
