@@ -47,6 +47,16 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(saved, {"server": "https://x.example", "token": "pcvr_0123456789"})
         self.assertFalse(c.needs_setup())
 
+    def test_launch_first_is_saved_from_the_settings(self):
+        """詳しい設定の「SteamVR より先に起動するもの」(内蔵 GPU の PC の ALVR Dashboard)。"""
+        c = self.controller()
+        alvr = r"C:\Program Files\ALVR\ALVR Dashboard.exe"
+        self.assertIsNone(c.save_settings("https://x.example", "pcvr_0123456789", "", None, f'"{alvr}" ; '))
+        self.assertEqual(json.loads(self.config.read_text())["launch_first"], [alvr])
+        self.assertEqual(c.cfg.launch_first, [alvr])
+        self.assertIsNone(c.save_settings("https://x.example", "pcvr_0123456789", "", None, ""))
+        self.assertNotIn("launch_first", json.loads(self.config.read_text()))
+
     def test_unregistered_user_is_asked_before_anything(self):
         c = self.controller()
         c.save_settings("https://x.example", "pcvr_0123456789", "")

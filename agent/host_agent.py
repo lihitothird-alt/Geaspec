@@ -2,8 +2,10 @@
 
 セッションの流れ:
     1. check_vpn        VPNインターフェースが上がっているか確認 (任意)
-    2. prepare_session  VRChat / SteamVR / ストリーマーを終了し、VRChatの痕跡を全削除
-    3. start_session    ストリーマー (Virtual Desktop / ALVR) を起動し、数秒後に VRChat を起動
+    2. prepare_session  VRChat / SteamVR / ストリーマーを終了し、VRChatの痕跡を全削除。
+                        設定の「先に起動するもの」(内蔵 GPU の PC の ALVR Dashboard など) を起動して待つ
+    3. start_session    ストリーマー (Virtual Desktop / ALVR) → SteamVR (vrserver が動くまで待つ)
+                        → VR モードの VRChat の順に起動
     4. wait_for_session 指定時間の経過 / Ctrl+C / コンソールを閉じる操作 を待つ
     5. cleanup_session  再びプロセスを終了し、VRChatの痕跡を全削除
     6. セッションレポート(JSON)を保存し、StorageBackend へアップロード
@@ -57,7 +59,7 @@ else:  # テスト・dry-run 用に Windows 以外でも import できるよう�
     winreg = None  # type: ignore[assignment]
 
 AGENT_NAME = "GeaspecAgent"
-AGENT_VERSION = "0.7.56"
+AGENT_VERSION = "0.7.57"
 log = logging.getLogger(AGENT_NAME)
 
 # ---------------------------------------------------------------------------
@@ -65,9 +67,15 @@ log = logging.getLogger(AGENT_NAME)
 # ---------------------------------------------------------------------------
 
 # VRChat の Steam アプリ番号は 438100 (https://store.steampowered.com/app/438100/)
-DEFAULT_VRCHAT_TARGET = "steam://rungameid/438100"
+# 「/vr」を付けて、VR モードで起動する (rungameid だと、デスクトップのまま起動することがある)
+DEFAULT_VRCHAT_TARGET = "steam://launch/438100/vr"
 # 0.5.5 までの既定値 (番号の誤り)。Steam が「ライセンスがありません」と出すので、読み込み時に直す
 WRONG_VRCHAT_TARGET = "steam://rungameid/438110"
+# 0.7.56 までの既定値 (デスクトップでも起動する形)。読み込み時に VR モードの形に直す
+OLD_VRCHAT_TARGETS = (WRONG_VRCHAT_TARGET, "steam://rungameid/438100")
+# SteamVR (Steam アプリ番号 250820)。VRChat より先に起動して、vrserver.exe が動くのを待つ
+STEAMVR_TARGET = "steam://rungameid/250820"
+STEAMVR_READY_PROCESSES = ("vrserver.exe",)
 # 予約サイトの引っ越し (前のアドレス → 新しいアドレス)。前の版で保存したアドレスは、新しい方につなぐ
 MOVED_SERVERS = {"https://lg.tail0f59a0.ts.net": "https://geaspec.com"}
 DEFAULT_ALVR_PATH = r"C:\Program Files\ALVR\ALVR Launcher.exe"
@@ -121,6 +129,17 @@ class AgentConfig:
     # 利用中は、この PC のキーボードとマウスを止める (VR の操作には影響しない)
     block_input: bool = True
     launch_delay_sec: float = 2.0
+    # 貸し出しの前に起動しておくもの (実行ファイルのパス)。内蔵 GPU だけの PC では
+    # ALVR Dashboard を先に起動しないと、SteamVR が GPU を認識しない
+    launch_first: list[str] = field(default_factory=list)
+    # 先に起動したものが立ち上がってから、次 (SteamVR) に進むまで待つ秒数
+    launch_first_wait_sec: float = 15.0
+    # SteamVR を起動してから vrserver.exe が動き出すまで待つ最長の秒数
+    steamvr_wait_sec: float = 90.0
+    # VRChat を起動してから、この秒数のうちに VRChat.exe が動かなければ、起動できなかったとみなす
+    vrchat_start_timeout_sec: float = 180.0
+    # 利用中にストリーマー (Virtual Desktop Streamer) が止まったら起動し直す
+    streamer_watch: bool = True
     # 借り手が VRChat を閉じたら、この秒数のあとにもう一度起動する (VRChat の外に出られないようにする)
     vrchat_restart_after_sec: float = 10.0
     vrchat_check_sec: float = 5.0
@@ -965,6 +984,15 @@ class InputBlocker:
             del proc
 
 
+def _open_target(target: str) -> None:
+    """steam:// の URL はそのまま開き、それ以外は実行ファイルとして起動する。"""
+    if "://" in target:
+        os.startfile(target)  # type: ignore[attr-defined]
+    else:
+        exe = Path(target)
+        subprocess.Popen([str(exe)], cwd=str(exe.parent))
+
+
 def is_process_running(names: Iterable[str]) -> bool:
     wanted = {n.lower() for n in names}
     for proc in psutil.process_iter(["name"]):
@@ -1001,6 +1029,12 @@ class HostAgent:
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
         self._closed_games: set[str] = set()
+        # 起動の問題 (「VR モードで VRChat を起動できませんでした」など) を予約サイトに知らせる。
+        # 空文字で呼ぶと「直った」の意味。サーバーモードのときだけ設定される
+        self.on_problem: Callable[[str], None] | None = None
+        self.problem = ""
+        self._deadline: float | None = None
+        self._vrchat_launched_at: float | None = None
         if not cfg.wipe_targets:
             cfg.wipe_targets = default_wipe_targets(cfg.keep_screenshots)
 
@@ -1038,6 +1072,8 @@ class HostAgent:
             self.warnings += self.audio_guard.restore()
         self._wipe_all()
         self._write_state("prepared")
+        # 内蔵 GPU の PC では、SteamVR より先に ALVR Dashboard などを起動しておく
+        self._launch_first()
         log.info("=== 前処理が完了しました ===")
 
     # --- 3. 起動 ---------------------------------------------------------
@@ -1069,7 +1105,8 @@ class HostAgent:
 
         time.sleep(self.cfg.launch_delay_sec)
 
-        self._launch_vrchat()
+        # SteamVR → (vrserver が動くのを待つ) → VR モードの VRChat の順に起動する
+        self._start_vr()
         # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
         self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
         # パソコンの画面を開いても、キーボードとマウスで操作できないようにする
@@ -1081,24 +1118,138 @@ class HostAgent:
 
     def _launch_vrchat(self) -> None:
         target = self.cfg.vrchat_target
+        self._vrchat_launched_at = time.monotonic()
         if self.cfg.dry_run:
             log.info("[dry-run] VRChat を起動: %s", target)
             return
         try:
-            if "://" in target:
-                os.startfile(target)  # type: ignore[attr-defined]
-            else:
-                exe = Path(target)
-                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            _open_target(target)
             log.info("VRChat を起動しました: %s", target)
         except (OSError, AttributeError) as exc:
-            raise AgentError(f"VRChat の起動に失敗: {exc}") from exc
+            self._report_problem("VR モードで VRChat を起動できませんでした")
+            raise AgentError(f"VR モードで VRChat を起動できませんでした: {exc}") from exc
+
+    # --- 起動の順番 (先に起動するもの → SteamVR → VRChat) -----------------
+
+    def _launches_vr(self) -> bool:
+        """SteamVR を先に起動して待つか。Windows の本番だけ (テストや --dry-run では待たない)。"""
+        return self._guards_steam()
+
+    def _wait_for_process(self, names: Iterable[str], timeout: float) -> bool:
+        """names のどれかが動き出すまで待つ。停止要求や利用の終わりが来たら、そこでやめる。"""
+        names = tuple(names)
+        end = time.monotonic() + timeout
+        if self._deadline is not None:
+            end = min(end, self._deadline)
+        while True:
+            if is_process_running(names):
+                return True
+            if time.monotonic() >= end or self.stop_event.wait(1.0):
+                return False
+
+    def _launch_first(self) -> None:
+        """設定の「先に起動するもの」(ALVR Dashboard など) を順に起動し、立ち上がるのを待つ。"""
+        for entry in self.cfg.launch_first:
+            exe = Path(str(entry).strip().strip('"'))
+            if not str(exe):
+                continue
+            if self.cfg.dry_run:
+                log.info("[dry-run] 先に起動: %s", exe)
+                continue
+            if is_process_running([exe.name]):
+                log.info("先に起動するもの (%s) は、もう動いています", exe.name)
+                continue
+            if not exe.is_file():
+                self._report_problem(f"先に起動するもの（{exe.name}）が見つかりませんでした")
+                log.error("先に起動するものが見つかりません: %s", exe)
+                continue
+            try:
+                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            except OSError as exc:
+                self._report_problem(f"先に起動するもの（{exe.name}）を起動できませんでした")
+                log.error("先に起動するもの (%s) の起動に失敗: %s", exe, exc)
+                continue
+            log.info("先に起動しました: %s", exe)
+            if not self._wait_for_process([exe.name], 30):
+                log.warning("%s が動き出したことを確かめられませんでした。先に進みます", exe.name)
+            # ALVR Dashboard が GPU を認識させるまで、少し待つ
+            if self.cfg.launch_first_wait_sec > 0:
+                log.info("%d 秒待ってから次に進みます", int(self.cfg.launch_first_wait_sec))
+                self.stop_event.wait(self.cfg.launch_first_wait_sec)
+
+    def _start_steamvr(self) -> bool:
+        """SteamVR が動いていなければ起動し、vrserver.exe が動き出すまで待つ。"""
+        if is_process_running(STEAMVR_READY_PROCESSES):
+            return True
+        try:
+            _open_target(STEAMVR_TARGET)
+            log.info("SteamVR を起動しました: %s", STEAMVR_TARGET)
+        except (OSError, AttributeError) as exc:
+            log.error("SteamVR の起動に失敗: %s", exc)
+            self._report_problem("SteamVR を起動できませんでした")
+            return False
+        if self._wait_for_process(STEAMVR_READY_PROCESSES, self.cfg.steamvr_wait_sec):
+            log.info("SteamVR が起動しました (vrserver)")
+            return True
+        if not self.stop_event.is_set():
+            log.error("%d 秒待っても SteamVR (vrserver) が起動しませんでした", int(self.cfg.steamvr_wait_sec))
+            self._report_problem("SteamVR を起動できませんでした")
+        return False
+
+    def _start_vr(self) -> None:
+        """SteamVR を起動して待ってから、VR モードの VRChat を起動する。
+
+        SteamVR が上がらなくても VRChat の起動は試す (VR モードの VRChat は SteamVR を自分でも起動する)。
+        """
+        if self.cfg.dry_run:
+            log.info("[dry-run] SteamVR を起動: %s", STEAMVR_TARGET)
+        elif self._launches_vr():
+            self._start_steamvr()
+        self._launch_vrchat()
+
+    def _report_problem(self, message: str) -> None:
+        """起動の問題を記録し、予約サイト (予約ページと管理画面) に知らせる。空文字は「直った」。"""
+        if message == self.problem:
+            return
+        self.problem = message
+        if message and message not in self.warnings:
+            self.warnings.append(message)
+        if self.on_problem:
+            try:
+                self.on_problem(message)
+            except Exception as exc:  # noqa: BLE001 - 知らせられなくても利用は続ける
+                log.warning("起動の問題を予約サイトに知らせられませんでした: %s", exc)
+
+    def _watch_streamer(self, state: dict) -> None:
+        """利用中にストリーマー (Virtual Desktop Streamer) が止まったら起動し直す。"""
+        streamer = STREAMERS[self.cfg.streamer]
+        now = time.monotonic()
+        if is_process_running(streamer["processes"]):
+            state["seen"] = True
+            return
+        if not state.get("seen") or now < state.get("next_try", 0.0):
+            return
+        state["next_try"] = now + 60  # 起動に時間がかかっても二重に起動しない
+        exe = self.cfg.streamer_path
+        msg = f"{streamer['label']} が止まっていたので起動し直しました"
+        try:
+            if not exe.is_file():
+                raise OSError(f"見つかりません: {exe}")
+            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+        except OSError as exc:
+            msg = f"{streamer['label']} が止まっていて、起動し直せませんでした"
+            log.error("%s: %s", msg, exc)
+        else:
+            log.warning("%s: %s", msg, exe)
+        if msg not in self.warnings:
+            self.warnings.append(msg)
 
     # --- 4. 待機 ---------------------------------------------------------
 
     def wait_for_session(self) -> None:
         duration_sec = (self.cfg.duration_min or 0) * 60
         deadline = time.monotonic() + duration_sec
+        self._deadline = deadline
         log.info("セッション時間: %.1f 分 (Ctrl+C で途中終了)", duration_sec / 60)
         timer = self._start_vr_timer(deadline)
         try:
@@ -1125,6 +1276,7 @@ class HostAgent:
         vpn_was_up = True
         vrchat_seen = False
         vrchat_gone_at: float | None = None
+        streamer_state: dict = {}
 
         while True:
             remaining = deadline - time.monotonic()
@@ -1160,8 +1312,13 @@ class HostAgent:
                     for problem in self.audio_guard.apply():
                         if problem not in self.warnings:
                             self.warnings.append(problem)
+                if self.cfg.streamer_watch:
+                    self._watch_streamer(streamer_state)
                 if is_process_running(VRCHAT_PROCESSES[:1]):
                     vrchat_seen, vrchat_gone_at = True, None
+                    if self.problem:
+                        log.info("VRChat が起動しました。起動の問題は解消しました")
+                        self._report_problem("")
                 elif vrchat_seen:
                     if vrchat_gone_at is None:
                         vrchat_gone_at = now
@@ -1169,11 +1326,23 @@ class HostAgent:
                     elif now - vrchat_gone_at >= self.cfg.vrchat_restart_after_sec:
                         # 起動に時間がかかっても二重に起動しないよう、次に確かめるまで 1 分あける
                         vrchat_gone_at = now + 60
-                        try:
-                            self._launch_vrchat()
-                        except AgentError as exc:
-                            log.error("%s", exc)
-                            self.warnings.append(str(exc))
+                        self._relaunch_vr()
+                elif (self._vrchat_launched_at is not None
+                      and now - self._vrchat_launched_at >= self.cfg.vrchat_start_timeout_sec):
+                    # 一度も VRChat が動かないまま時間が過ぎた。知らせて、SteamVR からやり直す
+                    log.error("%d 秒待っても VRChat が起動しませんでした。もう一度起動します",
+                              int(self.cfg.vrchat_start_timeout_sec))
+                    self._report_problem("VR モードで VRChat を起動できませんでした")
+                    self._relaunch_vr()
+
+    def _relaunch_vr(self) -> None:
+        """VRChat を VR モードで起動し直す。SteamVR が落ちていたら、SteamVR から起動する。"""
+        try:
+            self._start_vr()
+        except AgentError as exc:
+            log.error("%s", exc)
+            if str(exc) not in self.warnings:
+                self.warnings.append(str(exc))
 
     # --- 5. 終了処理 -----------------------------------------------------
 
@@ -1314,6 +1483,8 @@ class HostAgent:
             "clean": not self.errors,
             "errors": self.errors,
             "warnings": self.warnings,
+            # 起動の問題 (なければ空)。予約ページと管理画面に出す
+            "problem": self.problem,
             "dry_run": self.cfg.dry_run,
         }
 
@@ -1476,6 +1647,8 @@ def run_session(agent: HostAgent, on_started=None) -> bool:
         agent.end_reason = "start_failed"
         agent.errors.append(str(exc))
         log.error("%s", exc)
+        if not agent.problem:
+            agent._report_problem(f"貸し出しを始められませんでした（{exc}）"[:200])
     except Exception as exc:  # noqa: BLE001 - 想定外でも必ず cleanup する
         agent.end_reason = "unexpected_error"
         agent.errors.append(repr(exc))
@@ -1671,6 +1844,10 @@ class ServerClient:
     def started(self, booking_id: int) -> None:
         self._request("POST", f"/api/agent/bookings/{booking_id}/started", {})
 
+    def report_problem(self, booking_id: int, message: str) -> None:
+        """起動の問題を予約サイトに知らせる (空文字は「直った」)。予約ページと管理画面に出る。"""
+        self._request("POST", f"/api/agent/bookings/{booking_id}/problem", {"message": message})
+
     def upload_screenshots(self, booking_id: int, data: bytes, count: int) -> bool:
         delay = 2.0
         for attempt in range(3):
@@ -1749,6 +1926,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
     agent = HostAgent(session_cfg, home)
     agent.session_id = f"booking-{booking_id}"
     agent.before_wipe = lambda: deliver_screenshots(agent, client, booking_id)
+    agent.on_problem = lambda message: client.report_problem(booking_id, message)
     if not agent.check_vpn():
         agent.end_reason = "vpn_down"
         agent.errors.append("VPN が無効なため開始できませんでした")
@@ -1954,6 +2132,10 @@ CONFIG_KEYS = {
     # この PC の AI (Ollama) を Geaspec AI に貸すか、使うモデル名
     "ai_share": bool,
     "ai_model": str,
+    # 貸し出しの前に起動しておくもの (例: 内蔵 GPU の PC の ALVR Dashboard)。パスの一覧
+    "launch_first": list,
+    # 先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数
+    "launch_first_wait_sec": (int, float),
 }
 
 
@@ -1992,8 +2174,14 @@ def load_config_file(path: Path) -> dict:
         k: v for k, v in data.items()
         if k in CONFIG_KEYS and isinstance(v, CONFIG_KEYS[k]) and v != ""
     }
-    if config.get("vrchat_target") == WRONG_VRCHAT_TARGET:
+    if config.get("vrchat_target") in OLD_VRCHAT_TARGETS:
         config["vrchat_target"] = DEFAULT_VRCHAT_TARGET
+    if "launch_first" in config:
+        paths = [str(p).strip() for p in config["launch_first"] if isinstance(p, str) and str(p).strip()]
+        if paths:
+            config["launch_first"] = paths
+        else:
+            config.pop("launch_first")
     server = str(config.get("server", "")).rstrip("/")
     if server in MOVED_SERVERS:
         config["server"] = MOVED_SERVERS[server]
@@ -2230,11 +2418,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="セッションレポートのコピー先 (クラウド同期フォルダ等) [env: PCVR_REPORT_DIR]",
     )
     parser.add_argument("--launch-delay", type=float, default=2.0, help="ストリーマー起動から VRChat 起動までの秒数")
+    parser.add_argument(
+        "--launch-first", action="append", default=None, metavar="PATH",
+        help="SteamVR より先に起動するもの (例: ALVR Dashboard.exe)。複数指定できる。既定は設定ファイルの launch_first",
+    )
+    parser.add_argument(
+        "--launch-first-wait", type=float, default=float(file.get("launch_first_wait_sec", 15.0)),
+        help="先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数",
+    )
     parser.add_argument("--kill-timeout", type=float, default=10.0, help="プロセス終了の待機秒数")
     parser.add_argument("--dry-run", action="store_true", help="実際には終了・削除・起動しない")
     parser.add_argument("--pause", action="store_true", help="終了前に Enter キーを待つ (ショートカット用)")
     args = parser.parse_args(argv)
     args.config_path = config_path
+    if args.launch_first is None:
+        args.launch_first = list(file.get("launch_first", []))
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
     if not (args.duration or args.cleanup_only or args.server or args.setup):
@@ -2254,6 +2452,8 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         streamer=args.streamer,
         streamer_path=streamer_path,
         launch_delay_sec=args.launch_delay,
+        launch_first=list(getattr(args, "launch_first", None) or []),
+        launch_first_wait_sec=getattr(args, "launch_first_wait", 15.0),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,
         registry_baseline=args.registry_baseline,

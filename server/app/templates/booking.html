@@ -47,6 +47,13 @@
     </div>
   </div>
 
+  {% if booking.launch_problem and booking.status in ("confirmed", "active", "completed") %}
+  <div class="flash error" role="alert">
+    <strong>PC からのお知らせ：{{ booking.launch_problem }}</strong>
+    {% if booking.status in live_states %}<br>PC が自動でやり直しています。数分たっても VRChat が映らないときは、運営に連絡してください。{% else %}<br>ご不便をおかけしました。運営が確認して、ご連絡します。{% endif %}
+  </div>
+  {% endif %}
+
   {% if booking.status == "confirmed" and booking.slot.start_at > now %}
   <div class="countdown" data-countdown="{{ booking.slot.start_at|iso }}" data-template="あと {} で開始します" role="timer">
     <strong data-countdown-text>あと {{ until_text((booking.slot.start_at - now).total_seconds()) }} で開始します</strong>

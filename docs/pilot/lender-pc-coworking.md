@@ -46,6 +46,31 @@
 4. 「貸し出しの準備」のチェックリストが全部 ✓ になるまで、出てくる案内どおりに直す。
 5. 管理画面（テスト環境の `/admin`、杉井さんのアカウント）で「コワーキングの PC」が **オンライン** になっていれば OK。
 
+### 3-1. 内蔵 GPU だけの PC（Intel Arc など）：ALVR を先に起動する設定（5 分）
+
+lg のように **内蔵 GPU だけ**（例：Intel Arc 140V）の PC は、SteamVR だけでは GPU を認識せず、
+Quest に SteamVR の画面は出ても **VR モードの VRChat が映りません**（2026-12-07 のテストで起きたこと）。
+**先に ALVR（ALVR Dashboard）を起動して GPU を認識させる**必要があります。Agent 0.7.57 からは、これを自動でできます。
+
+1. この PC に **ALVR** を入れ、ALVR Dashboard を 1 回手で起動して、初回の設定（SteamVR の登録など）を済ませて閉じる。
+2. ALVR Dashboard の実行ファイルの場所を確かめる（例：`C:\Program Files\ALVR\ALVR Dashboard.exe`。
+   入れ方によっては `C:\Users\<ユーザー>\AppData\Local\ALVR\ALVR Dashboard.exe` など。エクスプローラーでファイルを右クリック →「パスのコピー」）。
+3. Agent の「**詳しい設定**」の「**SteamVR より先に起動するもの**」にそのパスを貼って「保存」（`"` は付いていても大丈夫。複数は `;` で区切る）。
+   - 設定ファイルに直接書くときは `%LocalAppData%\GeaspecAgent\config.json` に
+     `"launch_first": ["C:\\Program Files\\ALVR\\ALVR Dashboard.exe"]` を足す（`"launch_first_wait_sec": 15` で待つ秒数も変えられる）。
+4. これで、貸し出しの準備のときに次の順に起動します（`agent.log` に 1 行ずつ残ります）：
+   1. **ALVR Dashboard**（もう動いていれば起動しない）→ 立ち上がってから 15 秒待つ
+   2. Virtual Desktop Streamer
+   3. **SteamVR**（`steam://rungameid/250820`）→ `vrserver.exe` が動くまで待つ（最長 90 秒）
+   4. **VR モードの VRChat**（`steam://launch/438100/vr`）
+   - 借り手が VRChat を閉じたら、10 秒後に **VR モードで**起動し直します。SteamVR も落ちていたら SteamVR から起動します。
+   - 貸し出し中に **Virtual Desktop Streamer が止まったら、自動で起動し直します**（ログと管理画面のレポートに残ります）。
+5. 起動できなかったとき（ALVR が見つからない・SteamVR が 90 秒で上がらない・VRChat が 3 分たっても動かない）は、
+   **予約ページ**に「PC からのお知らせ：VR モードで VRChat を起動できませんでした」などが出て、**管理画面の予約の「起動の問題」**とメモにも残ります。
+   Agent は自動でやり直し、VRChat が動けばお知らせは消えます。
+6. 確かめ方：自分の Quest で 1 回予約して、Quest に **VR モードの VRChat** が映ることを見る。
+   `agent.log` に「先に起動しました: …ALVR Dashboard.exe」「SteamVR が起動しました (vrserver)」「VRChat を起動しました: steam://launch/438100/vr」が順に出ていれば OK。
+
 ## 4. つながり方を確かめる（10 分）
 
 コワーキングの Wi-Fi は、**ポート開放や UPnP ができないことが多い**ので、
@@ -77,5 +102,6 @@ Virtual Desktop の「インターネット越しの直接接続」（Allow remo
 - [ ] 貸し出し専用ユーザーでサインインしたまま（ロック画面でも可）
 - [ ] Agent が「待機中」、管理画面でオンライン
 - [ ] Virtual Desktop Streamer が起動していて、ユーザー名が全員ぶん入っている
+- [ ] 内蔵 GPU だけの PC なら、「SteamVR より先に起動するもの」に ALVR Dashboard のパスが入っている（3-1）
 - [ ] 自分の Quest から 1 回つながった（または Tailscale 経由に切りかえ済み）
 - [ ] コワーキングの人に、PC を置いておくことを伝えた

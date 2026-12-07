@@ -174,6 +174,8 @@ class Booking(Base):
     clean: Mapped[bool | None] = mapped_column(default=None)
     report_json: Mapped[str] = mapped_column(Text, default="")
     note: Mapped[str] = mapped_column(Text, default="")
+    # 貸し手 PC のアプリから届いた起動の問題 (例: 「VR モードで VRChat を起動できませんでした」)。直ったら空
+    launch_problem: Mapped[str] = mapped_column(String(255), default="")
     # 借り手のスクリーンショット (zip)。借り手本人だけがダウンロードでき、期限が来たら消す
     screenshots_file: Mapped[str] = mapped_column(String(255), default="")
     screenshots_count: Mapped[int] = mapped_column(default=0)

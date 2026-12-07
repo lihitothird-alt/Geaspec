@@ -244,7 +244,9 @@ class AgentController:
     def is_lending_user(self) -> bool:
         return h.is_confirmed_lending_user(self.config)
 
-    def save_settings(self, server: str, token: str, vpn: str, ai_share: bool | None = None) -> str | None:
+    def save_settings(self, server: str, token: str, vpn: str, ai_share: bool | None = None,
+                      launch_first: str | None = None) -> str | None:
+        """launch_first は「先に起動するもの」のパス (複数は ; で区切る)。None なら変えない。"""
         server, token, vpn = server.strip().rstrip("/"), token.strip(), vpn.strip()
         if token.lower().startswith(h.CONNECTION_CODE_PREFIX):  # 管理画面の「接続コード」を貼った
             try:
@@ -261,6 +263,12 @@ class AgentController:
             data.pop("vpn_interface", None)
         if ai_share is not None:
             data["ai_share"] = bool(ai_share)
+        if launch_first is not None:
+            paths = [p.strip().strip('"') for p in launch_first.split(";") if p.strip().strip('"')]
+            if paths:
+                data["launch_first"] = paths
+            else:
+                data.pop("launch_first", None)
         h.save_config_file(self.config_path, data)
         self.reload()
         return None
@@ -1527,10 +1535,13 @@ class SettingsDialog:
         self.server = tk.StringVar(value=c.server)
         self.token = tk.StringVar(value=c.token)
         self.vpn = tk.StringVar(value=c.config.get("vpn_interface", ""))
+        self.launch_first = tk.StringVar(value="; ".join(c.config.get("launch_first", [])))
         fields = [
             ("予約サイトのアドレス", self.server, ""),
             ("合言葉（pcvr_ か geaspec1: で始まる文字）", self.token, "•"),
             ("VPN の名前（使っていなければ空のまま）", self.vpn, ""),
+            ("SteamVR より先に起動するもの（内蔵 GPU の PC は ALVR Dashboard のパス。複数は ; で区切る）",
+             self.launch_first, ""),
         ]
         self.entries = []
         for i, (label, var, show) in enumerate(fields, start=1):
@@ -1544,9 +1555,9 @@ class SettingsDialog:
         ttk.Checkbutton(
             body, variable=self.ai_share,
             text="この PC の AI（Ollama）を Geaspec AI に貸す（試作）",
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 4))
         buttons = tk.Frame(body, bg=COLORS["bg"])
-        buttons.grid(row=8, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        buttons.grid(row=10, column=0, columnspan=2, sticky="e", pady=(8, 0))
         ttk.Button(buttons, text="キャンセル", command=top.destroy).pack(side="right")
         ttk.Button(buttons, text="保存", style="Primary.TButton", command=self.save).pack(side="right", padx=(0, 8))
         place_center(top, over=window.root)
@@ -1555,7 +1566,8 @@ class SettingsDialog:
     def save(self) -> None:
         from tkinter import messagebox
 
-        error = self.w.c.save_settings(self.server.get(), self.token.get(), self.vpn.get(), self.ai_share.get())
+        error = self.w.c.save_settings(self.server.get(), self.token.get(), self.vpn.get(), self.ai_share.get(),
+                                       self.launch_first.get())
         if error:
             messagebox.showwarning("詳しい設定", error, parent=self.top)
             return

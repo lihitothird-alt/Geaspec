@@ -559,6 +559,24 @@ def end_now(db: Session, booking: Booking, vpn: VpnProvider, now: dt.datetime) -
     return True
 
 
+def set_launch_problem(db: Session, booking: Booking, message: str) -> None:
+    """貸し手 PC のアプリから届いた起動の問題を記録する (空文字は「直った」)。予約ページと管理画面に出る。"""
+    message = " ".join(str(message or "").split())[:255]
+    if message == booking.launch_problem:
+        return
+    if message:
+        _add_note(booking, f"PC のアプリから: {message}")
+        log.warning("起動の問題: booking=%s %s", booking.id, message)
+    elif booking.launch_problem:
+        _add_note(booking, "PC のアプリから: 起動の問題は解消しました")
+    booking.launch_problem = message
+    db.commit()
+
+
+def _add_note(booking: Booking, line: str) -> None:
+    booking.note = (booking.note + "\n" if booking.note else "") + line
+
+
 def mark_finished(db: Session, booking: Booking, report: dict, vpn: VpnProvider, now: dt.datetime) -> None:
     ended_by_borrower = booking.end_reason == BORROWER_ENDED
     if booking.status in (BookingStatus.CONFIRMED, BookingStatus.ACTIVE):
@@ -567,6 +585,11 @@ def mark_finished(db: Session, booking: Booking, report: dict, vpn: VpnProvider,
     booking.end_reason = BORROWER_ENDED if ended_by_borrower else str(report.get("end_reason", ""))[:64]
     booking.clean = bool(report.get("clean"))
     booking.report_json = json.dumps(report, ensure_ascii=False)[:20000]
+    if isinstance(report.get("problem"), str):
+        problem = " ".join(report["problem"].split())[:255]
+        if problem and problem != booking.launch_problem:
+            _add_note(booking, f"PC のアプリから: {problem}")
+        booking.launch_problem = problem
     if not booking.clean:
         log.error("クリーンアップにエラーあり: booking=%s", booking.id)
     lost_minutes = int((booking.slot.play_end_at - now).total_seconds() // 60)

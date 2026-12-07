@@ -8,6 +8,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from dataclasses import replace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -215,6 +216,110 @@ class HostAgentFlowTest(unittest.TestCase):
             agent.wait_for_session()
         launch.assert_called_once()  # 1 秒ごとに確認。起動し直したあとは 1 分あけるので、6 秒の間に 1 回だけ
 
+    def _vr_agent(self, running, **kwargs):
+        """SteamVR を先に起動する本番の流れ。running は「いま動いているプロセス名」の集合 (書き換えて使う)。"""
+        kwargs.setdefault("steamvr_wait_sec", 3)
+        agent = self._agent(launch_delay_sec=0, **kwargs)
+        agent._launches_vr = lambda: True
+        opened = []
+
+        def fake_open(target):
+            opened.append(target)
+            if target == host_agent.STEAMVR_TARGET:
+                running.add("vrserver.exe")
+
+        return agent, opened, fake_open
+
+    def test_steamvr_is_started_and_awaited_before_vrchat_in_vr_mode(self):
+        running = set()
+        exe = self.root / "streamer.exe"
+        exe.write_text("")
+        agent, opened, fake_open = self._vr_agent(running, streamer_path=exe)
+        with mock.patch.object(host_agent, "_open_target", side_effect=fake_open), \
+                mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(host_agent, "set_task_manager_locked", return_value=[]), \
+                mock.patch.object(host_agent.subprocess, "Popen"):
+            agent.start_session()
+        self.assertEqual(opened, [host_agent.STEAMVR_TARGET, "steam://launch/438100/vr"])
+        self.assertEqual(agent.problem, "")
+
+    def test_launch_first_runs_and_waits_before_steamvr(self):
+        alvr = self.root / "ALVR Dashboard.exe"
+        alvr.write_text("")
+        running = set()
+        agent, _, _ = self._vr_agent(running, launch_first=[str(alvr)], launch_first_wait_sec=0)
+
+        def popen(cmd, cwd=None):
+            running.add(Path(cmd[0]).name)
+
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(host_agent.subprocess, "Popen", side_effect=popen) as p:
+            agent.prepare_session()
+            agent._launch_first()  # もう動いていれば、二重には起動しない
+        p.assert_called_once()
+        self.assertIn("ALVR Dashboard.exe", running)
+
+    def test_missing_launch_first_is_reported(self):
+        agent = self._agent(launch_first=[str(self.root / "missing" / "ALVR Dashboard.exe")])
+        problems = []
+        agent.on_problem = problems.append
+        agent.prepare_session()
+        self.assertEqual(problems, ["先に起動するもの（ALVR Dashboard.exe）が見つかりませんでした"])
+
+    def test_steamvr_that_never_starts_is_reported_but_vrchat_is_still_tried(self):
+        running = set()
+        agent, opened, _ = self._vr_agent(running, steamvr_wait_sec=1)
+        problems = []
+        agent.on_problem = problems.append
+        with mock.patch.object(host_agent, "_open_target", side_effect=opened.append):
+            agent._start_vr()
+        self.assertEqual(problems, ["SteamVR を起動できませんでした"])
+        self.assertEqual(opened, [host_agent.STEAMVR_TARGET, "steam://launch/438100/vr"])
+        self.assertEqual(agent.build_report()["problem"], "SteamVR を起動できませんでした")
+
+    def test_vrchat_that_never_starts_is_reported_and_tried_again(self):
+        agent = self._agent(duration_min=0.05, vrchat_check_sec=0.1, vrchat_start_timeout_sec=0.5)
+        problems = []
+        agent.on_problem = problems.append
+        agent._vrchat_launched_at = time.monotonic()
+        with mock.patch.object(agent, "_start_vr") as start:
+            agent.wait_for_session()
+        self.assertEqual(problems, ["VR モードで VRChat を起動できませんでした"])
+        start.assert_called()
+
+    def test_problem_is_cleared_when_vrchat_runs(self):
+        agent = self._agent(duration_min=0.02, vrchat_check_sec=0.1)
+        problems = []
+        agent.on_problem = problems.append
+        agent._report_problem("VR モードで VRChat を起動できませんでした")
+        with mock.patch.object(host_agent, "is_process_running", return_value=True):
+            agent.wait_for_session()
+        self.assertEqual(problems, ["VR モードで VRChat を起動できませんでした", ""])
+
+    def test_restart_after_close_starts_steamvr_first_when_it_is_down(self):
+        running = {"VRChat.exe", "vrserver.exe"}
+        agent, opened, fake_open = self._vr_agent(running, duration_min=0.1, vrchat_check_sec=0.1,
+                                                  vrchat_restart_after_sec=0.2)
+        threading.Timer(1.5, lambda: running.clear()).start()  # VRChat も SteamVR も落ちた (確認は 1 秒ごと)
+        with mock.patch.object(host_agent, "_open_target", side_effect=fake_open), \
+                mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))):
+            agent.wait_for_session()
+        self.assertEqual(opened[:2], [host_agent.STEAMVR_TARGET, "steam://launch/438100/vr"])
+
+    def test_stopped_virtual_desktop_streamer_is_started_again(self):
+        exe = self.root / "VirtualDesktop.Streamer.exe"
+        exe.write_text("")
+        running = {"VirtualDesktop.Streamer.exe"}
+        agent = self._agent(duration_min=0.08, vrchat_check_sec=0.1, streamer_path=exe)
+        threading.Timer(1.5, lambda: running.clear()).start()  # 確認は 1 秒ごと
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(host_agent.subprocess, "Popen") as popen, \
+                self.assertLogs(host_agent.log, level="WARNING") as logs:
+            agent.wait_for_session()
+        popen.assert_called_once()  # 起動し直したあとは 1 分あける
+        self.assertTrue(any("Virtual Desktop が止まっていたので起動し直しました" in line for line in logs.output))
+        self.assertIn("Virtual Desktop が止まっていたので起動し直しました", agent.warnings)
+
     def test_task_manager_is_locked_only_during_the_session(self):
         exe = self.root / "streamer.exe"
         exe.write_text("")
@@ -272,6 +377,10 @@ class FakeClient:
         self.uploads.append((booking_id, data, count))
         return self.upload_ok
 
+    def report_problem(self, booking_id, message):
+        self.problems = getattr(self, "problems", [])
+        self.problems.append((booking_id, message))
+
 
 class ServerModeTest(unittest.TestCase):
     def setUp(self):
@@ -311,6 +420,16 @@ class ServerModeTest(unittest.TestCase):
         self.assertTrue(any("quest_taro" in w for w in report["warnings"]))
         self.assertFalse(self.target.exists())
         host_agent.subprocess.Popen.assert_called_once()
+
+    def test_start_failure_is_reported_to_the_booking_page(self):
+        client = FakeClient([])
+        cfg = replace(self.cfg, streamer_path=self.root / "missing.exe")
+        host_agent.run_server_job({"action": "start", "booking_id": 9, "remaining_seconds": 60}, cfg, client,
+                                  self.root / "agent")
+        self.assertEqual(len(client.problems), 1)
+        self.assertEqual(client.problems[0][0], 9)
+        self.assertIn("貸し出しを始められませんでした", client.problems[0][1])
+        self.assertEqual(client.reports[9]["problem"], client.problems[0][1])
 
     def test_cancellation_on_server_stops_session(self):
         client = FakeClient([], statuses={8: "cancelled"})
@@ -402,12 +521,25 @@ class ConfigFileTest(unittest.TestCase):
         self.assertEqual(host_agent.builtin_server(), "https://geaspec.com")
 
     def test_vrchat_is_launched_by_its_real_steam_id(self):
-        self.assertEqual(host_agent.DEFAULT_VRCHAT_TARGET, "steam://rungameid/438100")
-        # 0.5.5 までの誤った番号が設定ファイルに残っていても直す
-        self.write('{"vrchat_target": "steam://rungameid/438110"}')
-        self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "steam://rungameid/438100"})
+        # VR モードで起動する (rungameid だとデスクトップのまま起動することがある)
+        self.assertEqual(host_agent.DEFAULT_VRCHAT_TARGET, "steam://launch/438100/vr")
+        # 0.5.5 までの誤った番号や、0.7.56 までの既定値が設定ファイルに残っていても直す
+        for old in ("steam://rungameid/438110", "steam://rungameid/438100"):
+            self.write('{"vrchat_target": "%s"}' % old)
+            self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "steam://launch/438100/vr"})
         self.write('{"vrchat_target": "C:/Games/VRChat/VRChat.exe"}')
         self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "C:/Games/VRChat/VRChat.exe"})
+
+    def test_launch_first_is_read_from_the_config_file(self):
+        alvr = r"C:\\Program Files\\ALVR\\ALVR Dashboard.exe"
+        self.write('{"launch_first": ["%s", "", 3], "launch_first_wait_sec": 20}' % alvr)
+        config = host_agent.load_config_file(self.path)
+        self.assertEqual(config["launch_first"], [r"C:\Program Files\ALVR\ALVR Dashboard.exe"])
+        cfg = host_agent.config_from_args(host_agent.parse_args(["--config", str(self.path), "--cleanup-only"]))
+        self.assertEqual(cfg.launch_first, [r"C:\Program Files\ALVR\ALVR Dashboard.exe"])
+        self.assertEqual(cfg.launch_first_wait_sec, 20)
+        self.write('{"launch_first": []}')
+        self.assertNotIn("launch_first", host_agent.load_config_file(self.path))
 
     def test_setup_wizard_validates_and_saves(self):
         answers = iter([

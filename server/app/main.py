@@ -2060,6 +2060,22 @@ def create_app(
         services.mark_started(ctx[1], booking, clock.utcnow())
         return {"ok": True, "status": booking.status}
 
+    @app.post("/api/agent/bookings/{booking_id}/problem")
+    async def agent_problem(
+        booking_id: int, request: Request, ctx: tuple[Host, Session] = Depends(agent_host)
+    ):
+        """VRChat を起動できなかったなど、利用中の起動の問題を受け取る (空文字は「直った」)。"""
+        booking = agent_booking(booking_id, ctx)
+        try:
+            body = await request.json()
+            message = body.get("message", "") if isinstance(body, dict) else None
+            if not isinstance(message, str):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "message must be a string")
+        services.set_launch_problem(ctx[1], booking, message)
+        return {"ok": True}
+
     @app.post("/api/agent/bookings/{booking_id}/finished")
     async def agent_finished(
         booking_id: int, request: Request, ctx: tuple[Host, Session] = Depends(agent_host)

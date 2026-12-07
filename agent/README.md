@@ -129,7 +129,9 @@ reg export "HKCU\Software\VRChat\VRChat" baseline.reg
 | `--poll-interval` | | 15 秒 |
 | `--streamer` | `PCVR_STREAMER` | `vd`（Virtual Desktop）/ `alvr` |
 | `--streamer-path` | `VD_STREAMER_PATH` / `ALVR_PATH` | `C:\Program Files\Virtual Desktop Streamer\VirtualDesktop.Streamer.exe` |
-| `--vrchat-target` | `VRCHAT_TARGET` | `steam://rungameid/438100` |
+| `--vrchat-target` | `VRCHAT_TARGET` | `steam://launch/438100/vr`（VR モード。0.7.56 までの `steam://rungameid/438100` は読み込み時に直す） |
+| `--launch-first PATH`（複数可） | 設定ファイル `launch_first`（パスの一覧） | なし。SteamVR より先に起動するもの（内蔵 GPU の PC の ALVR Dashboard など） |
+| `--launch-first-wait` | 設定ファイル `launch_first_wait_sec` | 15 秒（先に起動したものが立ち上がってから SteamVR に進むまで） |
 | `--vpn-interface` | `PCVR_VPN_INTERFACE` | なし（確認をスキップして警告） |
 | `--registry-baseline` | | なし |
 | `--report-dir` | `PCVR_REPORT_DIR` | なし |

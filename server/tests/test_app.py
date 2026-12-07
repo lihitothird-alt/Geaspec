@@ -1953,3 +1953,41 @@ def test_meta_username_then_back_to_the_chosen_slot(tmp_path, now):
     assert r.headers["location"] == "/slots/1/confirm"
     r = c.post("/account", data={"meta_username": "new.quest", "next": "https://evil.example"}, follow_redirects=False)
     assert r.headers["location"] == "/slots"
+
+
+def test_launch_problem_from_the_pc_shows_on_booking_and_admin_pages(tmp_path, now):
+    """貸し手 PC のアプリが VRChat を起動できなかったら、予約ページと管理画面に分かる言葉で出す。"""
+    app, _ = make_app(tmp_path)
+    admin = TestClient(app)
+    token = admin_setup(admin)
+    user = TestClient(app)
+    signup(user, "user@example.com")
+    agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+    assert "PC からのお知らせ" not in user.get("/bookings/1").text
+
+    r = agent.post("/api/agent/bookings/1/problem", json={"message": "VR モードで VRChat を起動できませんでした"})
+    assert r.status_code == 200
+    page = user.get("/bookings/1").text
+    assert "PC からのお知らせ：VR モードで VRChat を起動できませんでした" in page and "自動でやり直しています" in page
+    admin.post("/login", data={"email": "admin@example.com", "password": "password123"})
+    admin_page = admin.get("/admin/bookings/1").text
+    assert "起動の問題" in admin_page and "VR モードで VRChat を起動できませんでした" in admin_page
+    assert "PC のアプリから: VR モードで VRChat を起動できませんでした" in db(app).get(Booking, 1).note
+
+    # 直ったら消える
+    agent.post("/api/agent/bookings/1/problem", json={"message": ""})
+    assert "PC からのお知らせ" not in user.get("/bookings/1").text
+    assert "解消しました" in db(app).get(Booking, 1).note
+    assert agent.post("/api/agent/bookings/1/problem", json={"message": 3}).status_code == 400
+    assert TestClient(app).post("/api/agent/bookings/1/problem", json={"message": "x"}).status_code == 401
+
+    # 終了の報告に問題が残っていれば、終わったあとも出す
+    agent.post("/api/agent/bookings/1/finished",
+               json={"clean": True, "end_reason": "duration_elapsed", "problem": "SteamVR を起動できませんでした"})
+    b = db(app).get(Booking, 1)
+    assert b.launch_problem == "SteamVR を起動できませんでした"
+    assert "SteamVR を起動できませんでした" in user.get("/bookings/1").text
