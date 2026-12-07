@@ -196,7 +196,7 @@
               </div>
             </div>
             <p class="sub">キーはタップすると全体が選択されます。他の人には教えないでください。</p>
-          {% elif booking.slot.host.vpn_address %}
+          {% elif vr_only and booking.slot.host.vpn_address %}
           <h3><svg class="i" aria-hidden="true"><use href="#i-key"/></svg>Quest の Tailscale をオンにする</h3>
             <p>この PC には Tailscale（VPN）経由でつなぎます。Quest の Tailscale アプリを開き、運営から案内されたアカウントでログインして、接続をオンにしてください。</p>
           {% else %}
