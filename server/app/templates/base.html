@@ -91,9 +91,9 @@
   <div class="staging-bar" role="status" data-env="{{ settings.app_env }}">
     <span class="staging-badge">{{ settings.staging_banner_label or ("TEST ENVIRONMENT" if en else "テスト環境") }}</span>
     {% if en %}
-    <span>This is not production ({{ settings.app_env }}). External emails and Discord notifications are disabled.</span>
+    <span>Not production. No emails or notifications are sent.</span>
     {% else %}
-    <span>ここは本番ではありません（{{ settings.app_env }}）。メール・Discord などの外部通知は送られません。</span>
+    <span>本番ではありません。メールなどの通知は送られません。</span>
     {% endif %}
   </div>
   {% endif %}
@@ -111,7 +111,7 @@
 
       {#- サイトごとのメニュー: 予約する・一覧・貸し出し -#}
       {%- if vr_area -%}
-        {%- set site_nav = [(vr_home ~ "#register" if not en else "/slots", "Book" if en else "先行登録", "#i-calendar", true),
+        {%- set site_nav = [("/slots" if (en or vr_only) else vr_home ~ "#register", "Book" if en else ("予約する" if vr_only else "先行登録"), "#i-calendar", true),
                             ("/bookings", "My bookings" if en else "自分の予約", "#i-list", user),
                             ("/lend", "Lend" if en else "貸し出し", "#i-pc", user)] -%}
       {%- elif area in ("ai", "gamedev") -%}
@@ -138,7 +138,8 @@
       </nav>
 
       <div class="nav-mobile">
-        {% if vr_area and path not in ("/slots", "/vrchat", "/en/vr") %}<a class="btn small" href="{{ '/slots' if en else '/vrchat#register' }}">{{ "Book" if en else "先行登録" }}</a>{% endif %}
+        {% if vr_only %}{% if path != "/slots" %}<a class="btn small" href="/slots">{{ "Book" if en else "予約する" }}</a>{% endif %}
+        {% elif vr_area and path not in ("/slots", "/vrchat", "/en/vr") %}<a class="btn small" href="{{ '/slots' if en else '/vrchat#register' }}">{{ "Book" if en else "先行登録" }}</a>{% endif %}
         <details class="menu">
           <summary><svg class="i ic-open"><use href="#i-menu"/></svg><svg class="i ic-close"><use href="#i-close"/></svg><span class="visually-hidden">メニュー</span></summary>
           <nav class="menu-panel" aria-label="メニュー">
@@ -193,7 +194,8 @@
         <div><h3>Terms</h3><a href="/legal/terms" hreflang="ja">Terms</a><a href="/legal/privacy" hreflang="ja">Privacy</a><a href="/legal/platforms" hreflang="ja">VRChat and Steam terms</a></div>
         {% else %}
         <div><h3>Geaspec</h3><a href="{{ main_url }}/">トップ</a><a href="{{ main_url }}/about">名前の由来</a><a href="{{ vr_en_home if vr_area else main_url ~ '/en' }}" hreflang="en" lang="en">English</a><a href="{{ main_url }}/download/agent">貸し出しアプリ（Windows）をダウンロード</a>{% if not simple %}<a href="/app">スマホのアプリとして使う</a>{% endif %}</div>
-        <div><h3>サービス</h3><a href="{{ main_url }}/ai">Geaspec AI</a><a href="{{ main_url }}/gamedev">Geaspec Studio</a><a href="{{ vr_home }}">Geaspec VR</a><a href="/guide">VR のはじめ方</a></div>
+        {% if vr_only %}<div><h3>Geaspec VR</h3><a href="/slots">空き枠を見て予約する</a><a href="/guide">VR のはじめ方</a><a href="/#register">開始のお知らせ（先行登録）</a></div>
+        {% else %}<div><h3>サービス</h3><a href="{{ main_url }}/ai">Geaspec AI</a><a href="{{ main_url }}/gamedev">Geaspec Studio</a><a href="{{ vr_home }}">Geaspec VR</a><a href="/guide">VR のはじめ方</a></div>{% endif %}
         <div><h3>お問い合わせ</h3><a href="mailto:geaspec.contact@gmail.com">geaspec.contact@gmail.com</a>{% if settings.discord_invite_url %}<a href="{{ settings.discord_invite_url }}" target="_blank" rel="noopener">Discord（お知らせ・情報交換）</a>{% endif %}</div>
         <div><h3>規約</h3><a href="/legal/terms">利用規約</a><a href="/legal/privacy">プライバシーポリシー</a><a href="/legal/platforms">VRChat・Steam の規約について</a>{% if not free_mode %}<a href="/legal/tokushoho">特定商取引法に基づく表記</a>{% endif %}</div>
         {% endif %}

@@ -5,12 +5,20 @@
   <div class="wrap vr-hero-copy">
     <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Geaspec VR</p>
     <h1 id="hero-title"><span class="ln">ゲーミングPCが</span><span class="ln">なくても、</span><br><span class="ln"><mark class="hl">PC版VRChat</mark>を。</span></h1>
+    {% if vr_only %}
+    <p class="lead">Quest があれば、<span class="nowrap">ゲーミングPC は借りるだけ。</span><span class="nowrap">遊びたい時間だけ、</span><span class="nowrap">PC版VRChat に入れます。</span></p>
+    <div class="cta-row">
+      <a class="btn lg" href="/slots">空き枠を見て予約する{% if slot_count %}（{{ slot_count }} 件）{% endif %}<svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a class="btn lg ghost" href="#how">使い方を見る</a>
+    </div>
+    {% else %}
     <p class="lead">Quest ひとつで、だれかのゲーミングPCに<span class="nowrap">インターネット越しに接続。</span><span class="nowrap">遊びたい時間だけ。</span></p>
     <p class="soon-note"><span class="badge completed">準備中</span>いまは先行登録を受け付けています。始まったら、登録した人に最初にお知らせします。</p>
     <div class="cta-row">
       <a class="btn lg" href="#register">開始したらメールで知らせてもらう<svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></a>
     </div>
     {% if slot_count %}<p class="tester-link">テストに参加している方は <a href="/slots">空き枠を見て予約する（{{ slot_count }} 件）</a></p>{% endif %}
+    {% endif %}
     <ul class="trust" aria-label="安心の理由">
       <li><span class="ic" aria-hidden="true"><svg class="i"><use href="#i-user"/></svg></span>自分の VRChat アカウントで</li>
       <li><span class="ic" aria-hidden="true"><svg class="i"><use href="#i-trash"/></svg></span>終わったらデータを自動で削除</li>
@@ -26,6 +34,7 @@
   </div>
 </section>
 
+{% if not vr_only %}
 <section class="section register-sec" id="register" aria-labelledby="register-title">
   <div class="wrap test-page">
     {% if request.query_params.get("registered") %}
@@ -40,17 +49,27 @@
     {% endif %}
   </div>
 </section>
+{% endif %}
 
 <section class="section" aria-labelledby="how">
   <div class="wrap">
     <div class="section-head vr-center">
       <h2 id="how">使い方</h2>
     </div>
+    {% if vr_only %}
+    <ol class="vr-route">
+      <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-calendar"/></svg></span><h3>1. 予約する</h3><p>空き枠を選ぶだけ。{% if free_mode %}実験中は無料です。{% endif %}</p></li>
+      <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-quest"/></svg></span><h3>2. Quest で Virtual Desktop を開く</h3><p>時間になったら、一覧に出る貸し手の PC を選ぶだけ。</p></li>
+      <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-user"/></svg></span><h3>3. 自分の VRChat でログイン</h3><p><strong>自分の</strong>アカウントで遊べます。時間になると自動で終わり、ログイン情報は消えます。</p></li>
+    </ol>
+    <p class="muted small vr-center"><a href="/guide">画像つきの「はじめての方へ」</a></p>
+    {% else %}
     <ol class="vr-route">
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-calendar"/></svg></span><h3>予約する</h3><p>空き枠を選ぶだけ。{% if free_mode %}実験中は無料です。{% endif %}</p></li>
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-play"/></svg></span><h3>つないで遊ぶ</h3><p>Virtual Desktop で PC につなぎ、<strong>自分の</strong> VRChat アカウントでログイン。</p></li>
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-power"/></svg></span><h3>自動で終了</h3><p>時間になると終わり、ログイン情報は自動で消えます。</p></li>
     </ol>
+    {% endif %}
   </div>
 </section>
 
@@ -84,4 +103,19 @@
     </div>
   </div>
 </section>
+{% if vr_only %}
+<section class="section flush-top prereg-small" id="register" aria-label="開始のお知らせ">
+  <div class="wrap narrow">
+    {% if request.query_params.get("registered") %}
+    <p class="muted small">先行登録が完了しました。正式に始まったらお知らせします。</p>
+    {% else %}
+    <details>
+      <summary class="muted small">正式に始まったらお知らせを受け取る（先行登録・無料）</summary>
+      <p class="muted small">登録は無料・18歳以上。東京23区・長野県から始める予定です。</p>
+      {% set back = "/vrchat" %}{% include "_tester_form.html" %}
+    </details>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
 {% endblock %}

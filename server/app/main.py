@@ -204,6 +204,8 @@ def create_app(
     def site_area(request: Request) -> str:
         """どのサイトのページか: "vr" (青)・"ai" (赤)・"gamedev" (紫)・"main" (緑、Geaspec 本体)。"""
         path = request.url.path
+        if settings.vr_only and path not in ("/en",):  # VR だけを見せるときは、どのページも Geaspec VR の見た目にする
+            return "vr"
         if (vr_host and request.url.hostname == vr_host) or path in ("/vrchat", "/en/vr") or path.startswith(VR_PREFIXES):
             return "vr"
         if path == "/ai" or path.startswith("/ai/"):
@@ -223,6 +225,7 @@ def create_app(
     templates.env.globals["vr_home"] = settings.vr_base_url + "/" if settings.vr_base_url else "/vrchat"
     templates.env.globals["main_url"] = settings.base_url if settings.vr_base_url else ""
     templates.env.globals["simple"] = settings.simple_mode
+    templates.env.globals["vr_only"] = settings.vr_only
     templates.env.globals["mail_enabled"] = app.state.mailer.enabled
     templates.env.globals["is_staging"] = settings.is_staging
     templates.env.globals["app_env"] = settings.app_env
@@ -360,19 +363,27 @@ def create_app(
     SERVICES = {"ai": "Geaspec AI", "gamedev": "Geaspec Studio"}
     WAITLIST_ROLES = {"guest": "頼みたい", "host": "パソコンを貸したい"}
 
+    def hidden_when_vr_only() -> None:
+        """VR だけを見せる設定 (VR_ONLY=1) では、Geaspec AI・Studio のページはないものとして扱う (コードは残す)。"""
+        if settings.vr_only:
+            raise HTTPException(404)
+
     @app.get("/ai", response_class=HTMLResponse)
     def ai_page(request: Request, db: Session = Depends(get_db)):
         """Geaspec AI: AI の仕事を、何台ものパソコンに分けて頼む (準備中)。"""
+        hidden_when_vr_only()
         return render(request, db, "ai.html", tiers=VRAM_TIERS, service="ai")
 
     @app.get("/gamedev", response_class=HTMLResponse)
     def gamedev_page(request: Request, db: Session = Depends(get_db)):
         """Geaspec Studio: ゲーム作りの作業を、役割を分けた AI のチームに頼む (準備中)。"""
+        hidden_when_vr_only()
         return render(request, db, "gamedev.html", service="gamedev")
 
     def service_page(service: str, page: str):
         """依頼一覧 (requests) と貸し出し (host) のページ。どちらも準備中で、始まったら知らせる登録だけ。"""
         def handler(request: Request, db: Session = Depends(get_db)):
+            hidden_when_vr_only()
             return render(request, db, "service_soon.html", service=service, page=page)
         return handler
 
@@ -478,8 +489,11 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request, ref: str = "", db: Session = Depends(get_db)):
-        """Geaspec 全体のトップ: 業務委託で AI の仕事を分散して処理する基盤。用途別のページへ案内する。"""
-        return landing(request, db, ref, "index.html")
+        """Geaspec 全体のトップ: 業務委託で AI の仕事を分散して処理する基盤。用途別のページへ案内する。
+
+        VR だけを見せる設定 (VR_ONLY=1) では、Geaspec VR のページをトップにする。
+        """
+        return landing(request, db, ref, "vrchat.html" if settings.vr_only else "index.html")
 
     @app.get("/vrchat", response_class=HTMLResponse)
     def vrchat(request: Request, ref: str = "", db: Session = Depends(get_db)):
@@ -1659,6 +1673,7 @@ def create_app(
 
     @app.get("/ai/chat", response_class=HTMLResponse)
     def ai_chat_page(request: Request, c: int = 0, db: Session = Depends(get_db)):
+        hidden_when_vr_only()
         user = require_user(request, db)
         convs = db.scalars(select(AIConversation).where(AIConversation.user_id == user.id)
                            .order_by(AIConversation.updated_at.desc()).limit(50)).all()
@@ -1672,6 +1687,7 @@ def create_app(
 
     @app.post("/ai/chat")
     async def ai_chat_send(request: Request, db: Session = Depends(get_db)):
+        hidden_when_vr_only()
         user = require_user(request, db)
         if not request.headers.get("content-type", "").startswith("application/json"):
             raise HTTPException(415)  # よそのサイトのフォームから送らせない
@@ -1711,6 +1727,7 @@ def create_app(
 
     @app.post("/ai/chat/{cid}/delete")
     def ai_chat_delete(cid: int, request: Request, db: Session = Depends(get_db)):
+        hidden_when_vr_only()
         user = require_user(request, db)
         conv = own_conversation(db, user, cid)
         if conv:
@@ -1728,6 +1745,7 @@ def create_app(
 
     @app.get("/ai/chat/jobs/{job_id}")
     def ai_chat_job(job_id: int, request: Request, db: Session = Depends(get_db)):
+        hidden_when_vr_only()
         user = require_user(request, db)
         job = db.get(AIJob, job_id)
         if not job or job.user_id != user.id:

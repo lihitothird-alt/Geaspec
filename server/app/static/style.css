@@ -1902,24 +1902,24 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 6px 10px;
+  gap: 4px 8px;
   margin: 0;
-  padding: 8px 16px;
+  padding: 3px 16px;
   background: #b91c1c;
   color: #ffffff;
-  border-bottom: 2px solid #7f1d1d;
-  font-size: .85rem;
+  border-bottom: 1px solid #7f1d1d;
+  font-size: .74rem;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.35;
   text-align: center;
 }
 .staging-bar .staging-badge {
   display: inline-block;
-  padding: 2px 8px;
+  padding: 0 7px;
   border-radius: 999px;
   background: #fef08a;
   color: #7f1d1d;
-  font-size: .78rem;
+  font-size: .7rem;
   font-weight: 800;
   letter-spacing: .04em;
 }

@@ -37,6 +37,9 @@ class Settings:
     free_mode: bool = True
     # 試作版としてシンプルに見せる: フォロー・貸し手ページと評価・「アプリとして使う」を隠す (データとコードは残す)
     simple_mode: bool = False
+    # VR だけを見せる: トップを Geaspec VR (予約が主役) にし、Geaspec AI・Studio の項目とページを隠す。
+    # 先行登録は小さく残す。データとコードは残す。本番の既定はオフ (テスト環境ではオン)
+    vr_only: bool = False
     # 初回利用時に無料にする分数 (同じ Meta ユーザー名では 1 回だけ)
     trial_minutes: int = 30
     # 借り手のスクリーンショットの保存先と保存期間
@@ -102,6 +105,7 @@ class Settings:
             paypal_env=os.environ.get("PAYPAL_ENV", cls.paypal_env),
             free_mode=os.environ.get("FREE_MODE", "1").strip().lower() not in ("0", "false", "no", "off"),
             simple_mode=os.environ.get("SIMPLE_MODE", "1").strip().lower() not in ("0", "false", "no", "off"),
+            vr_only=os.environ.get("VR_ONLY", "0").strip().lower() in ("1", "true", "yes", "on"),
             trial_minutes=int(os.environ.get("TRIAL_MINUTES", cls.trial_minutes)),
             media_dir=os.environ.get("MEDIA_DIR", cls.media_dir),
             screenshot_days=int(os.environ.get("SCREENSHOT_DAYS", cls.screenshot_days)),
