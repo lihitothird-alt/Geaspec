@@ -166,6 +166,7 @@ def _seed_pilot(Session, settings: Settings, cur: dt.datetime, out_dir: Path) ->
     lines = [
         "Geaspec テスト環境 (pilot) のアカウント・接続コード  ※人に見せない・コミットしない",
         f"URL: {settings.base_url}",
+        f"サイトの合言葉 (SITE_PASSWORD): {settings.site_password or '(未設定)'}",
         f"管理者にするには ADMIN_EMAILS={PILOT_OWNER_EMAIL} で起動",
         "",
     ]

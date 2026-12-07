@@ -97,3 +97,50 @@ def test_pilot_seed_creates_accounts_host_and_slots(tmp_path):
             assert len(db.scalars(select(Slot)).all()) == len(result["slots"])
     finally:
         engine.dispose()
+
+
+def _login(client, email, password):
+    r = client.post("/login", data={"email": email, "password": password}, follow_redirects=False)
+    assert r.status_code == 303, r.text
+
+
+def test_pilot_borrower_cancel_and_admin_vpn_edit(tmp_path):
+    from app.models import Booking, BookingStatus
+
+    data = tmp_path / "GeaspecSite-staging"
+    settings = _settings(tmp_path, app_env="staging", vr_only=True,
+                         database_url=f"sqlite:///{(data / 'geaspec.db').as_posix()}", media_dir=str(data / "media"),
+                         tester_db=str(data / "tester_bot.db"), base_url="https://lender.example.ts.net:8443",
+                         site_password="pass-123", admin_emails=frozenset({seed_staging.PILOT_OWNER_EMAIL}))
+    result = seed_staging.reset_and_seed(settings, pilot=True)
+    assert "pass-123" in Path(result["credentials_file"]).read_text(encoding="utf-8")
+    friend = result["users"][1]
+    owner = result["users"][0]
+    host_id = result["hosts"][0]["id"]
+    with TestClient(create_app(settings)) as client:
+        client.post("/site-login", data={"password": "pass-123", "next": "/"})
+        _login(client, friend["email"], friend["password"])
+        client.post("/account", data={"meta_username": "friend_meta", "nickname": "f"})
+        engine = make_engine(settings.database_url)
+        with make_sessionmaker(engine)() as db:
+            slot_id = db.scalars(select(Slot).order_by(Slot.start_at.desc())).first().id
+        r = client.post(f"/slots/{slot_id}/book", follow_redirects=False)
+        assert r.status_code == 303
+        with make_sessionmaker(engine)() as db:
+            booking = db.scalars(select(Booking)).one()
+            assert booking.status == BookingStatus.CONFIRMED
+            bid = booking.id
+        page = client.get(f"/bookings/{bid}")
+        assert "予約をキャンセルする" in page.text
+        client.post(f"/bookings/{bid}/cancel")
+        with make_sessionmaker(engine)() as db:
+            assert db.get(Booking, bid).status == BookingStatus.CANCELLED
+        client.post("/logout")
+
+        _login(client, owner["email"], owner["password"])
+        assert "接続先を変える" in client.get("/admin").text
+        client.post(f"/admin/hosts/{host_id}/vpn", data={"vpn_address": "100.101.102.103", "vpn_borrower_tag": ""})
+        with make_sessionmaker(engine)() as db:
+            assert db.get(Host, host_id).vpn_address == "100.101.102.103"
+        engine.dispose()
+

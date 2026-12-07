@@ -1895,9 +1895,8 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
 
 /* テスト環境（staging）の帯: 本番と取り違えないよう、どのテーマ・画面幅でも最上部に目立つ色で固定 */
 .staging-bar {
-  position: sticky;
-  top: 0;
-  z-index: 200;
+  /* 固定しない (ヘッダーの上に重ならないように、スクロールすると流れて消える) */
+  position: static;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

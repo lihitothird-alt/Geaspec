@@ -1276,13 +1276,23 @@ def create_app(
         booking = db.get(Booking, booking_id) or _404()
         return {"ok": services.end_now(db, booking, request.app.state.vpn, clock.utcnow())}
 
+    def borrower_may_cancel(booking: Booking) -> bool:
+        """テスト環境 (または VR_ONLY) の無料の予約は、開始前なら借り手が自分で取り消せる。本番の動きは変えない。"""
+        return ((settings.is_staging or settings.vr_only) and booking.amount_yen == 0
+                and booking.status == BookingStatus.CONFIRMED and booking.slot.start_at > clock.utcnow())
+
+    templates.env.globals["borrower_may_cancel"] = borrower_may_cancel
+
     @app.post("/bookings/{booking_id}/cancel")
     def booking_cancel(booking_id: int, request: Request, db: Session = Depends(get_db)):
         user = require_user(request, db)
         booking = db.get(Booking, booking_id)
         if not booking or booking.user_id != user.id:
             raise HTTPException(404)
-        if booking.status != BookingStatus.PENDING_PAYMENT:
+        if booking.status == BookingStatus.CONFIRMED and borrower_may_cancel(booking):
+            services.cancel_booking(db, booking, request.app.state.vpn, "借り手がキャンセル（開始前）")
+            flash(request, "キャンセルしました。枠は空きに戻りました")
+        elif booking.status != BookingStatus.PENDING_PAYMENT:
             flash(request, "支払い後のキャンセルは運営へご連絡ください", "error")
         else:
             services.cancel_booking(db, booking, request.app.state.vpn, "借り手がキャンセル")
@@ -1487,6 +1497,22 @@ def create_app(
                 f"「{host.name}」を貸し出せるようになりました。\nアプリのカレンダーで、貸し出す時間を選んで「保存」を押してください。",
             )
         flash(request, f"「{host.name}」を承認しました。貸し出せるようになりました")
+        return redirect("/admin")
+
+    @app.post("/admin/hosts/{host_id}/vpn")
+    def admin_host_vpn(
+        host_id: int,
+        request: Request,
+        vpn_address: str = Form(""),
+        vpn_borrower_tag: str = Form(""),
+        db: Session = Depends(get_db),
+    ):
+        """承認済みの PC の接続先 (Tailscale の IP など) をあとから変える。空にすると直接接続の案内に戻る。"""
+        require_admin(request, db)
+        host = db.get(Host, host_id) or _404()
+        host.vpn_address, host.vpn_borrower_tag = vpn_address.strip()[:255], vpn_borrower_tag.strip()[:255]
+        db.commit()
+        flash(request, f"「{host.name}」の接続先を{'「' + host.vpn_address + '」にしました' if host.vpn_address else '空にしました（直接接続）'}")
         return redirect("/admin")
 
     @app.post("/admin/test-mail")
