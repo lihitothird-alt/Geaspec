@@ -5,6 +5,7 @@
     python server/staging.py --reset      # テストデータを入れ直してから起動
     python server/staging.py reset        # テストデータだけ初期化して終了
     python server/staging.py --port 8002  # ポートを変えて起動
+    python server/staging.py --reset --pilot  # 実際に人が試す用のデータで起動 (SITE_PASSWORD と BASE_URL が必要)
 
 本番のデータベースや設定には触れず、server/staging_data/ と port 8001 を使います。
 """
@@ -66,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="リッスンするポート (既定: .env.staging の PORT または 8001)")
     parser.add_argument("--reset", action="store_true", help="起動前にテストデータを初期化する")
     parser.add_argument("--reload", action="store_true", help="コード変更時に自動リロードする")
+    parser.add_argument("--pilot", action="store_true",
+                        help="初期化するとき、実際に人が試す用のデータにする (ランダムなパスワード・コワーキングの PC)")
     args = parser.parse_args(argv)
 
     env = resolve_staging_env(args.env_file)
@@ -90,13 +93,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # 人に試してもらう (外から開ける) ときは、合言葉と公開 URL を必須にする
+    if args.pilot:
+        if not env.get("SITE_PASSWORD", "").strip():
+            print("エラー: --pilot では SITE_PASSWORD（サイトの合言葉）を設定してください。", file=sys.stderr)
+            return 1
+        if env.get("BASE_URL", "").startswith("http://localhost"):
+            print("エラー: --pilot では BASE_URL に公開 URL（例: https://<PC名>.<tailnet>.ts.net:8443）を設定してください。",
+                  file=sys.stderr)
+            return 1
+
     os.environ.update(env)
     settings = Settings.from_env()
     db_file = sqlite_path(settings.database_url)
 
     need_seed = args.command == "reset" or args.reset or (db_file is not None and not db_file.exists())
     if need_seed:
-        result = reset_and_seed(settings)
+        result = reset_and_seed(settings, pilot=args.pilot)
         print_summary(result)
         if args.command == "reset":
             return 0

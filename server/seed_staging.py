@@ -3,6 +3,7 @@
 使い方:
     python server/seed_staging.py
     python server/seed_staging.py --env-file .env.staging
+    python server/seed_staging.py --pilot   # 実際に人が試す用 (杉井さん・友だちのアカウント、コワーキングの PC、予約枠)
 
 安全装置:
     - APP_ENV=production が指定されているときは実行を拒否します。
@@ -33,7 +34,7 @@ from app.backup import sqlite_path  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db import Base, add_missing_columns, make_engine, make_sessionmaker  # noqa: E402
 from app.models import Booking, BookingStatus, Host, Slot, User  # noqa: E402
-from app.security import hash_password, hash_token  # noqa: E402
+from app.security import connection_code, hash_password, hash_token, new_agent_token  # noqa: E402
 from app.tester_store import TesterStore  # noqa: E402
 
 # テスト環境専用の固定アカウント・トークン（本番では絶対に使わない値）
@@ -84,6 +85,97 @@ STAGING_HOST_TOKENS = {
     "pc2": "pcvr_staging_host_2",
     "pc3": "pcvr_staging_host_3",
 }
+
+
+# --- 実際に人が試す用 (pilot) ----------------------------------------------------
+# 公開リポジトリに書かれた固定パスワードは使わず、毎回ランダムに作る。
+# 結果は DB と同じフォルダの pilot_credentials.txt に書き出す (コミットしない)。
+PILOT_OWNER_EMAIL = "sugii@test.geaspec.local"
+PILOT_FRIEND_COUNT = 5
+PILOT_HOST_NAME = "コワーキングの PC"
+JST = dt.timedelta(hours=9)
+# 予約枠: 今日は今から 24 時まで、明日・明後日は 10〜24 時 (JST・1 時間ずつ)
+PILOT_DAY_HOURS = (10, 24)
+PILOT_EXTRA_DAYS = 2
+
+
+def _readable_password() -> str:
+    """スマホや Quest でも打ちやすい合言葉 (紛らわしい文字を除く)。"""
+    import secrets
+
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
+
+
+def pilot_slot_starts(now_utc: dt.datetime) -> list[dt.datetime]:
+    """pilot の予約枠の開始時刻 (UTC・naive)。今日の残り + 翌日以降 PILOT_EXTRA_DAYS 日ぶん。"""
+    now_jst = now_utc + JST
+    starts: list[dt.datetime] = []
+    today = now_jst.replace(hour=0, minute=0, second=0, microsecond=0)
+    first_today = now_jst.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
+    h = first_today
+    while h < today + dt.timedelta(days=1):
+        starts.append(h - JST)
+        h += dt.timedelta(hours=1)
+    for d in range(1, PILOT_EXTRA_DAYS + 1):
+        day = today + dt.timedelta(days=d)
+        for hour in range(*PILOT_DAY_HOURS):
+            starts.append(day + dt.timedelta(hours=hour) - JST)
+    return starts
+
+
+def _seed_pilot(Session, settings: Settings, cur: dt.datetime, out_dir: Path) -> dict:
+    accounts = [{"role": "owner", "email": PILOT_OWNER_EMAIL, "nickname": "杉井", "password": _readable_password()}]
+    for i in range(1, PILOT_FRIEND_COUNT + 1):
+        accounts.append({"role": "friend", "email": f"friend{i}@test.geaspec.local", "nickname": f"友だち{i}",
+                         "password": _readable_password()})
+    token = new_agent_token()
+    with Session() as db:
+        users: dict[str, User] = {}
+        for a in accounts:
+            # Meta ユーザー名は本人が「アカウント」で入れる (空なら予約の前に入力画面へ案内される)
+            u = User(email=a["email"], password_hash=hash_password(a["password"]), meta_username="",
+                     nickname=a["nickname"], email_verified=True)
+            db.add(u)
+            users[a["email"]] = u
+        db.flush()
+        host = Host(name=PILOT_HOST_NAME, token_hash=hash_token(token), vpn_address="", vpn_borrower_tag="",
+                    active=True, pending=False, owner_id=users[PILOT_OWNER_EMAIL].id, machine_id="",
+                    last_seen_at=None)
+        db.add(host)
+        db.flush()
+        starts = pilot_slot_starts(cur)
+        for s in starts:
+            db.add(Slot(host=host, start_at=s, end_at=s + dt.timedelta(hours=1), price_yen=0))
+        db.commit()
+        host_id = host.id
+    code = connection_code(settings.base_url, token)
+    result = {
+        "pilot": True,
+        "database_url": settings.database_url,
+        "media_dir": settings.media_dir,
+        "tester_db": settings.tester_db,
+        "base_url": settings.base_url,
+        "users": [{"role": a["role"], "email": a["email"], "password": a["password"], "meta_username": ""}
+                  for a in accounts],
+        "hosts": [{"id": host_id, "name": PILOT_HOST_NAME, "token": token, "state": "waiting-agent",
+                   "connection_code": code}],
+        "slots": [(s + JST).strftime("%m/%d %H:%M") for s in starts],
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "Geaspec テスト環境 (pilot) のアカウント・接続コード  ※人に見せない・コミットしない",
+        f"URL: {settings.base_url}",
+        f"管理者にするには ADMIN_EMAILS={PILOT_OWNER_EMAIL} で起動",
+        "",
+    ]
+    lines += [f"{a['nickname']}\t{a['email']}\t{a['password']}" for a in accounts]
+    lines += ["", f"貸し手 PC「{PILOT_HOST_NAME}」の接続コード (Agent に貼る):", code, "",
+              f"予約枠: {len(starts)} 件 ({result['slots'][0]} 〜 {result['slots'][-1]} JST)" if starts else "予約枠: なし"]
+    cred = out_dir / "pilot_credentials.txt"
+    cred.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result["credentials_file"] = str(cred)
+    return result
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -297,6 +389,7 @@ def reset_and_seed(
     settings: Settings,
     *,
     now: dt.datetime | None = None,
+    pilot: bool = False,
 ) -> dict:
     """テスト環境の DB・メディア・テスター DB を初期化し、サンプルデータを投入する。"""
     if not settings.is_staging:
@@ -331,6 +424,13 @@ def reset_and_seed(
     cur = now or clock.utcnow()
     cur = cur.replace(microsecond=0)
     hour_floor = cur.replace(minute=0, second=0, microsecond=0)
+
+    if pilot:
+        try:
+            out_dir = db_file.parent if db_file is not None else media_root
+            return _seed_pilot(Session, settings, cur, out_dir)
+        finally:
+            engine.dispose()
 
     try:
         with Session() as db:
@@ -536,6 +636,7 @@ def resolve_staging_env(env_file: Path | None = None) -> dict[str, str]:
         "SECRET_KEY": "staging-local-seed-key",
         "FREE_MODE": "1",
         "SIMPLE_MODE": "1",
+        "VR_ONLY": "1",
         "PAYMENT_PROVIDERS": "fake",
         "VPN_MODE": "manual",
     }
@@ -575,6 +676,12 @@ def print_summary(result: dict) -> None:
     if result["tester_db"]:
         print(f" Tester DB: {result['tester_db']}")
     print()
+    if result.get("pilot"):
+        print(" [pilot] 杉井さん・友だちのアカウント、コワーキングの PC、予約枠を作りました。")
+        print(f"  予約枠: {len(result['slots'])} 件")
+        print(f"  パスワードと接続コードはこのファイルにあります（人に見せない）: {result['credentials_file']}")
+        print("=" * 64)
+        return
     print(" [テスト用アカウント]")
     for u in result["users"]:
         print(f"  - ({u['role']:8s}) {u['email']}  /  パスワード: {u['password']}  (Meta: {u['meta_username']})")
@@ -595,6 +702,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Geaspec テスト環境データを初期化・再投入します。")
     parser.add_argument("--env-file", type=Path, default=None, help="読み込む .env.staging ファイルのパス")
     parser.add_argument("--json", action="store_true", help="結果を JSON で出力する")
+    parser.add_argument("--pilot", action="store_true",
+                        help="実際に人が試す用のデータにする (ランダムなパスワード・コワーキングの PC・今日から 3 日分の枠)")
     args = parser.parse_args(argv)
 
     env = resolve_staging_env(args.env_file)
@@ -602,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         os.environ.update(env)
         settings = Settings.from_env()
-        result = reset_and_seed(settings)
+        result = reset_and_seed(settings, pilot=args.pilot)
     except RuntimeError as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
