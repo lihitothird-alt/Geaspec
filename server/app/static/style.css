@@ -1923,3 +1923,99 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
   font-weight: 800;
   letter-spacing: .04em;
 }
+
+/* =====================================================================
+   はじめての準備 (/prepare)・買う前に試したい方へ・PC を貸したい人へ (/lend/about)
+   ===================================================================== */
+.vr-how-links { margin-top: 22px; }
+.vr-need-note { margin-top: 14px; }
+.vr-center-row { justify-content: center; }
+
+.prep-bar .prep-sub { display: block; margin-top: 4px; font-size: .88rem; color: var(--text-muted); }
+.prep-jump { margin: 14px 0 24px; font-weight: 700; }
+
+.prep-try {
+  margin: 28px 0 36px;
+  padding: 24px;
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  border-top: 4px solid var(--primary);
+  box-shadow: var(--shadow);
+  scroll-margin-top: calc(var(--header-h) + 20px);
+}
+.prep-try .eyebrow { margin-bottom: 10px; }
+.prep-try h2 { margin-top: 0; font-size: clamp(1.25rem, 1.1rem + .6vw, 1.55rem); }
+.prep-try-grid { display: grid; gap: 14px; margin-top: 16px; }
+.prep-try-item {
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.prep-try-item h3 { margin: 0 0 8px; font-size: 1.04rem; }
+.prep-try-item p { margin: 0 0 8px; }
+.prep-try-item p:last-child { margin-bottom: 0; }
+.prep-try-item .guide-list { margin: 6px 0 10px; }
+.prep-try-item .guide-list li { margin: 4px 0; }
+.prep-try-links { font-weight: 700; font-size: .92rem; }
+
+.prep-check {
+  margin: 32px 0 8px;
+  padding: 22px;
+  border-radius: var(--radius-l);
+  scroll-margin-top: calc(var(--header-h) + 20px);
+}
+.prep-check-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 6px;
+}
+.prep-check h2 { margin: 0; font-size: 1.25rem; }
+.prep-checklist { display: grid; gap: 10px; margin-top: 14px; }
+.prep-checklist label.check {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  min-height: 44px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.prep-checklist label.check:has(input:checked) {
+  background: var(--mint-soft);
+}
+.prep-foot-links { margin: 16px 0 0; }
+
+/* VR トップの下に置く小さな「PC を貸したい人へ」の導線 */
+.lender-small { padding-bottom: 24px; }
+.lender-mini {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 14px 18px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.lender-mini p { margin: 0; color: var(--text-muted); }
+.lender-mini strong { color: var(--text); }
+.lender-mini a { font-weight: 700; }
+
+/* PC を貸したい人へ (/lend/about) */
+.lender-about { max-width: 820px; }
+.lender-steps { margin: 16px 0 24px; }
+.lender-register { margin-top: 36px; scroll-margin-top: calc(var(--header-h) + 20px); }
+.lender-register .waitlist-card { max-width: 100%; }
+.lender-extra { margin: 14px 0 0; }
+
+@media (max-width: 600px) {
+  .prep-try, .prep-check { padding: 18px 16px; }
+  .prep-try-item { padding: 14px; }
+  .lender-mini { padding: 14px; }
+}

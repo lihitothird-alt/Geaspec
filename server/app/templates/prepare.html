@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block title %}はじめての準備 | Geaspec VR{% endblock %}
+{% block description %}Meta Quest を買ったばかりの方へ。VRChat のアカウント作成、Virtual Desktop（2,490 円）の購入と買う前に試す方法、Meta ユーザー名の確かめ方、Wi-Fi・VPN の確認をまとめました。{% endblock %}
+{% block content %}
+<section class="wrap narrow section tight guide prep-page">
+  <header class="page-head">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Geaspec VR・予約のまえに</p>
+    <h1>はじめての準備</h1>
+    <p class="muted">Meta Quest を買ったばかりの方へ。予約のまえに済ませておく 4 つの準備をまとめました。上から順に確かめれば大丈夫です。</p>
+  </header>
+
+  <nav class="guide-toc" aria-label="もくじ">
+    <a href="#vrchat-account">1. VRChat のアカウントを作る</a>
+    <a href="#virtual-desktop">2. Virtual Desktop を Meta ストアで買う（2,490 円）</a>
+    <a href="#try-before-buy">買う前に試したい方へ（体験会・友だちの Quest・返金）</a>
+    <a href="#meta-username">3. Meta ユーザー名を確かめる</a>
+    <a href="#network">4. 家の Wi-Fi と VPN を確かめる</a>
+    <a href="#checklist">予約のまえのチェックリスト</a>
+  </nav>
+
+  <h2 id="vrchat-account">1. VRChat のアカウントを作る</h2>
+  <p>Geaspec VR では、借りた PC で動く VRChat に<strong>自分のアカウント</strong>でログインして遊びます。まだ持っていない方は、先に無料で作っておきましょう。</p>
+  <ol class="guide-list">
+    <li>スマホやパソコンで <a href="https://vrchat.com/home/register" target="_blank" rel="noopener">VRChat のアカウント作成ページ</a> を開きます。</li>
+    <li><strong>メールアドレス</strong>・<strong>生年月日（年齢の確認）</strong>・ユーザー名・パスワードを入れて登録します。
+      <br><span class="muted small">※ Geaspec VR のご利用は <strong>18 歳以上</strong> が対象です（VRChat 本体の対象年齢とは別の、Geaspec の決まりです）。</span>
+    </li>
+    <li>VRChat から届く<strong>確認メールのリンク</strong>を開くと、登録が終わります。届かないときは迷惑メールのフォルダも見てください。</li>
+  </ol>
+  <div class="notice">
+    <svg class="i" aria-hidden="true"><use href="#i-info"/></svg>
+    <div>
+      <p><strong>すでに Quest で VRChat を遊んでいる方へ：</strong>いつも「Meta でログイン」だけを使っている場合は、VRChat 公式サイトで<strong>メールアドレス（またはユーザー名）とパスワード</strong>で入れるか確かめておいてください。当日は<strong>「Steam でログイン」は押しません</strong>。</p>
+      <p class="muted small">はじめての PC から入るときに確認コードのメールが届くことがあるので、遊ぶときはメールを見られるスマホを近くに置いておくと安心です。</p>
+    </div>
+  </div>
+
+  <h2 id="virtual-desktop">2. Virtual Desktop を Meta ストアで買う（2,490 円）</h2>
+  <p><strong>Virtual Desktop</strong> は、Quest と貸し手のゲーミング PC をインターネット越しにつなぐためのアプリです。</p>
+  <ul class="guide-list">
+    <li><strong>価格の目安</strong>：日本の Meta ストアでは <strong>2,490 円</strong>（買い切り・1 回買えばずっと使えます）。<span class="muted small">※ 価格はストア側で変わることがあります。</span></li>
+    <li><strong>買い方</strong>：Quest の中の「ストア」、またはスマホの <strong>Meta Horizon</strong> アプリで「<strong>Virtual Desktop</strong>」を探して購入し、Quest に入れます。</li>
+    <li><strong>気をつけること</strong>：パソコンの Steam にも同じ名前のアプリがありますが、<strong>Meta ストア（Quest 用）</strong> のほうを買ってください。</li>
+  </ul>
+  <p class="prep-jump"><a href="#try-before-buy">「買う前にまず試してみたい」方はこちら →</a></p>
+
+  <section class="prep-try card flat" id="try-before-buy" aria-labelledby="try-title">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>買う前に試したい方へ</p>
+    <h2 id="try-title">Virtual Desktop を買う前に試す方法</h2>
+    <p>「2,490 円のアプリを買う前に、ちゃんと遊べるか確かめたい」という方は、次の道があります。</p>
+
+    <div class="prep-try-grid">
+      <article class="prep-try-item">
+        <h3>1. 体験会で試す</h3>
+        <p>Geaspec の体験会を開いたときは、会場の Quest で試せる場合があります。いま決まっている予定はありませんが、開くときは先行登録メール{% if discord_url %}や Discord {% endif %}でお知らせします。</p>
+        <p class="prep-try-links">
+          <a href="{{ '/#register' if vr_only else vr_home ~ '#register' }}">お知らせを受け取る（先行登録）</a>
+          {% if discord_url %}・<a href="{{ discord_url }}" target="_blank" rel="noopener">Discord を見る</a>{% endif %}
+        </p>
+      </article>
+
+      <article class="prep-try-item">
+        <h3>2. 友だちの Quest で試す</h3>
+        <p>すでに Virtual Desktop を持っている友だちがいれば、その人の Quest で見せてもらったり、試させてもらったりする方法があります。</p>
+        <p class="muted small">※ Geaspec では、予約した人の Meta ユーザー名と使う Quest の Meta アカウントを合わせてつなぎます。友だちの Quest で試すときは、持ち主のアカウントで予約してもらうか、持ち主と一緒に試してください。</p>
+      </article>
+
+      <article class="prep-try-item">
+        <h3>3. Meta ストアの返金の仕組み</h3>
+        <p>Meta ストア（Meta Horizon ストア）には、アプリ購入後の自動返金の仕組みがあります。Meta 公式の返金ポリシーでは、次の<strong>両方の条件</strong>を満たすと返金をリクエストできます。</p>
+        <ul class="guide-list">
+          <li><strong>購入日から 14 日以内</strong>に申請すること</li>
+          <li>アプリの<strong>使用時間が 2 時間未満</strong>であること</li>
+        </ul>
+        <p class="muted small"><strong>申請の場所：</strong>スマホの Meta Horizon アプリ（メニュー → 購入履歴）、Quest 本体のストア（購入履歴）、または Meta の Web サイトから「返金をリクエスト」を選びます。</p>
+        <p class="muted small"><strong>注意点：</strong>過去に一度返金を受けたアプリ・バンドル（セット商品）の一部・アプリ内購入・定期購入などは対象外です。審査には数営業日（目安 5〜7 営業日）かかることがあり、審査中はアプリを使えません。短期間に購入と返金を繰り返すなどポリシーに反する使い方をすると認められないことがあります。</p>
+        <p class="muted small">返金の可否は Meta の判断になり、Geaspec では保証できません。購入前に最新の <a href="https://www.meta.com/jp/legal/quest/quest-rift-content-refund-policy/" target="_blank" rel="noopener">Meta 公式の返金ポリシー</a> をご確認ください。</p>
+      </article>
+    </div>
+  </section>
+
+  <h2 id="meta-username">3. Meta ユーザー名を確かめる</h2>
+  <p>予約の前に、Geaspec のアカウントへ <strong>Meta ユーザー名</strong> を登録します。貸し手の PC への接続を、あなたの Quest だけに許可するために使います。<strong>表示名ではなく、@ で始まる英数字のユーザー名</strong>です。</p>
+  <ol class="guide-steps">
+    <li>
+      <p>スマホで <strong>Meta Horizon</strong> アプリを開きます。</p>
+      <img src="/static/guide/meta-1-app.webp" alt="スマホのアプリ一覧にある Meta Horizon アプリ" width="600" height="267" loading="lazy">
+    </li>
+    <li>
+      <p>画面の下にある、まん中の<strong>人の形のボタン（プロフィール）</strong>を押します。<span class="muted small">（アプリの画面によっては、メニューからプロフィールを開くこともあります）</span></p>
+      <img src="/static/guide/meta-2-home.webp" alt="Meta Horizon アプリのホーム画面。下のプロフィールボタンに印" width="600" height="1304" loading="lazy">
+    </li>
+    <li>
+      <p>名前の下にある、<strong>@ で始まる文字</strong>が Meta ユーザー名です。Geaspec には <strong>@ を除いた部分</strong>を入れてください。</p>
+      <img src="/static/guide/meta-3-profile.webp" alt="プロフィール画面。名前の下の @ で始まるユーザー名に印（画像ではぼかしています）" width="600" height="900" loading="lazy">
+    </li>
+  </ol>
+  <p class="muted small">Quest 本体でも「設定 → アカウント」から確かめられます。</p>
+
+  <h2 id="network">4. 家の Wi-Fi（5GHz）と VPN を確かめる</h2>
+  <ul class="guide-list">
+    <li><strong>家の Wi-Fi が 5GHz か確かめる</strong>：Quest の「設定 → Wi-Fi」で、つながっている Wi-Fi の名前を見ます。名前に <strong>「5G」や「A」</strong> が付いているものが 5GHz 帯のことが多いです。2.4GHz だと映像が途切れやすくなります。<span class="muted small">（スマホのテザリングだとつながらないことがあります。光回線など安定した家の Wi-Fi をおすすめします）</span></li>
+    <li><strong>VPN はオフにする</strong>：Quest・スマホ・家のルーターなどで VPN がオンになっていると、貸し手の PC につながらないことがあります。遊ぶまえにオフにしてください。</li>
+  </ul>
+
+  <section class="prep-check card" id="checklist" aria-labelledby="checklist-title">
+    <div class="prep-check-head">
+      <h2 id="checklist-title">予約のまえのチェックリスト</h2>
+      <span class="chip" id="prep-progress" aria-live="polite" hidden></span>
+    </div>
+    <p class="muted small">ぜんぶ確認できたら、予約に進めます（押してチェックを付けられます）。</p>
+    <div class="prep-checklist" data-prep-checklist>
+      <label class="check"><input type="checkbox" data-prep-item="vrc"><span>VRChat のアカウントを作り、確認メールのリンクを開いた（メールとパスワードでログインできる）</span></label>
+      <label class="check"><input type="checkbox" data-prep-item="vd"><span>Quest に <strong>Virtual Desktop</strong>（Meta ストア版）を入れた</span></label>
+      <label class="check"><input type="checkbox" data-prep-item="meta"><span>スマホの Meta Horizon アプリで、自分の <strong>Meta ユーザー名（@ のあとの文字）</strong> を確かめた</span></label>
+      <label class="check"><input type="checkbox" data-prep-item="wifi"><span>Quest が家の <strong>5GHz</strong> の Wi-Fi につながっている</span></label>
+      <label class="check"><input type="checkbox" data-prep-item="vpn"><span>Quest やルーターの <strong>VPN をオフ</strong>にしている</span></label>
+    </div>
+  </section>
+
+  <div class="guide-next">
+    <h2>準備ができたら、空き枠を見て予約しましょう</h2>
+    <div class="cta-row vr-center-row">
+      <a class="btn lg" href="/slots">空き枠を見て予約する<svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      {% if not user %}
+      <a class="btn lg ghost" href="/signup">アカウントを作る</a>
+      {% elif not user.meta_username %}
+      <a class="btn lg ghost" href="/account">Meta ユーザー名を登録する</a>
+      {% endif %}
+    </div>
+    <p class="muted small prep-foot-links">
+      <a href="/guide">当日のつなぎ方・画面の見方（画像つき）</a>
+      ・<a href="{{ '/' if vr_only else vr_home }}">Geaspec VR のトップへ</a>
+    </p>
+  </div>
+</section>
+
+<script>
+(function () {
+  var box = document.querySelector("[data-prep-checklist]");
+  var badge = document.getElementById("prep-progress");
+  if (!box) return;
+  var items = Array.prototype.slice.call(box.querySelectorAll("input[type=checkbox]"));
+  var key = "geaspec_prepare_checks_v1";
+  var saved = {};
+  try { saved = JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch (e) {}
+  items.forEach(function (cb) {
+    if (saved[cb.dataset.prepItem]) cb.checked = true;
+  });
+  function update() {
+    var done = items.filter(function (cb) { return cb.checked; }).length;
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = done === items.length ? "準備 OK（" + done + "/" + items.length + "）" : done + " / " + items.length + " 確認済み";
+      badge.classList.toggle("chain", done === items.length);
+    }
+    var state = {};
+    items.forEach(function (cb) { state[cb.dataset.prepItem] = cb.checked; });
+    try { localStorage.setItem(key, JSON.stringify(state)); } catch (e) {}
+  }
+  items.forEach(function (cb) { cb.addEventListener("change", update); });
+  update();
+})();
+</script>
+{% endblock %}

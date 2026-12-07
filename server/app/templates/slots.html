@@ -15,6 +15,10 @@
 </div>
 
 <section class="wrap section tight" aria-label="空き枠の一覧">
+  <div class="notice prep-bar">
+    <svg class="i" aria-hidden="true"><use href="#i-info"/></svg>
+    <p>はじめての方は、予約のまえに <a href="/prepare">はじめての準備</a>（VRChat・Virtual Desktop・Wi-Fi の確認）を見ておくと安心です。<span class="prep-sub">まだアプリを買っていない方は <a href="/prepare#try-before-buy">買う前に試す方法</a> もあります。</span></p>
+  </div>
   {% if not user %}
     <div class="notice"><svg class="i" aria-hidden="true"><use href="#i-info"/></svg><p>予約にはログインが必要です。はじめての方は <a href="/signup">新規登録</a>へ。{% if trial_minutes %}初回は {{ trial_minutes }} 分無料です。{% endif %}</p></div>
   {% elif trial_eligible and trial_minutes and user.meta_username %}
