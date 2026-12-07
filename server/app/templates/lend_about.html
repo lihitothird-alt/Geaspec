@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% from "_waitlist.html" import waitlist_form %}
+{% block title %}PC を貸したい人へ | Geaspec VR{% endblock %}
+{% block description %}使っていない時間のゲーミング PC を、PC版VRChat を遊びたい人に分け合えます。貸し手のメリット、準備の流れ、事前登録の案内です。{% endblock %}
+{% block content %}
+<section class="wrap narrow section tight guide lender-about">
+  <header class="page-head">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Geaspec VR・PC を貸す方へ</p>
+    <h1>PC を貸したい人へ</h1>
+    <p class="muted">使っていない時間のゲーミング PC を、PC版VRChat を遊びたい人に分け合えます。貸し出す時間は、あなたの予定に合わせて選べます。</p>
+  </header>
+
+  <h2 id="merit">貸し手のいいところ</h2>
+  <ul class="uses">
+    <li class="use-card ready">
+      <div class="use-top"><span class="use-ic" aria-hidden="true"><svg class="i"><use href="#i-clock"/></svg></span></div>
+      <h3>空いている時間だけ活かせる</h3>
+      <p>仕事中や外出中、寝ているあいだなど、貸せる時間だけを 1 時間単位のカレンダーで選べます。予約が入っていない枠はいつでも外せます。</p>
+    </li>
+    <li class="use-card ready">
+      <div class="use-top"><span class="use-ic" aria-hidden="true"><svg class="i"><use href="#i-card"/></svg></span></div>
+      <h3>収益化の仕組みを予定</h3>
+      <p>いまの実験期間は無償テストへの協力をお願いしています。正式に始まったあとは、利用料から貸し手へお支払いする仕組みを予定しています（条件は決まり次第お知らせします）。</p>
+    </li>
+    <li class="use-card ready">
+      <div class="use-top"><span class="use-ic" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span></div>
+      <h3>ふだんの環境と分けて守る</h3>
+      <p>貸し出し専用の Windows ユーザーで動かします。終わるたびに借り手のログイン情報や写真は自動で消え、利用中は音と画面も隠れます。</p>
+    </li>
+  </ul>
+
+  <h2 id="setup">はじめる前の準備（目安：40〜60 分）</h2>
+  <p>Windows のゲーミング PC で、次の 4 つを準備します。ダウンロードの速さによって時間が前後します。</p>
+  <ol class="stepper lender-steps">
+    <li class="st">
+      <div class="st-body">
+        <h3>Windows の準備（約 10 分）</h3>
+        <p>電源はコンセントにつないだまま<strong>「スリープしない」</strong>にします（画面オフは大丈夫です）。ふだんのデータと分けるため、<strong>貸し出し専用の Windows ユーザー</strong>（ローカルアカウント・OneDrive とつながない）を作って、そこから準備を進めます。</p>
+        <p class="sub">Windows Update は先に済ませて「更新を一時停止」にしておくと、貸し出し中の再起動を防げます。ネットは<strong>有線 LAN がいちばん安定</strong>します（なければ 5GHz の Wi-Fi）。</p>
+      </div>
+    </li>
+    <li class="st">
+      <div class="st-body">
+        <h3>Steam と VRChat を入れる（10〜20 分）</h3>
+        <p>貸し出し専用の Windows ユーザーに <strong>Steam</strong> を入れ、<strong>SteamVR</strong> と <strong>VRChat</strong> をインストールします（念のため、貸し出し専用の Steam アカウントをおすすめします）。</p>
+        <p class="sub">VRChat を 1 回起動して立ち上がることだけ確かめて閉じます。<strong>自分の VRChat アカウントではログインしません</strong>。</p>
+      </div>
+    </li>
+    <li class="st">
+      <div class="st-body">
+        <h3>Virtual Desktop Streamer を入れる（約 10 分・無料）</h3>
+        <p><a href="https://www.vrdesktop.net/" target="_blank" rel="noopener">公式サイト（vrdesktop.net）</a>から <strong>Virtual Desktop Streamer</strong>（無料）を入れて起動し、Options の<strong>「Allow remote connections」をオン</strong>にします。</p>
+        <p class="sub">Windows のファイアウォール確認が出たら許可します。予約が入ったら、借り手の Meta ユーザー名を「Oculus/Meta Username(s)」に登録して保存します。</p>
+      </div>
+    </li>
+    <li class="st">
+      <div class="st-body">
+        <h3>Geaspec アプリを入れて、つながり方を確かめる（10〜20 分）</h3>
+        <p>Windows 用の <a href="/download/agent">Geaspec Agent（貸し出しアプリ）</a>を入れてアカウントでログインし、画面に出る「貸し出しの準備」チェックリストを順に確認します。その後、別の回線（スマホのテザリングなど）の Quest から 1 度つないで確かめます。</p>
+        <p class="sub">ルーターや回線の都合で直接つながらない環境もあります。その場合のつながり方も案内しています。</p>
+      </div>
+    </li>
+  </ol>
+
+  <div class="notice">
+    <svg class="i" aria-hidden="true"><use href="#i-info"/></svg>
+    <p>画像つきのくわしい手順は <a href="/guide?for=lend">PC を貸す人の手順書</a> で見られます。すでにアカウントをお持ちの方は <a href="/lend">貸し出しページ</a> からカレンダーを設定できます。</p>
+  </div>
+
+  <section class="lender-register" id="register" aria-labelledby="lender-register-title">
+    <h2 id="lender-register-title">貸し手の事前登録（無料）</h2>
+    <p class="muted">「興味がある」「準備ができたら始めたい」という方は、メールアドレスをご登録ください。貸し出しの募集や準備のご案内をお送りします。</p>
+    {{ waitlist_form("vr", "host", user, "/lend/about", "お持ちの PC や貸せそうな時間帯", "例：RTX 4070・平日の昼や週末の夜") }}
+    {% if discord_url %}
+    <p class="muted small lender-extra">最新のお知らせや質問は <a href="{{ discord_url }}" target="_blank" rel="noopener">Discord</a> でも受け付けています。</p>
+    {% endif %}
+    <p class="muted small lender-extra">借りて遊びたい方の先行登録は <a href="/test">Geaspec VR の先行登録</a> からどうぞ。<a href="{{ '/' if vr_only else vr_home }}">Geaspec VR のトップへ戻る</a></p>
+  </section>
+</section>
+{% endblock %}

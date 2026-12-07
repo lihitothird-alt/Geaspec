@@ -49,19 +49,19 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 META_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 # 合言葉なしで通すパス。Agent・決済サービスからの通知は機械が呼ぶので、それぞれ別の方法で認証している
 SITE_GATE_OPEN_PREFIXES = (
-    "/site-login", "/join", "/guide", "/test", "/about", "/legal/", "/healthz", "/robots.txt", "/sitemap.xml", "/static/",
+    "/site-login", "/join", "/guide", "/prepare", "/lend/about", "/test", "/waitlist", "/about", "/legal/", "/healthz", "/robots.txt", "/sitemap.xml", "/static/",
     "/api/agent/", "/api/bot/",
     "/stripe/webhook",
     # ホーム画面アプリの設定と裏方のスクリプト。ブラウザは合言葉の Cookie を付けずに読みに来る
     "/manifest.webmanifest", "/sw.js",
 )
 # Geaspec VR の住所で見せるページ (本体の住所で開いたら VR の住所へ送る)
-VR_PREFIXES = ("/slots", "/bookings", "/lend", "/following", "/lenders", "/feedback", "/guide", "/test")
+VR_PREFIXES = ("/slots", "/bookings", "/lend", "/following", "/lenders", "/feedback", "/guide", "/prepare", "/test")
 # 本体の住所だけで見せるページ (VR の住所で開いたら本体へ送る)
 MAIN_ONLY_PATHS = ("/ai", "/gamedev", "/about")
 MAIN_ONLY_PREFIXES = ("/admin", "/ai/", "/gamedev/")
 # 検索エンジンに載せるページ (だれでも見られる案内だけ。アカウントや予約、管理のページは載せない)
-INDEXABLE_PATHS = ("/", "/ai", "/gamedev", "/vrchat", "/en", "/en/vr", "/guide", "/about", "/slots", "/legal/terms", "/legal/privacy", "/legal/platforms")
+INDEXABLE_PATHS = ("/", "/ai", "/gamedev", "/vrchat", "/en", "/en/vr", "/guide", "/prepare", "/lend/about", "/about", "/slots", "/legal/terms", "/legal/privacy", "/legal/platforms")
 LEGAL_PAGES = {"tokushoho": "特定商取引法に基づく表記", "terms": "利用規約", "privacy": "プライバシーポリシー",
                "platforms": "VRChat・Steam などの規約について"}
 
@@ -361,6 +361,8 @@ def create_app(
 
     # 準備中のサービス (Geaspec AI・ゲーム開発)。それぞれ「頼む」「依頼一覧」「貸し出し」のページを持つ
     SERVICES = {"ai": "Geaspec AI", "gamedev": "Geaspec Studio"}
+    # お知らせの登録 (/waitlist) で受け付けるサービス (VR の貸し手事前登録も含む)
+    WAITLIST_SERVICES = {**SERVICES, "vr": "Geaspec VR"}
     WAITLIST_ROLES = {"guest": "頼みたい", "host": "パソコンを貸したい"}
 
     def hidden_when_vr_only() -> None:
@@ -399,7 +401,7 @@ def create_app(
         email = email.strip().lower()
         if not back.startswith("/") or back.startswith("//"):
             back = "/"
-        if service not in SERVICES or role not in WAITLIST_ROLES or not EMAIL_RE.match(email) or len(email) > 255:
+        if service not in WAITLIST_SERVICES or role not in WAITLIST_ROLES or not EMAIL_RE.match(email) or len(email) > 255:
             flash(request, "メールアドレスを確かめて、もう一度送ってください。", "error")
             return redirect(back)
         row = db.scalar(select(WaitlistEntry).where(WaitlistEntry.email == email, WaitlistEntry.service == service,
@@ -409,7 +411,10 @@ def create_app(
             db.add(row)
         row.note = note.strip()[:1000]
         db.commit()
-        flash(request, f"登録しました。{SERVICES[service]}が始まったら、{email} にお知らせします。")
+        if service == "vr" and role == "host":
+            flash(request, f"登録しました。Geaspec VR で PC を貸し出すご案内ができたら、{email} にお知らせします。")
+        else:
+            flash(request, f"登録しました。{WAITLIST_SERVICES[service]}が始まったら、{email} にお知らせします。")
         return redirect(back)
 
     TEST_DEVICES = {"quest": "Quest など単体の VR ヘッドセット", "pcvr": "PC につなぐ VR ヘッドセット",
@@ -485,7 +490,7 @@ def create_app(
     def admin_waitlist(request: Request, db: Session = Depends(get_db)):
         require_admin(request, db)
         rows = db.scalars(select(WaitlistEntry).order_by(WaitlistEntry.created_at.desc())).all()
-        return render(request, db, "admin/waitlist.html", rows=rows, services=SERVICES, roles=WAITLIST_ROLES)
+        return render(request, db, "admin/waitlist.html", rows=rows, services=WAITLIST_SERVICES, roles=WAITLIST_ROLES)
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request, ref: str = "", db: Session = Depends(get_db)):
@@ -526,6 +531,16 @@ def create_app(
         """
         lend = request.query_params.get("for") == "lend"
         return render(request, db, "guide.html", lend=lend)
+
+    @app.get("/prepare", response_class=HTMLResponse)
+    def prepare_page(request: Request, db: Session = Depends(get_db)):
+        """Quest を買ったばかりの人向け「はじめての準備」と「買う前に試したい人」の案内。"""
+        return render(request, db, "prepare.html", discord_url=settings.discord_invite_url)
+
+    @app.get("/lend/about", response_class=HTMLResponse)
+    def lend_about_page(request: Request, db: Session = Depends(get_db)):
+        """VR 中心の画面の下から案内する「PC を貸したい人へ」の小さなページ。"""
+        return render(request, db, "lend_about.html", discord_url=settings.discord_invite_url)
 
     @app.get("/about", response_class=HTMLResponse)
     def about(request: Request, db: Session = Depends(get_db)):
