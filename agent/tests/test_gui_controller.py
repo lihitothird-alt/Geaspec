@@ -50,7 +50,14 @@ class ControllerTest(unittest.TestCase):
     def test_launch_first_is_saved_from_the_settings(self):
         """詳しい設定の「SteamVR より先に起動するもの」(内蔵 GPU の PC の ALVR Dashboard)。"""
         c = self.controller()
-        alvr = r"C:\Program Files\ALVR\ALVR Dashboard.exe"
+        exe = self.root / "ALVR" / "ALVR Dashboard.exe"
+        exe.parent.mkdir()
+        exe.write_text("")
+        alvr = str(exe)
+        # 使えないパスは保存しない (.exe だけ・絶対パス・ネットワークの場所は不可・ファイルがあること)
+        for bad, reason in ((r"\\server\share\ALVR Dashboard.exe", "ネットワーク"), ("ALVR Dashboard.exe", "絶対パス"),
+                            (str(self.root / "run.bat"), ".exe"), (str(self.root / "none.exe"), "見つかりません")):
+            self.assertIn(reason, c.save_settings("https://x.example", "pcvr_0123456789", "", None, bad))
         self.assertIsNone(c.save_settings("https://x.example", "pcvr_0123456789", "", None, f'"{alvr}" ; '))
         self.assertEqual(json.loads(self.config.read_text())["launch_first"], [alvr])
         self.assertEqual(c.cfg.launch_first, [alvr])

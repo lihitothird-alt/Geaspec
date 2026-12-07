@@ -3,9 +3,10 @@
 #   - Orca やターミナルを閉じても、テスト環境のサーバーは止まらない
 #   - 本番 (8000 番・%LocalAppData%\GeaspecSite・443 番の Funnel) には触らない
 #
-# 使い方 (lg で、テスト環境を動かしているユーザーの PowerShell から):
-#   .\install-staging-autostart.ps1               # ログインしたら起動 (管理者でなくてよい)
-#   .\install-staging-autostart.ps1 -AtStartup    # パソコンの起動時にも起動 (ログイン前から。管理者の PowerShell で)
+# 使い方 (lg で「管理者として実行」した PowerShell から。ユーザーはテスト環境を動かしているユーザーのまま):
+#   .\install-staging-autostart.ps1               # ログインしたら起動
+#   .\install-staging-autostart.ps1 -AtStartup    # パソコンの起動時にも起動 (ログイン前から)
+# ログイン時のきっかけ (AtLogOn) の登録にも、管理者の権限がいる。
 # 元に戻す: .\uninstall-staging-autostart.ps1
 param(
     [string]$TaskName = "Geaspec Staging (8001)",
@@ -16,7 +17,15 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { throw "管理者の PowerShell で実行してください (スタート → PowerShell を右クリック →「管理者として実行」)" }
 if ($Port -eq 8000) { throw "8000 番は本番です。テスト環境の自動起動には使えません" }
+# 本番のデータのフォルダ (%LocalAppData%\GeaspecSite) の中のスクリプトは扱わない
+$prodDir = Join-Path $env:LOCALAPPDATA "GeaspecSite"
+if ([IO.Path]::GetFullPath($StartScript).StartsWith($prodDir + "\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "本番のフォルダ ($prodDir) の中のスクリプトは指定できません: $StartScript"
+}
 if (-not (Test-Path $StartScript)) { throw "テスト環境の起動スクリプトが見つかりません: $StartScript" }
 $watchdog = Join-Path $PSScriptRoot "run-staging-watchdog.ps1"
 if (-not (Test-Path $watchdog)) { throw "run-staging-watchdog.ps1 が見つかりません: $watchdog" }
@@ -25,10 +34,11 @@ if (-not (Test-Path $watchdog)) { throw "run-staging-watchdog.ps1 が見つか�
 # リポジトリを pull・ブランチ切り替えしても、自動起動が壊れないようにする
 $dataDir = Split-Path -Parent $StartScript
 $installed = Join-Path $dataDir "run-staging-watchdog.ps1"
+$logFile = Join-Path $dataDir "autostart.log"
 Copy-Item -Path $watchdog -Destination $installed -Force
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
-$arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$installed`" -StartScript `"$StartScript`" -Port $Port"
+$arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$installed`" -StartScript `"$StartScript`" -Port $Port -LogFile `"$logFile`""
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arguments -WorkingDirectory $dataDir
 
 $triggers = @()
@@ -56,7 +66,7 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -P
     -Force | Out-Null
 Write-Host "登録しました: $TaskName"
 Write-Host "  見張り役: $installed"
-Write-Host "  ログ:     $(Join-Path $dataDir 'autostart.log')"
+Write-Host "  ログ:     $logFile"
 
 if (-not $NoStartNow) {
     Start-ScheduledTask -TaskName $TaskName

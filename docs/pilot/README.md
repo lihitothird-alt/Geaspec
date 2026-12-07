@@ -66,13 +66,13 @@ Funnel の 8443 番が **502** になります（2026-12-07 に起きたこと�
 | --- | --- |
 | `install-staging-autostart.ps1` | タスク「Geaspec Staging (8001)」を登録する。ログインしたとき＋5 分ごとに見張り役を起動（二重には起動しない） |
 | `run-staging-watchdog.ps1` | 見張り役。8001 番で誰も待ち受けていなければ `start-staging.ps1` を起動し、止まったら 15 秒後に起動し直す。ログは `%USERPROFILE%\GeaspecSite-staging\autostart.log` |
-| `uninstall-staging-autostart.ps1` | 登録を消し、見張り役とテスト環境のサーバー（`staging.py`）を止める（`-KeepServerRunning` でサーバーは残す） |
+| `uninstall-staging-autostart.ps1` | 登録を消し、見張り役とテスト環境のサーバー（`staging.py`）を止め、写した見張り役も消す（`-KeepServerRunning` でサーバーは残す。管理者の PowerShell で） |
 
 ```powershell
-# lg で、テスト環境を動かしているユーザーの PowerShell から、このリポジトリ（main にマージしたあとのもの）のフォルダで
+# lg で、テスト環境を動かしているユーザーのまま「管理者として実行」した PowerShell を開き、このリポジトリ（main にマージしたあとのもの）のフォルダで
 # いま Orca などで手で動かしているテスト環境は、Ctrl+C で止めておく（動いたままでも二重には起動しない）
-.\server\deploy\windows\install-staging-autostart.ps1              # ログインしたら起動（管理者でなくてよい）
-#   ログイン前（パソコンの起動直後）から動かしたいときは、管理者の PowerShell で -AtStartup を付ける
+.\server\deploy\windows\install-staging-autostart.ps1              # ログインしたら起動（登録には管理者の権限がいる）
+#   ログイン前（パソコンの起動直後）から動かしたいときは -AtStartup を付ける
 # 確かめる
 Get-ScheduledTask -TaskName "Geaspec Staging (8001)" | Get-ScheduledTaskInfo   # LastTaskResult が 267009（実行中）なら OK
 Get-Content $HOME\GeaspecSite-staging\autostart.log -Tail 20

@@ -1,11 +1,13 @@
 ﻿# install-staging-autostart.ps1 で登録した、テスト環境 (staging) の自動起動を元に戻す。
 #   - タスク スケジューラの登録を消し、見張り役とテスト環境のサーバー (staging.py) を止める
+#   - install がテスト環境のデータのフォルダに写した run-staging-watchdog.ps1 も消す
 #   - 本番 (8000 番・%LocalAppData%\GeaspecSite) には触らない
 # 使い方:
 #   .\uninstall-staging-autostart.ps1                     # 登録を消して、テスト環境のサーバーも止める
 #   .\uninstall-staging-autostart.ps1 -KeepServerRunning  # 登録だけ消す (動いているサーバーはそのまま)
 param(
     [string]$TaskName = "Geaspec Staging (8001)",
+    [string]$DataDir = "$HOME\GeaspecSite-staging",
     [switch]$KeepServerRunning
 )
 $ErrorActionPreference = "Stop"
@@ -29,5 +31,11 @@ if (-not $KeepServerRunning) {
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
         Where-Object { $_.CommandLine -like "*staging.py*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host "テスト環境のサーバーを止めました (PID $($_.ProcessId))" }
+}
+# install が写した見張り役を消す (ログ autostart.log は調べるときのために残す)
+$copied = Join-Path $DataDir "run-staging-watchdog.ps1"
+if (Test-Path $copied) {
+    Remove-Item -Path $copied -Force
+    Write-Host "写した見張り役を消しました: $copied"
 }
 Write-Host "元に戻しました。手で起動するときは、これまでどおり start-staging.ps1 を使ってください"

@@ -306,6 +306,57 @@ class HostAgentFlowTest(unittest.TestCase):
             agent.wait_for_session()
         self.assertEqual(opened[:2], [host_agent.STEAMVR_TARGET, "steam://launch/438100/vr"])
 
+    def test_slow_steamvr_restart_does_not_launch_vrchat_twice(self):
+        """SteamVR を待つのに時間がかかっても、起動し直したあとから数えるので二重に起動しない。"""
+        running = {"VRChat.exe"}
+        agent = self._agent(duration_min=0.12, vrchat_check_sec=0.1, vrchat_restart_after_sec=0.1)
+        threading.Timer(1.5, lambda: running.clear()).start()
+        calls = []
+
+        def slow_start_vr():
+            calls.append(time.monotonic())
+            time.sleep(3)  # SteamVR を待っているつもり (1 分の間隔を、ここでは短くして確かめる)
+
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))),                 mock.patch.object(agent, "_start_vr", side_effect=slow_start_vr):
+            agent.wait_for_session()
+        self.assertEqual(len(calls), 1)
+
+    def test_steamvr_wait_cut_by_the_end_of_the_session_is_not_a_problem(self):
+        running = set()
+        agent, opened, _ = self._vr_agent(running, steamvr_wait_sec=30)
+        agent._deadline = time.monotonic() + 1
+        problems = []
+        agent.on_problem = problems.append
+        with mock.patch.object(host_agent, "_open_target", side_effect=opened.append):
+            agent._start_vr()
+        self.assertEqual(problems, [])
+        self.assertEqual(opened, [host_agent.STEAMVR_TARGET])  # 時間が終わったので VRChat は起動しない
+
+    def test_launch_path_rules(self):
+        err = host_agent.launch_path_error
+        exe = self.root / "ALVR Dashboard.exe"
+        exe.write_text("")
+        self.assertIsNone(err(str(exe)))
+        self.assertIsNone(err(f'"{exe}"'))
+        self.assertIn("空", err('""'))
+        self.assertIn("ネットワーク", err(r"\\server\share\b.exe"))
+        self.assertIn("ネットワーク", err("//server/share/a.exe"))
+        self.assertIn("絶対パス", err("a.exe"))
+        self.assertIn("絶対パス", err(r"C:a.exe"))
+        self.assertIn(".exe", err(str(self.root / "a.bat"), check_exists=False))
+        self.assertIn("見つかりません", err(str(self.root / "none.exe")))
+        self.assertIsNone(err(str(self.root / "none.exe"), check_exists=False))
+
+    def test_unsafe_launch_first_is_not_started(self):
+        agent = self._agent(launch_first=['""', r"\\server\share\ALVR Dashboard.exe"])
+        problems = []
+        agent.on_problem = problems.append
+        with mock.patch.object(host_agent.subprocess, "Popen") as popen:
+            agent.prepare_session()
+        popen.assert_not_called()
+        self.assertEqual(len(problems), 1)  # 空のものは黙って飛ばし、ネットワークの場所だけ知らせる
+        self.assertIn("ネットワーク", problems[0])
+
     def test_stopped_virtual_desktop_streamer_is_started_again(self):
         exe = self.root / "VirtualDesktop.Streamer.exe"
         exe.write_text("")
@@ -538,6 +589,9 @@ class ConfigFileTest(unittest.TestCase):
         cfg = host_agent.config_from_args(host_agent.parse_args(["--config", str(self.path), "--cleanup-only"]))
         self.assertEqual(cfg.launch_first, [r"C:\Program Files\ALVR\ALVR Dashboard.exe"])
         self.assertEqual(cfg.launch_first_wait_sec, 20)
+        self.write('{"launch_first": ["relative.exe", "\\\\server\\a.exe", "C:\\x\\run.bat"]}')
+        with mock.patch("sys.stderr"):
+            self.assertNotIn("launch_first", host_agent.load_config_file(self.path))
         self.write('{"launch_first": []}')
         self.assertNotIn("launch_first", host_agent.load_config_file(self.path))
 

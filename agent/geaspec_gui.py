@@ -264,7 +264,11 @@ class AgentController:
         if ai_share is not None:
             data["ai_share"] = bool(ai_share)
         if launch_first is not None:
-            paths = [p.strip().strip('"') for p in launch_first.split(";") if p.strip().strip('"')]
+            paths = [h.clean_launch_path(p) for p in launch_first.split(";") if h.clean_launch_path(p)]
+            for p in paths:
+                problem = h.launch_path_error(p)
+                if problem:
+                    return f"「SteamVR より先に起動するもの」: {problem}（{p}）"
             if paths:
                 data["launch_first"] = paths
             else:

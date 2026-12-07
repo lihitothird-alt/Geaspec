@@ -984,6 +984,34 @@ class InputBlocker:
             del proc
 
 
+def clean_launch_path(value: object) -> str:
+    """「先に起動するもの」の 1 つ分。前後の空白と " を取る (エクスプローラーの「パスのコピー」は " 付き)。"""
+    return str(value or "").strip().strip('"').strip()
+
+
+def launch_path_error(value: str, check_exists: bool = True) -> str | None:
+    """「先に起動するもの」に使えるパスか。使えなければ理由 (画面に出せる文章)、使えれば None。
+
+    貸し出し中に借り手のものではない実行ファイルを起動するので、この PC の中の .exe の絶対パスだけにする
+    (ネットワークの場所・相対パス・バッチファイルは使わない)。
+    """
+    from pathlib import PureWindowsPath
+
+    text = clean_launch_path(value)
+    if not text:
+        return "パスが空です"
+    if text.startswith(("\\\\", "//")):
+        return "ネットワークの場所（\\\\ で始まるパス）は使えません"
+    win = PureWindowsPath(text)
+    if not (win.drive and win.root):
+        return "C:\\ などから始まる絶対パスを入れてください"
+    if win.suffix.lower() != ".exe":
+        return ".exe のファイルを指定してください"
+    if check_exists and not Path(text).is_file():
+        return "ファイルが見つかりません"
+    return None
+
+
 def _open_target(target: str) -> None:
     """steam:// の URL はそのまま開き、それ以外は実行ファイルとして起動する。"""
     if "://" in target:
@@ -1150,11 +1178,19 @@ class HostAgent:
     def _launch_first(self) -> None:
         """設定の「先に起動するもの」(ALVR Dashboard など) を順に起動し、立ち上がるのを待つ。"""
         for entry in self.cfg.launch_first:
-            exe = Path(str(entry).strip().strip('"'))
-            if not str(exe):
+            if self.stop_event.is_set():
+                return
+            text = clean_launch_path(entry)
+            if not text:
                 continue
+            exe = Path(text)
             if self.cfg.dry_run:
                 log.info("[dry-run] 先に起動: %s", exe)
+                continue
+            error = launch_path_error(text, check_exists=False)
+            if error:
+                self._report_problem(f"先に起動するもの（{exe.name}）が使えません: {error}")
+                log.error("先に起動するものが使えません (%s): %s", error, text)
                 continue
             if is_process_running([exe.name]):
                 log.info("先に起動するもの (%s) は、もう動いています", exe.name)
@@ -1191,9 +1227,13 @@ class HostAgent:
         if self._wait_for_process(STEAMVR_READY_PROCESSES, self.cfg.steamvr_wait_sec):
             log.info("SteamVR が起動しました (vrserver)")
             return True
-        if not self.stop_event.is_set():
+        # 停止要求や利用の終わりで待つのをやめたときは、起動の問題としては知らせない
+        ended = self.stop_event.is_set() or (self._deadline is not None and time.monotonic() >= self._deadline)
+        if not ended:
             log.error("%d 秒待っても SteamVR (vrserver) が起動しませんでした", int(self.cfg.steamvr_wait_sec))
-            self._report_problem("SteamVR を起動できませんでした")
+            # 「VRChat を起動できませんでした」をすでに出していたら、交互に書き換えない (予約ページのメモが増え続けないように)
+            if not self.problem:
+                self._report_problem("SteamVR を起動できませんでした")
         return False
 
     def _start_vr(self) -> None:
@@ -1205,6 +1245,8 @@ class HostAgent:
             log.info("[dry-run] SteamVR を起動: %s", STEAMVR_TARGET)
         elif self._launches_vr():
             self._start_steamvr()
+        if self.stop_event.is_set() or (self._deadline is not None and time.monotonic() >= self._deadline):
+            return  # 終わりの時間・停止要求のあとは VRChat を起動しない
         self._launch_vrchat()
 
     def _report_problem(self, message: str) -> None:
@@ -1325,8 +1367,10 @@ class HostAgent:
                         log.info("VRChat が閉じられました。%d 秒後にもう一度起動します", int(self.cfg.vrchat_restart_after_sec))
                     elif now - vrchat_gone_at >= self.cfg.vrchat_restart_after_sec:
                         # 起動に時間がかかっても二重に起動しないよう、次に確かめるまで 1 分あける
-                        vrchat_gone_at = now + 60
                         self._relaunch_vr()
+                        # SteamVR を待つあいだに時間がたっても、すぐ二重に起動しないよう、起動し直したあとから数える
+                        vrchat_gone_at = time.monotonic() + 60
+                        last_vrchat_check = time.monotonic()
                 elif (self._vrchat_launched_at is not None
                       and now - self._vrchat_launched_at >= self.cfg.vrchat_start_timeout_sec):
                     # 一度も VRChat が動かないまま時間が過ぎた。知らせて、SteamVR からやり直す
@@ -1334,6 +1378,7 @@ class HostAgent:
                               int(self.cfg.vrchat_start_timeout_sec))
                     self._report_problem("VR モードで VRChat を起動できませんでした")
                     self._relaunch_vr()
+                    last_vrchat_check = time.monotonic()
 
     def _relaunch_vr(self) -> None:
         """VRChat を VR モードで起動し直す。SteamVR が落ちていたら、SteamVR から起動する。"""
@@ -2177,7 +2222,15 @@ def load_config_file(path: Path) -> dict:
     if config.get("vrchat_target") in OLD_VRCHAT_TARGETS:
         config["vrchat_target"] = DEFAULT_VRCHAT_TARGET
     if "launch_first" in config:
-        paths = [str(p).strip() for p in config["launch_first"] if isinstance(p, str) and str(p).strip()]
+        paths = []
+        for p in config["launch_first"]:
+            if not isinstance(p, str) or not clean_launch_path(p):
+                continue
+            error = launch_path_error(p, check_exists=False)
+            if error:
+                print(f"設定ファイルの launch_first を使いません ({error}): {p}", file=sys.stderr)
+                continue
+            paths.append(clean_launch_path(p))
         if paths:
             config["launch_first"] = paths
         else:
