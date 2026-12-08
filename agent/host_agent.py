@@ -161,6 +161,8 @@ class AgentConfig:
     vr_retry_max: int = 3
     # SteamVR (vrserver) が動き出してから、Quest を認識したと見なすまでの秒数
     steamvr_settle_sec: float = 10.0
+    # VR にならなかったあと、SteamVR が Quest を認識するのを待つ最長の秒数 (過ぎたら知らせて起動し直す)
+    vr_fail_wait_sec: float = 120.0
     # VRChat のログのフォルダ (None なら LocalLow\VRChat\VRChat)。テストで差し替える
     vrchat_log_dir: Path | None = None
     # VRChat を起動してから、この秒数のうちに VRChat.exe が動かなければ、起動できなかったとみなす
@@ -1011,16 +1013,29 @@ class InputBlocker:
             del proc
 
 
-def vrchat_vr_result(log_dir: Path | None, since: float) -> str | None:
+def vrchat_log_names(log_dir: Path | None) -> set[str]:
+    """いまある VRChat のログの名前。起動する前に覚えておき、新しくできたログだけを読む。"""
+    if not log_dir or not log_dir.is_dir():
+        return set()
+    try:
+        return {p.name for p in log_dir.glob("output_log_*.txt")}
+    except OSError:
+        return set()
+
+
+def vrchat_vr_result(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> str | None:
     """VRChat のログ (output_log_*.txt の最新) で、VR で起動できたか。
 
     "ok" (「[SteamVR] Initialized」), "fail" (「Could not initialize OpenVR」), まだ分からなければ None。
-    since (time.time()) より前に書かれたログは見ない (前の起動のログで判断しない)。
+    before (起動する前からあったログの名前) と、since (time.time()) より前に書かれたログは見ない。
+    閉じた直後の VRChat が前のログに書き足しても、前の起動のログで判断しないため。
     """
     if not log_dir or not log_dir.is_dir():
         return None
+    old = set(before)
     try:
-        logs = [p for p in log_dir.glob("output_log_*.txt") if p.stat().st_mtime >= since - 2]
+        logs = [p for p in log_dir.glob("output_log_*.txt")
+                if p.name not in old and p.stat().st_mtime >= since - 2]
     except OSError:
         return None
     if not logs:
@@ -1037,8 +1052,12 @@ def vrchat_vr_result(log_dir: Path | None, since: float) -> str | None:
     return None
 
 
+# 何があっても閉じないもの (このアプリ自身・テスト環境のサーバーなどの Python・Orca)
+NEVER_CLOSE_NAMES = {"python.exe", "pythonw.exe", "orca.exe", "explorer.exe"}
+
+
 def unexpected_apps(libraries: list[Path], steam_dir: Path | None, extra_allowed: Iterable[str] = (),
-                    processes=None) -> list[tuple[int, str]]:
+                    processes=None, started_after: float = 0.0) -> list[tuple[int, str]]:
     """Steam や SteamVR から起動された、貸し出し中に動いてよいもの以外のアプリ [(プロセス番号, 名前)]。
 
     Steam のライブラリのゲームは other_steam_games で見る。ここではライブラリの外のアプリ
@@ -1054,14 +1073,24 @@ def unexpected_apps(libraries: list[Path], steam_dir: Path | None, extra_allowed
     steam = [os.path.normcase(str(steam_dir)) + os.sep] if steam_dir else []
     extra = {Path(clean_launch_path(p)).name.lower() for p in extra_allowed if clean_launch_path(p)}
     if processes is None:
-        procs = list(psutil.process_iter(["pid", "ppid", "name", "exe"]))
+        procs = list(psutil.process_iter(["pid", "ppid", "name", "exe", "create_time"]))
         processes = [getattr(p, "info", {}) for p in procs]
-    names = {int(i.get("pid") or 0): str(i.get("name") or "").lower() for i in processes}
+    by_pid = {int(i.get("pid") or 0): i for i in processes}
+    me = {os.getpid(), os.getppid()}
     found = []
     for info in processes:
         name = str(info.get("name") or "")
         low = name.lower()
-        if names.get(int(info.get("ppid") or 0)) not in LAUNCHER_PARENTS:
+        pid = int(info.get("pid") or 0)
+        parent = by_pid.get(int(info.get("ppid") or 0))
+        if not parent or str(parent.get("name") or "").lower() not in LAUNCHER_PARENTS:
+            continue
+        # Windows はプロセス番号を使い回す。親が子より後にできていれば、親子ではない (関係ないアプリを閉じない)
+        created, parent_created = info.get("create_time"), parent.get("create_time")
+        if created is None or parent_created is None or parent_created > created:
+            continue
+        # 貸し出しが始まる前からあるもの・このアプリ自身・Python・Orca は閉じない
+        if created < started_after or pid in me or low in NEVER_CLOSE_NAMES or low.startswith("orca"):
             continue
         if low in ALLOWED_APP_NAMES or low in LAUNCHER_PARENTS or low in extra or low.startswith(ALLOWED_APP_PREFIXES):
             continue
@@ -1155,12 +1184,13 @@ class HostAgent:
         self._deadline: float | None = None
         self._vrchat_launched_at: float | None = None
         self._vrchat_launched_wall: float = 0.0
+        self._vrchat_logs_before: set[str] = set()
         # 起動の問題か (VRChat が動けば消す)。ほかのアプリを閉じた知らせは消さない
         self._problem_is_launch = False
         # 借り手が予約ページの「VRChat を起動」を押した (サーバー経由で届く)
         self.launch_requested = threading.Event()
         self._vr = {"seen": False, "ok": False, "gone_at": None, "retries": 0, "headset_seen": False,
-                    "waiting_logged": False, "next_try": 0.0}
+                    "waiting_logged": False, "next_try": 0.0, "fail_since": 0.0}
         if not cfg.wipe_targets:
             cfg.wipe_targets = default_wipe_targets(cfg.keep_screenshots)
 
@@ -1313,6 +1343,7 @@ class HostAgent:
         """VR モードの VRChat を起動する。SteamVR は VRChat が立ち上げる (Agent からは起動しない)。"""
         if self.stop_event.is_set() or (self._deadline is not None and time.monotonic() >= self._deadline):
             return  # 終わりの時間・停止要求のあとは VRChat を起動しない
+        self._vrchat_logs_before = vrchat_log_names(self._vrchat_log_dir())
         self._vrchat_launched_at = time.monotonic()
         self._vrchat_launched_wall = time.time()
         self._launch_vrchat()
@@ -1477,7 +1508,7 @@ class HostAgent:
                 return
             if st["ok"] or not self._vrchat_launched_wall:
                 return  # VR で動いている・Agent が起動したものではない (前のログでは判断しない)
-            result = vrchat_vr_result(self._vrchat_log_dir(), self._vrchat_launched_wall)
+            result = vrchat_vr_result(self._vrchat_log_dir(), self._vrchat_launched_wall, self._vrchat_logs_before)
             if result == "ok":
                 st["ok"], st["retries"] = True, 0
                 log.info("VRChat が VR で起動しました (VRChat のログ: %s)", VRCHAT_VR_OK)
@@ -1489,8 +1520,13 @@ class HostAgent:
                 if not (self._steamvr_ready() and quest_ok):
                     if not st["waiting_logged"]:
                         st["waiting_logged"] = True
+                        st["fail_since"] = now
                         log.warning("VRChat が VR になりませんでした。SteamVR が Quest を認識するのを待ってから起動し直します")
-                    return
+                    if now - st["fail_since"] < self.cfg.vr_fail_wait_sec:
+                        return
+                    # SteamVR が立ち上がらないまま時間が過ぎた。知らせて、起動し直しを試す (回数の上限あり)
+                    self._report_problem("SteamVR が立ち上がらないため、VR モードで VRChat を起動できていません（Quest がつながっているか確かめてください）")
+                    st["next_try"] = 0.0
                 if now < st["next_try"]:
                     return
                 if st["retries"] >= self.cfg.vr_retry_max:
@@ -1502,10 +1538,11 @@ class HostAgent:
 
         st["ok"] = False
         if st["seen"]:
-            if st["gone_at"] is None:
+            if st["gone_at"] is None and not requested:
                 st["gone_at"] = now
                 log.info("VRChat が閉じられました。%d 秒後に VR モードで起動し直します", int(self.cfg.vrchat_restart_after_sec))
-            elif now >= st["gone_at"] + self.cfg.vrchat_restart_after_sec and may_launch:
+            elif requested or (now >= st["gone_at"] + self.cfg.vrchat_restart_after_sec and may_launch):
+                # 借り手がボタンを押したら、待ち時間の途中でもすぐに起動する
                 self._relaunch_vr()
                 # 起動に時間がかかっても二重に起動しないよう、起動し直したあとから 1 分あける
                 st["gone_at"] = time.monotonic() + 60
@@ -1558,7 +1595,9 @@ class HostAgent:
         if root is None:
             return
         libraries = steam_library_dirs(root)
-        found = other_steam_games(libraries) + unexpected_apps(libraries, root, self.cfg.launch_first)
+        started = self.started_at.timestamp() if self.started_at else time.time()
+        found = other_steam_games(libraries) + unexpected_apps(
+            libraries, root, self.cfg.launch_first, started_after=started)
         for pid, name in dict(found).items():
             try:
                 psutil.Process(pid).kill()

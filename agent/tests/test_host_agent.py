@@ -298,8 +298,8 @@ class HostAgentFlowTest(unittest.TestCase):
         agent.on_problem = problems.append
         running.update({"VirtualDesktop.Server.exe", "vrserver.exe"})
         agent._check_vrchat()
-        for _ in range(5):
-            self._write_log(logs, self.HMD_NOT_FOUND)
+        for n in range(5):
+            self._write_log(logs, self.HMD_NOT_FOUND, name=f"output_log_{n}.txt")  # 起動するたびに新しいログ
             agent._vr["next_try"] = 0
             agent._check_vrchat()
         self.assertEqual(len(opened), 3)  # 最初の 1 回 + やり直し 2 回
@@ -333,6 +333,52 @@ class HostAgentFlowTest(unittest.TestCase):
         agent._check_vrchat()
         self.assertEqual(opened, ["steam://launch/438100/vr"] * 2)
         self.assertFalse(agent._vr["ok"])  # 起動し直した分も、ログで VR になったか確かめる
+
+    def test_log_left_by_the_closed_vrchat_is_not_read_for_the_new_launch(self):
+        """閉じた直後の VRChat が前のログに書き足しても、新しい起動の結果としては読まない。"""
+        agent, running, opened, logs = self._flow()
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.VR_OK, name="output_log_old.txt")
+        agent._check_vrchat()
+        self.assertTrue(agent._vr["ok"])
+        running.discard("VRChat.exe")
+        agent.cfg.vrchat_restart_after_sec = 0
+        agent._check_vrchat()
+        agent._check_vrchat()  # 起動し直した
+        self.assertEqual(len(opened), 2)
+        self._write_log(logs, self.VR_OK + "OnApplicationQuit", name="output_log_old.txt")  # 前のログに書き足された
+        agent._check_vrchat()
+        self.assertFalse(agent._vr["ok"])  # 前のログでは「VR で動いた」としない
+        self._write_log(logs, self.VR_OK, name="output_log_new.txt")
+        agent._check_vrchat()
+        self.assertTrue(agent._vr["ok"])
+
+    def test_waiting_for_steamvr_after_a_vr_failure_has_a_limit(self):
+        agent, running, opened, logs = self._flow(vr_fail_wait_sec=0.2)
+        problems = []
+        agent.on_problem = problems.append
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.HMD_NOT_FOUND)
+        agent._check_vrchat()  # vrserver が動かない → 待ち始める
+        self.assertEqual(len(opened), 1)
+        time.sleep(0.25)
+        agent._check_vrchat()  # 待ちすぎ → 知らせて起動し直す
+        self.assertEqual(len(opened), 2)
+        self.assertIn("SteamVR が立ち上がらない", problems[0])
+
+    def test_launch_button_works_during_the_restart_wait(self):
+        agent, running, opened, _ = self._flow(vrchat_restart_after_sec=60)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        agent._check_vrchat()
+        running.discard("VRChat.exe")
+        agent._check_vrchat()  # 閉じたことに気づく (起動し直すのは 60 秒後)
+        self.assertEqual(len(opened), 1)
+        agent.launch_requested.set()
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 2)
 
     def test_closed_vrchat_waits_while_the_quest_is_disconnected(self):
         agent, running, opened, _ = self._flow(vrchat_restart_after_sec=0)
@@ -427,19 +473,38 @@ class HostAgentFlowTest(unittest.TestCase):
         lib = self.root / "Lib"
         common = lib / "steamapps" / "common"
         procs = [
-            {"pid": 1, "ppid": 0, "name": "steam.exe", "exe": str(steam / "steam.exe")},
-            {"pid": 2, "ppid": 1, "name": "steamwebhelper.exe", "exe": str(steam / "bin" / "cef" / "steamwebhelper.exe")},
-            {"pid": 3, "ppid": 1, "name": "VRChat.exe", "exe": str(common / "VRChat" / "VRChat.exe")},
-            {"pid": 4, "ppid": 1, "name": "chrome.exe", "exe": r"C:\Program Files\Google\Chrome\chrome.exe"},
-            {"pid": 5, "ppid": 6, "name": "Game.exe", "exe": r"D:\Games\Game.exe"},
-            {"pid": 6, "ppid": 0, "name": "vrdashboard.exe", "exe": str(common / "SteamVR" / "bin" / "vrdashboard.exe")},
-            {"pid": 7, "ppid": 1, "name": "VirtualDesktop.Server.exe", "exe": r"C:\Program Files\VD\VirtualDesktop.Server.exe"},
-            {"pid": 8, "ppid": 1, "name": "ALVR Dashboard.exe", "exe": r"C:\ALVR\ALVR Dashboard.exe"},
-            {"pid": 9, "ppid": 0, "name": "notepad.exe", "exe": r"C:\Tools\notepad.exe"},  # 貸し手が自分で開いたもの
-            {"pid": 10, "ppid": 1, "name": "BeatSaber.exe", "exe": str(common / "Beat Saber" / "BeatSaber.exe")},
+            {"pid": 1, "ppid": 0, "create_time": 101, "name": "steam.exe", "exe": str(steam / "steam.exe")},
+            {"pid": 2, "ppid": 1, "create_time": 102, "name": "steamwebhelper.exe", "exe": str(steam / "bin" / "cef" / "steamwebhelper.exe")},
+            {"pid": 3, "ppid": 1, "create_time": 103, "name": "VRChat.exe", "exe": str(common / "VRChat" / "VRChat.exe")},
+            {"pid": 4, "ppid": 1, "create_time": 104, "name": "chrome.exe", "exe": r"C:\Program Files\Google\Chrome\chrome.exe"},
+            {"pid": 5, "ppid": 6, "create_time": 200, "name": "Game.exe", "exe": r"D:\Games\Game.exe"},
+            {"pid": 6, "ppid": 0, "create_time": 106, "name": "vrdashboard.exe", "exe": str(common / "SteamVR" / "bin" / "vrdashboard.exe")},
+            {"pid": 7, "ppid": 1, "create_time": 107, "name": "VirtualDesktop.Server.exe", "exe": r"C:\Program Files\VD\VirtualDesktop.Server.exe"},
+            {"pid": 8, "ppid": 1, "create_time": 108, "name": "ALVR Dashboard.exe", "exe": r"C:\ALVR\ALVR Dashboard.exe"},
+            {"pid": 9, "ppid": 0, "create_time": 109, "name": "notepad.exe", "exe": r"C:\Tools\notepad.exe"},  # 貸し手が自分で開いたもの
+            {"pid": 10, "ppid": 1, "create_time": 110, "name": "BeatSaber.exe", "exe": str(common / "Beat Saber" / "BeatSaber.exe")},
         ]
         found = host_agent.unexpected_apps([steam, lib], steam, [], procs)
         self.assertEqual(sorted(found), [(4, "chrome.exe"), (5, "Game.exe"), (10, "BeatSaber.exe")])
+
+    def test_unrelated_apps_are_never_closed(self):
+        """プロセス番号の使い回しで、Discord・ブラウザ・Orca などを誤って閉じない。"""
+        steam = self.root / "Steam"
+        procs = [
+            # 1 番は、Discord より後にできて番号を使い回した steam.exe (Discord の親ではない)
+            {"pid": 1, "ppid": 0, "name": "steam.exe", "exe": str(steam / "steam.exe"), "create_time": 500},
+            {"pid": 2, "ppid": 1, "name": "Discord.exe", "exe": "C:/Apps/Discord.exe", "create_time": 100},
+            # このアプリ自身・Python (テスト環境のサーバー)・Orca は、親が steam.exe でも閉じない
+            {"pid": os.getpid(), "ppid": 1, "name": "x.exe", "exe": "C:/Apps/x.exe", "create_time": 600},
+            {"pid": 3, "ppid": 1, "name": "python.exe", "exe": "C:/Py/python.exe", "create_time": 600},
+            {"pid": 4, "ppid": 1, "name": "Orca.exe", "exe": "C:/Apps/Orca.exe", "create_time": 600},
+            # 貸し出しが始まる前からあったもの
+            {"pid": 5, "ppid": 1, "name": "chrome.exe", "exe": "C:/Apps/chrome.exe", "create_time": 550},
+            {"pid": 6, "ppid": 1, "name": "Game.exe", "exe": "D:/Game.exe", "create_time": 700},
+            {"pid": 7, "ppid": 1, "name": "nocreate.exe", "exe": "D:/n.exe"},  # 作られた時刻が分からない
+        ]
+        found = host_agent.unexpected_apps([steam], steam, [], procs, started_after=580)
+        self.assertEqual(found, [(6, "Game.exe")])
 
     def test_closed_apps_are_reported_and_stay_reported(self):
         agent, running, opened, logs = self._flow()
