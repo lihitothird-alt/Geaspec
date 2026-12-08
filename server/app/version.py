@@ -15,6 +15,7 @@ CHANGES: dict[str, list[str]] = {
         "閉じられた VRChat は 3 秒後に VR モードで起動し直すようにしました",
         "内蔵 GPU の PC 向けに「先に起動するもの」（ALVR Dashboard など）を設定できるようにしました",
         "貸し出し中に Virtual Desktop Streamer が止まったら、自動で起動し直すようにしました",
+        "PC の再起動や SteamVR の異常終了のあとに、SteamVR のセーフモードで Virtual Desktop ドライバが無効になっていたら自動で有効に戻すようにしました",
         "VRChat を起動できなかったときは、予約ページと管理画面にお知らせを出すようにしました",
     ],
     "0.7.56": [

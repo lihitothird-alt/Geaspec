@@ -721,6 +721,78 @@ class SteamVRLock:
         return []
 
 
+def _is_vd_driver_section(section_name: object) -> bool:
+    """steamvr.vrsettings の Virtual Desktop 用 OpenVR ドライバのセクション名か。"""
+    if not isinstance(section_name, str):
+        return False
+    low = section_name.lower()
+    return low.startswith("driver_") and "virtualdesktop" in low
+
+
+def _is_truthy_flag(value: object) -> bool:
+    return value is True or (not isinstance(value, bool) and value == 1)
+
+
+def _is_falsy_flag(value: object) -> bool:
+    return value is False or (not isinstance(value, bool) and value == 0)
+
+
+def recover_vd_steamvr_driver(root_finder: Callable[[], Path | None] = steam_root) -> list[str]:
+    """SteamVR のセーフモード等で無効化された Virtual Desktop ドライバを有効状態に戻す。
+
+    PC 再起動や SteamVR クラッシュのあとに SteamVR がセーフモードへ入ると、
+    steamvr.vrsettings の driver_VirtualDesktop が blocked_by_safe_mode: true や
+    enable: false になり、Quest がつながっても SteamVR が HMD を認識できなくなる。
+    steamvr.vrsettings がない場合や壊れている場合もクラッシュさせず安全に扱う。
+    SteamVRLock (steamvr_backup.json) が管理する設定キーには触れない。
+    """
+    root = root_finder()
+    if root is None:
+        return []
+    path = steamvr_settings_path(root)
+    if not path.exists():
+        return []
+    try:
+        data = _read_json_file(path)
+    except (OSError, ValueError) as exc:
+        msg = f"SteamVR の設定を読めなかったため、Virtual Desktop ドライバの有効化を確認できませんでした: {exc}"
+        log.warning(msg)
+        return [msg]
+
+    changes: list[str] = []
+    for section_name, section in data.items():
+        if not _is_vd_driver_section(section_name) or not isinstance(section, dict):
+            continue
+        if _is_truthy_flag(section.get("blocked_by_safe_mode")):
+            section["blocked_by_safe_mode"] = False
+            changes.append(f"{section_name}.blocked_by_safe_mode=false")
+        if "enable" in section and _is_falsy_flag(section.get("enable")):
+            section["enable"] = True
+            changes.append(f"{section_name}.enable=true")
+
+    steamvr_sec = data.get("steamvr")
+    if isinstance(steamvr_sec, dict) and _is_truthy_flag(steamvr_sec.get("enableSafeMode")):
+        steamvr_sec["enableSafeMode"] = False
+        changes.append("steamvr.enableSafeMode=false")
+
+    if not changes:
+        return []
+
+    try:
+        _write_json_file(path, data)
+    except OSError as exc:
+        msg = f"Virtual Desktop ドライバの有効化を SteamVR の設定に書けませんでした: {exc}"
+        log.warning(msg)
+        return [msg]
+
+    log.warning(
+        "SteamVR のセーフモード等で無効になっていた Virtual Desktop ドライバを復旧しました (%s): %s",
+        ", ".join(changes),
+        path,
+    )
+    return []
+
+
 # 貸し出し中の音: ヘッドセットに送るのは VRChat の音だけにする。
 # Virtual Desktop は、この PC で鳴っている音をまとめてヘッドセットに送るので、ほかのアプリの音も聞こえてしまう。
 # また、VD の接続が切れると VRChat の音が PC のスピーカーに戻り、貸し手の部屋で鳴ってしまう。
@@ -1226,6 +1298,7 @@ class HostAgent:
         if self._guards_steam():
             self.warnings += self.steamvr_lock.restore()
             self.warnings += self.audio_guard.restore()
+        self._recover_vd_steamvr_driver()
         self._wipe_all()
         self._write_state("prepared")
         # 内蔵 GPU の PC では、SteamVR より先に ALVR Dashboard などを起動しておく
@@ -1241,6 +1314,7 @@ class HostAgent:
         # 止められないまま貸すと、借りた人が貸し手の Steam を触れてしまうので、貸し出しを始めない
         if self._guards_steam():
             kill_processes(STEAMVR_PROCESSES, self.cfg.kill_timeout_sec, False)
+            self._recover_vd_steamvr_driver()
             problems = self.steamvr_lock.apply()
             if problems:
                 raise AgentError(problems[0] + "。安全のため、貸し出しを始めませんでした")
@@ -1343,6 +1417,8 @@ class HostAgent:
         """VR モードの VRChat を起動する。SteamVR は VRChat が立ち上げる (Agent からは起動しない)。"""
         if self.stop_event.is_set() or (self._deadline is not None and time.monotonic() >= self._deadline):
             return  # 終わりの時間・停止要求のあとは VRChat を起動しない
+        if self._guards_steam() and not is_process_running(STEAMVR_PROCESSES):
+            self._recover_vd_steamvr_driver()
         self._vrchat_logs_before = vrchat_log_names(self._vrchat_log_dir())
         self._vrchat_launched_at = time.monotonic()
         self._vrchat_launched_wall = time.time()
@@ -1584,6 +1660,14 @@ class HostAgent:
     def _guards_steam(self) -> bool:
         """Steam を守る処理 (メニューを止める・ほかのゲームを閉じる) をするか。Windows の本番だけ。"""
         return sys.platform == "win32" and not self.cfg.dry_run
+
+    def _recover_vd_steamvr_driver(self) -> None:
+        """Virtual Desktop の利用時、SteamVR のセーフモード等で無効化されたドライバを有効に戻す。"""
+        if not self._guards_steam() or self.cfg.streamer != "vd":
+            return
+        for problem in recover_vd_steamvr_driver(self.steamvr_lock.root_finder):
+            if problem not in self.warnings:
+                self.warnings.append(problem)
 
     def _close_other_games(self) -> None:
         """VRChat 以外のゲームやアプリが起動されたら、すぐに閉じて記録に残す (予約サイトにも知らせる)。
