@@ -176,6 +176,8 @@ class Booking(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     # 貸し手 PC のアプリから届いた起動の問題 (例: 「VR モードで VRChat を起動できませんでした」)。直ったら空
     launch_problem: Mapped[str] = mapped_column(String(255), default="")
+    # 借り手が予約ページで「VRChat を起動」を押した時刻 (PC のアプリが見て、VR モードで起動する)
+    launch_requested_at: Mapped[dt.datetime | None] = mapped_column(default=None)
     # 借り手のスクリーンショット (zip)。借り手本人だけがダウンロードでき、期限が来たら消す
     screenshots_file: Mapped[str] = mapped_column(String(255), default="")
     screenshots_count: Mapped[int] = mapped_column(default=0)

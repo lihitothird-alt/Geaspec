@@ -559,6 +559,17 @@ def end_now(db: Session, booking: Booking, vpn: VpnProvider, now: dt.datetime) -
     return True
 
 
+def request_vrchat_launch(db: Session, booking: Booking, now: dt.datetime) -> bool:
+    """借り手が「VRChat を起動」を押した。利用中でなければ何もしない (False)。PC のアプリが 10 秒ほどで気づく。"""
+    started = booking.status == BookingStatus.ACTIVE or (
+        booking.status == BookingStatus.CONFIRMED and booking.slot.start_at <= now)
+    if not started or booking.slot.play_end_at <= now:
+        return False
+    booking.launch_requested_at = now
+    db.commit()
+    return True
+
+
 def set_launch_problem(db: Session, booking: Booking, message: str) -> None:
     """貸し手 PC のアプリから届いた起動の問題を記録する (空文字は「直った」)。予約ページと管理画面に出る。"""
     message = " ".join(str(message or "").split())[:255]

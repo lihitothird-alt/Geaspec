@@ -58,18 +58,27 @@ Quest に SteamVR の画面は出ても **VR モードの VRChat が映りませ
 3. Agent の「**詳しい設定**」の「**SteamVR より先に起動するもの**」にそのパスを貼って「保存」（`"` は付いていても大丈夫。複数は `;` で区切る）。
    - 設定ファイルに直接書くときは `%LocalAppData%\GeaspecAgent\config.json` に
      `"launch_first": ["C:\\Program Files\\ALVR\\ALVR Dashboard.exe"]` を足す（`"launch_first_wait_sec": 15` で待つ秒数も変えられる）。
-4. これで、貸し出しの準備のときに次の順に起動します（`agent.log` に 1 行ずつ残ります）：
-   1. **ALVR Dashboard**（もう動いていれば起動しない）→ 立ち上がってから 15 秒待つ
+4. これで、貸し手の作業なしで、次の順に動きます（2026-12-08 に lg で確認した順番。`agent.log` に 1 行ずつ残ります）：
+   1. 貸し出しの準備で **ALVR Dashboard**（もう動いていれば起動しない）→ 立ち上がってから 15 秒待つ
    2. Virtual Desktop Streamer
-   3. **SteamVR**（`steam://rungameid/250820`）→ `vrserver.exe` が動くまで待つ（最長 90 秒）
-   4. **VR モードの VRChat**（`steam://launch/438100/vr`）
-   - 借り手が VRChat を閉じたら、10 秒後に **VR モードで**起動し直します。SteamVR も落ちていたら SteamVR から起動します。
-   - 貸し出し中に **Virtual Desktop Streamer が止まったら、自動で起動し直します**（ログと管理画面のレポートに残ります）。
-5. 起動できなかったとき（ALVR が見つからない・SteamVR が 90 秒で上がらない・VRChat が 3 分たっても動かない）は、
-   **予約ページ**に「PC からのお知らせ：VR モードで VRChat を起動できませんでした」などが出て、**管理画面の予約の「起動の問題」**とメモにも残ります。
-   Agent は自動でやり直し、VRChat が動けばお知らせは消えます。
-6. 確かめ方：自分の Quest で 1 回予約して、Quest に **VR モードの VRChat** が映ることを見る。
-   `agent.log` に「先に起動しました: …ALVR Dashboard.exe」「SteamVR が起動しました (vrserver)」「VRChat を起動しました: steam://launch/438100/vr」が順に出ていれば OK。
+   3. **借り手の Quest がつながるのを待つ**（Virtual Desktop なら `VirtualDesktop.Server.exe` が動き出したら「つながった」）
+   4. **VR モードの VRChat**（`steam://launch/438100/vr`）。SteamVR は VRChat が立ち上げます
+   - **SteamVR を Agent から先に起動することはしません**。SteamVR だけが動いていると、借り手が SteamVR のライブラリからほかのゲームを起動できてしまうためです。
+   - Quest がつながる前に VRChat を起動すると、SteamVR のエラーで VR にならず真っ暗になります（12/7 の原因）。だから「つながってから」起動します。
+5. **VR になったかを VRChat のログで確かめます**（`output_log_*.txt`）。
+   - `[SteamVR] Initialized` が出たら成功。
+   - `Could not initialize OpenVR`（`Init_HmdNotFound`・`VendorSpecific_OculusRuntimeBadInstall` など）が出たら、VRChat がデスクトップのウィンドウで起動している。
+     SteamVR が動いて Quest を認識するのを待ってから、**VRChat を閉じて VR モードで起動し直します**（最大 3 回）。
+   - 3 回やっても VR にならないときは、予約ページと管理画面に「VR モードで VRChat を起動できませんでした（…「VRChat を起動」を押してください）」が出ます。
+6. **予約ページの「VRChat を起動」ボタン**（利用中だけ出る）：Quest がつながったのに VRChat が映らないとき、借り手が押すと、10 秒ほどで PC のアプリが VR モードで起動し直します。
+   つながったかを見分けられない PC（ストリーマーの作りが違うなど）でも、これで起動できます。
+7. 貸し出し中の分離（貸し手の作業はいりません）：
+   - **SteamVR のメニュー（ダッシュボード）と SteamVR Home は止めます**（貸し出しの前に設定を書き換え、終わったら戻す。書き換えられていたら止め直す）。
+   - **VRChat・SteamVR・ALVR・Virtual Desktop 以外のゲームやアプリ**が Steam や SteamVR から起動されたら、**すぐに閉じます**。`agent.log` と、予約ページ・管理画面のお知らせに「VRChat 以外のゲームやアプリ（…）が起動されたので閉じました」が残ります。
+   - 借り手が VRChat を閉じたら、**3 秒後に VR モードで起動し直します**（Quest が切れているときは、つながり直すのを待つ）。
+   - 貸し出し中に **Virtual Desktop Streamer が止まったら、自動で起動し直します**。
+8. 確かめ方：自分の Quest で 1 回予約し、Virtual Desktop でつなぐ → 数十秒で Quest に **VR モードの VRChat** が映る。
+   `agent.log` に「先に起動しました: …ALVR Dashboard.exe」「借り手の Quest がつながりました」「VRChat を起動しました: steam://launch/438100/vr」「VRChat が VR で起動しました」が順に出ていれば OK。
 
 ## 4. つながり方を確かめる（10 分）
 

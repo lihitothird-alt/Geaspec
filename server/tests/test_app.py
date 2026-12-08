@@ -1991,3 +1991,29 @@ def test_launch_problem_from_the_pc_shows_on_booking_and_admin_pages(tmp_path, n
     b = db(app).get(Booking, 1)
     assert b.launch_problem == "SteamVR を起動できませんでした"
     assert "SteamVR を起動できませんでした" in user.get("/bookings/1").text
+
+
+def test_borrower_can_ask_the_pc_to_launch_vrchat(setup, now):
+    """Quest をつないでも VRChat が映らないとき、借り手が予約ページの「VRChat を起動」を押す。PC のアプリが API で気づく。"""
+    app, _, user, agent = setup
+    user.post("/slots/1/book")
+    assert agent.get("/api/agent/bookings/1").json()["launch_request"] == ""
+    # 始まる前は押せない
+    user.post("/bookings/1/launch-vrchat")
+    assert db(app).get(Booking, 1).launch_requested_at is None
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+    page = user.get("/bookings/1").text
+    assert 'action="/bookings/1/launch-vrchat"' in page and "VRChat を起動" in page
+    r = user.post("/bookings/1/launch-vrchat", follow_redirects=True)
+    assert "VR モードで起動します" in r.text
+    first = agent.get("/api/agent/bookings/1").json()["launch_request"]
+    assert first.startswith("2026-10-10T04:00")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 5)
+    user.post("/bookings/1/launch-vrchat")
+    assert agent.get("/api/agent/bookings/1").json()["launch_request"] != first
+    # ほかの人は押せない
+    other = TestClient(app)
+    signup(other, "other@example.com")
+    assert other.post("/bookings/1/launch-vrchat").status_code == 404

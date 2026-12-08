@@ -72,6 +72,10 @@
     <span class="sub">{{ booking.slot.end_at|jst("%m/%d %H:%M" if booking.slot.end_at|jst("%Y%m%d") != now|jst("%Y%m%d") else "%H:%M") }} の {{ turnover_minutes }}分前に自動で終了します</span>
   </div>
   {% if is_borrower %}
+  <form method="post" action="/bookings/{{ booking.id }}/launch-vrchat" class="end-now">
+    <button class="btn small">VRChat を起動</button>
+    <span class="muted small">Quest をつないでも VRChat が映らないときに押してください。PC が VR モードで起動し直します</span>
+  </form>
   <form method="post" action="/bookings/{{ booking.id }}/end" class="end-now"
         onsubmit="return confirm('いま終わりにしますか？ VRChat が閉じて、PC からあなたのログイン情報が消えます。')">
     <button class="btn ghost small">いま終わる（PC を返す）</button>
@@ -239,6 +243,7 @@
       <li class="st">
         <div class="st-body">
           <h3><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>VRChat にログイン</h3>
+          <p>Quest がつながると、PC が自動で VRChat を VR モードで起動します（数十秒かかります）。1 分たっても映らないときは、このページの上の「VRChat を起動」を押してください。</p>
           <p>ご自身の VRChat アカウントでログインしてください。「ログイン情報を保存」はオフのままで大丈夫です。</p>
           <ul class="sub">
             <li>毎回データを削除するため、VRChat から<strong>メールで確認コード</strong>が届くことがあります。スマホを手元に置いておいてください。</li>

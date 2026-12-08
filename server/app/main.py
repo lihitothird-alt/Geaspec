@@ -1267,6 +1267,19 @@ def create_app(
             flash(request, "この予約は、いま利用中ではありません", "error")
         return redirect(f"/bookings/{booking.id}")
 
+    @app.post("/bookings/{booking_id}/launch-vrchat")
+    def booking_launch_vrchat(booking_id: int, request: Request, db: Session = Depends(get_db)):
+        """借りた人が、Quest をつないだあとに「VRChat を起動」を押した (PC のアプリが VR モードで起動する)。"""
+        user = require_user(request, db)
+        booking = db.get(Booking, booking_id)
+        if not booking or booking.user_id != user.id:
+            raise HTTPException(404)
+        if services.request_vrchat_launch(db, booking, clock.utcnow()):
+            flash(request, "PC に伝えました。10〜30 秒ほどで VRChat が VR モードで起動します")
+        else:
+            flash(request, "この予約は、いま利用中ではありません", "error")
+        return redirect(f"/bookings/{booking.id}")
+
     @app.post("/api/bot/bookings/{booking_id}/end")
     def bot_end_now(booking_id: int, request: Request, db: Session = Depends(get_db)):
         """Discord のボットから「いま終わる」。サイトと同じ SECRET_KEY の署名で確かめる。"""
@@ -2052,7 +2065,11 @@ def create_app(
     @app.get("/api/agent/bookings/{booking_id}")
     def agent_booking_status(booking_id: int, ctx: tuple[Host, Session] = Depends(agent_host)):
         booking = agent_booking(booking_id, ctx)
-        return {"booking_id": booking.id, "status": booking.status}
+        return {
+            "booking_id": booking.id, "status": booking.status,
+            # 借り手が予約ページで「VRChat を起動」を押した時刻。変わったら PC のアプリが VR モードで起動する
+            "launch_request": booking.launch_requested_at.isoformat() if booking.launch_requested_at else "",
+        }
 
     @app.post("/api/agent/bookings/{booking_id}/started")
     def agent_started(booking_id: int, ctx: tuple[Host, Session] = Depends(agent_host)):

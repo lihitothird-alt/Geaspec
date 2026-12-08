@@ -47,7 +47,7 @@ python host_agent.py --server https://example.com  # 予約サイトの指示で
 
 - **貸し出し専用ユーザーの登録**: 初めて起動したときに削除するものの一覧を表示し、確認のチェックを入れたユーザーだけを貸し出し専用として登録します。登録されていないユーザーでは、削除を一切行いません（「削除対象の確認」は登録なしで使えます）。
 - **写真は借り手に届けてから削除する**: 終了時に、セッション中に撮った VRChat の写真を予約サイトへ送信し、その後 PC から削除します。
-- **利用中はパソコンの画面を幕で覆う**: 利用中と後片付け中は、全部のモニターを「Geaspec で貸し出し中」の幕で覆います。幕には大きな残り時間（例: 42:13）、終了時刻、残りのバーを出し、残り 5 分で黄色に変わります。借り手が Virtual Desktop でパソコンの画面を開いても、デスクトップやアイコン、他のアプリは見えません。VR の映像は SteamVR から Quest に直接届くので、遊ぶのには影響しません。借り手が VR の中で SteamVR を閉じると VRChat も閉じるため、10 秒後に VRChat（と SteamVR）が自動で起動し直します。幕に閉じるボタンはありません。利用を途中で止めるときは、予約サイトの管理画面でその予約をキャンセルします（アプリが自動で終わらせます）。
+- **利用中はパソコンの画面を幕で覆う**: 利用中と後片付け中は、全部のモニターを「Geaspec で貸し出し中」の幕で覆います。幕には大きな残り時間（例: 42:13）、終了時刻、残りのバーを出し、残り 5 分で黄色に変わります。借り手が Virtual Desktop でパソコンの画面を開いても、デスクトップやアイコン、他のアプリは見えません。VR の映像は SteamVR から Quest に直接届くので、遊ぶのには影響しません。借り手が VR の中で SteamVR を閉じると VRChat も閉じるため、3 秒後に VRChat が VR モードで自動で起動し直します（SteamVR は VRChat が立ち上げます）。幕に閉じるボタンはありません。利用を途中で止めるときは、予約サイトの管理画面でその予約をキャンセルします（アプリが自動で終わらせます）。
 - **VR の中に残り時間**: 利用中は、左手の手首のあたりに「残り 42分」と表示します（左手が見つからないときは視界の左下）。残り 10分・5分・1分になると、目の前に数秒だけお知らせが出ます。SteamVR の上に重ねて表示するので、VRChat のほかの人には見えません。
 - **VRChat の外に出られない**: 借り手が VRChat を閉じると、10 秒後にもう一度起動します。利用中は、そのユーザーではタスクマネージャーも開けません（終わると元に戻します）。
 - **クラウド同期フォルダは削除しない**: OneDrive・Dropbox・Google ドライブなどに同期されるフォルダの中にある対象は削除せず、「要確認」として報告します。消すとクラウド側からも消えてしまうためです。借り手のスクリーンショットが残らないよう、**OneDrive と連携していないローカルユーザー**を使ってください。
@@ -91,8 +91,8 @@ Windows のスタートアップやタスクスケジューラに登録してお
 | --- | --- |
 | `check_vpn` | `--vpn-interface` で指定した VPN が有効か確認。無効なら何もせず終了（終了コード 2） |
 | `prepare_session` | VRChat → SteamVR → ストリーマーの順にプロセスを終了し、痕跡を全削除 |
-| `start_session` | ストリーマー（既定は Virtual Desktop）を起動し、2秒後に VRChat を起動 |
-| `wait_for_session` | 指定時間まで待機。残り 30/10/5/1 分でログ。VPN 切断も検知してログ |
+| `start_session` | SteamVR のメニューを止め、ストリーマー（既定は Virtual Desktop）を起動。SteamVR は起動しない |
+| `wait_for_session` | 指定時間まで待機。借り手の Quest がつながったら（`VirtualDesktop.Server.exe`、または予約ページの「VRChat を起動」）VR モードの VRChat を起動し、VRChat のログ（`[SteamVR] Initialized` / `Could not initialize OpenVR`）で VR になったか確かめて、だめなら起動し直す（最大 3 回）。ほかのゲームやアプリは閉じる。残り 30/10/5/1 分でログ |
 | `cleanup_session` | 再度プロセスを終了し、痕跡を全削除。レポートを保存 |
 
 `Ctrl+C`、コンソールウィンドウの×、ログオフ、シャットダウンのいずれでも `cleanup_session` が走ります。
@@ -131,7 +131,7 @@ reg export "HKCU\Software\VRChat\VRChat" baseline.reg
 | `--streamer-path` | `VD_STREAMER_PATH` / `ALVR_PATH` | `C:\Program Files\Virtual Desktop Streamer\VirtualDesktop.Streamer.exe` |
 | `--vrchat-target` | `VRCHAT_TARGET` | `steam://launch/438100/vr`（VR モード。0.7.56 までの `steam://rungameid/438100` は読み込み時に直す） |
 | `--launch-first PATH`（複数可） | 設定ファイル `launch_first`（パスの一覧） | なし。SteamVR より先に起動するもの（内蔵 GPU の PC の ALVR Dashboard など） |
-| `--launch-first-wait` | 設定ファイル `launch_first_wait_sec` | 15 秒（先に起動したものが立ち上がってから SteamVR に進むまで） |
+| `--launch-first-wait` | 設定ファイル `launch_first_wait_sec` | 15 秒（先に起動したものが立ち上がってから次に進むまで） |
 | `--vpn-interface` | `PCVR_VPN_INTERFACE` | なし（確認をスキップして警告） |
 | `--registry-baseline` | | なし |
 | `--report-dir` | `PCVR_REPORT_DIR` | なし |

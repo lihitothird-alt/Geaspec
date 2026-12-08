@@ -8,7 +8,11 @@ AGENT_SETUP_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/download
 # Discord の「更新情報」に書く変更点 (テスターと運営が読む)。新しい版を出すときに足す
 CHANGES: dict[str, list[str]] = {
     "0.7.57": [
-        "貸し出しアプリが、SteamVR を先に起動して待ってから、VRChat を VR モードで起動するようにしました（閉じられたときの起動し直しも VR モード）",
+        "貸し出しアプリが、借り手の Quest がつながってから VRChat を VR モードで起動するようにしました（SteamVR だけを先に起動しない）",
+        "VRChat のログで VR になったか確かめ、デスクトップのまま起動していたら、SteamVR が Quest を認識してから VR モードで起動し直すようにしました",
+        "予約ページに「VRChat を起動」ボタンを足しました（Quest をつないでも映らないとき、PC に VR モードで起動し直させる）",
+        "貸し出し中に VRChat・SteamVR・ALVR・Virtual Desktop 以外のゲームやアプリが起動されたら、すぐに閉じて記録に残すようにしました",
+        "閉じられた VRChat は 3 秒後に VR モードで起動し直すようにしました",
         "内蔵 GPU の PC 向けに「先に起動するもの」（ALVR Dashboard など）を設定できるようにしました",
         "貸し出し中に Virtual Desktop Streamer が止まったら、自動で起動し直すようにしました",
         "VRChat を起動できなかったときは、予約ページと管理画面にお知らせを出すようにしました",
