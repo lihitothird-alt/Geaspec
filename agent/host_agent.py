@@ -84,8 +84,11 @@ HEADSET_PROCESSES = {
     "alvr": ("vrserver.exe",),
 }
 # VRChat のログ (output_log_*.txt) で、VR で起動できたかを見分ける
+# 実機の VRChat ログは Unity のリッチテキストタグ付き (<b>[SteamVR]</b> Initialized 等) で出るためタグを除いて判定する
 VRCHAT_VR_OK = "[SteamVR] Initialized"
 VRCHAT_VR_FAILED = "Could not initialize OpenVR"
+VRCHAT_VR_INIT_FAILED = "[SteamVR] Initialization failed"
+_VRCHAT_RICH_TEXT_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
 # 貸し出し中に動いてよいアプリ (これ以外を Steam や SteamVR から起動したら、すぐに閉じる)
 ALLOWED_APP_NAMES = {
     "vrchat.exe", "start_protected_game.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
@@ -1117,9 +1120,10 @@ def vrchat_vr_result(log_dir: Path | None, since: float, before: Iterable[str] =
         text = newest.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    if VRCHAT_VR_OK in text:
+    plain = _VRCHAT_RICH_TEXT_TAG.sub("", text)
+    if VRCHAT_VR_OK in plain:
         return "ok"
-    if VRCHAT_VR_FAILED in text:
+    if VRCHAT_VR_FAILED in plain or VRCHAT_VR_INIT_FAILED in plain:
         return "fail"
     return None
 

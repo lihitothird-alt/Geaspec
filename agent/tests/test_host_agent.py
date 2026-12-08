@@ -269,6 +269,22 @@ class HostAgentFlowTest(unittest.TestCase):
         self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
         self._write_log(logs, self.VR_OK)
         self.assertEqual(host_agent.vrchat_vr_result(logs, since), "ok")
+        # 実機の VRChat ログは Unity の <b>...</b> タグ付きで出力される
+        self._write_log(
+            logs,
+            "2026.12.08 18:45:55 Debug - <b>[SteamVR]</b> Initialized. Connected to oculus(oculus_virtualdesktop) : Meta Quest 3\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "ok")
+        self._write_log(
+            logs,
+            "2026.12.08 18:44:52 Error - <b>[OpenVR]</b> Could not initialize OpenVR. Error code: VendorSpecific_OculusRuntimeBadInstall\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
+        self._write_log(
+            logs,
+            "2026.12.08 18:44:52 Warning - <b>[SteamVR]</b> Initialization failed.\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
         # 前の起動のログ (起動より前に書かれたもの) では判断しない
         self.assertIsNone(host_agent.vrchat_vr_result(logs, time.time() + 60))
         self.assertIsNone(host_agent.vrchat_vr_result(None, since))
