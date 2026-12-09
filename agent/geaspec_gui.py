@@ -398,9 +398,10 @@ class AgentController:
         if now - getattr(self, "_disk_checked_at", -1e9) >= self.DISK_CHECK_SEC:
             root = h.steam_root()
             self._disk = (self.cfg.streamer_path.is_file(), root is not None, h.is_steam_app_installed(root),
-                          h.is_admin_account(), h.steam_logged_in_account(root))
+                          h.is_admin_account(), h.steam_logged_in_account(root),
+                          h.vrchat_steam_overlay_enabled(root))
             self._disk_checked_at = now
-        streamer_ok, steam_ok, vrchat_ok, admin, steam_account = self._disk
+        streamer_ok, steam_ok, vrchat_ok, admin, steam_account, overlay_on = self._disk
         st = h.STATUS
         items = []
         site = "予約サイトにつながっている"
@@ -434,6 +435,10 @@ class AgentController:
             items.append((label, "ng", f"いまは {steam_account} でログインしています"))
         else:
             items.append((label, "ok", ""))
+        # VRChat の購入 (VRChat+・クレジット) の確認は Steam オーバーレイに出る。止めておくと購入を完了できない
+        if steam_ok and vrchat_ok:
+            items.append(("VRChat の Steam オーバーレイを止めている", "ng" if overlay_on else "ok",
+                          "VRChat の「プロパティ」で「Steam オーバーレイ」をオフ" if overlay_on else ""))
         # 貸し出し用の標準ユーザーの確認は、試作のあいだは外している (始めやすくするため)
         return items
 

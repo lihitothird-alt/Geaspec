@@ -23,6 +23,12 @@
 
 1. Steam を入れてログイン → **SteamVR** と **VRChat** をインストール。
 2. VRChat を 1 回起動して、立ち上がることだけ確かめて閉じる（**自分の VRChat ではログインしない**。ログインしたらログアウト）。
+3. **ショップで買わせない（決済の防止）**：PC 版 VRChat の購入（VRChat+・クレジット・マーケット）は、この PC でログインしている **Steam アカウントの Steam ウォレット**で払われます。
+   - **貸し出し用の Steam アカウントには、支払い方法（カード・PayPal など）を登録せず、ウォレットの残高も入れない**（残高がなければ購入は完了しません）。
+   - Steam のライブラリ → VRChat を右クリック →「プロパティ」→「一般」の **「ゲーム中に Steam オーバーレイを有効にする」をオフ**（購入の確認は Steam オーバーレイに出るため）。貸し出しアプリの「準備のチェック」に「VRChat の Steam オーバーレイを止めている」が出ます。
+   - （任意）Steam の「設定」→「ファミリー」で、ファミリービュー（保護者による制限）を有効にしてストアを止める。
+   - 貸し出しアプリも、VRChat のログに購入の行が出たら VRChat を閉じて、予約ページと VR の中に「ショップは使えません」と出します。
+   - 出典：Steamworks「マイクロトランザクションの実装」（購入の確認は Steam オーバーレイのダイアログで行い、残高が足りなければオーバーレイで入金に案内される） https://partner.steamgames.com/doc/features/microtransactions/implementation ／ VRChat「Purchasing Credits」（Steam ウォレットで購入） https://creators.vrchat.com/economy/purchasing-credits ／ VRChat「VRC+ FAQ」（購入の画面が出ないときは、Steam の設定と VRChat のプロパティの両方で Steam オーバーレイを有効に、ヘッドセットでは Steam のポップアップを確かめる） https://hello.vrchat.com/vrchat-plus-faq
 
 ## 2. Virtual Desktop Streamer（10 分）
 
