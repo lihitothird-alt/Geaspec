@@ -1893,34 +1893,23 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
 .vr-hero-copy .soon-note { justify-content: center; }
 .tester-link { margin: 12px 0 0; font-size: .92rem; color: var(--text-muted); }
 
-/* テスト環境（staging）の帯: 本番と取り違えないよう、どのテーマ・画面幅でも最上部に目立つ色で固定 */
-.staging-bar {
-  /* 固定しない (ヘッダーの上に重ならないように、スクロールすると流れて消える) */
-  position: static;
-  display: flex;
-  flex-wrap: wrap;
+/* テスト環境（staging）のバッジ: ヘッダーのロゴ横に小さく落ち着いた色で表示 */
+.staging-badge {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 4px 8px;
-  margin: 0;
-  padding: 3px 16px;
-  background: #b91c1c;
-  color: #ffffff;
-  border-bottom: 1px solid #7f1d1d;
-  font-size: .74rem;
-  font-weight: 600;
-  line-height: 1.35;
-  text-align: center;
-}
-.staging-bar .staging-badge {
-  display: inline-block;
-  padding: 0 7px;
+  flex: none;
+  margin-left: 2px;
+  padding: 2px 8px;
   border-radius: 999px;
-  background: #fef08a;
-  color: #7f1d1d;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px solid var(--edge);
+  font-family: var(--font-round);
   font-size: .7rem;
-  font-weight: 800;
-  letter-spacing: .04em;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: .02em;
+  white-space: nowrap;
 }
 
 /* 予約ページ内の Meta ユーザー名入力カード */
@@ -2025,7 +2014,7 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
    Bright & Gentle Public Design (明るく、やさしい感じ・スマホ対応)
    ・冷たい灰色を明るくやわらかな白〜空色・日差しトーンへ刷新
    ・丸みのある見出し (M PLUS Rounded 1c) と押しやすいピル型ボタン
-   ・テスト環境の帯 (.staging-bar) や予約・API の仕組みは変更しない
+   ・予約・API の仕組みは変更しない
    ===================================================================== */
 :root {
   --bg: #f9fbfa;
@@ -2145,18 +2134,31 @@ body.theme-vr {
     var(--bg);
 }
 
-/* やさしい実験中の帯 (テスト環境の赤い .staging-bar はそのまま) */
+/* 実験段階の案内: 色付きの帯をやめ、目立たない 1 行（薄い文字、背景なし、細い線） */
 .experiment-bar {
-  background: #fff8de;
-  color: #6b4f0b;
-  border-bottom: 1px solid #f2e1a6;
-  font-size: .82rem;
-  padding: 7px 16px;
+  margin: 0;
+  padding: 6px 16px;
+  background: transparent;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--line);
+  font-size: .78rem;
+  line-height: 1.5;
+  text-align: center;
+  text-wrap: balance;
 }
-.experiment-bar strong, .experiment-bar a { color: #4d3704; }
-@media (prefers-color-scheme: dark) {
-  .experiment-bar { background: #302815; color: #f4df9a; border-bottom-color: #4a3d1e; }
-  .experiment-bar strong, .experiment-bar a { color: #fff1c2; }
+.experiment-bar strong {
+  font-weight: 600;
+  color: inherit;
+}
+.experiment-bar a {
+  color: inherit;
+  font-weight: 500;
+  margin-left: .5em;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.experiment-bar a:hover {
+  color: var(--text);
 }
 
 /* ヘッダー */
@@ -2444,8 +2446,15 @@ body:not(.admin-page) .panel > p:last-child { margin-bottom: 0; }
   .vr-need { padding: 20px 18px; }
 }
 @media (max-width: 600px) {
-  .header-inner { gap: 8px; }
-  .nav-mobile .btn.small { padding: 0 14px; min-height: 42px; font-size: .88rem; }
+  .header-inner { gap: 6px; }
+  .logo { gap: 6px; font-size: .96rem; }
+  .logo-mark { width: 38px; height: 21px; }
+  .logo-wrap { gap: 4px; }
+  .logo-sub { padding: 1px 6px; font-size: .68rem; margin-left: 0; }
+  .staging-badge { padding: 1px 6px; font-size: .65rem; margin-left: 0; }
+  .nav-mobile { gap: 6px; flex: none; }
+  .nav-mobile .btn.small { padding: 0 12px; min-height: 40px; font-size: .85rem; }
+  .menu > summary { width: 40px; height: 40px; }
   .auth-card { padding: 24px 18px; }
   .ticket-main { padding: 18px; }
   .ticket-time { font-size: clamp(1.45rem, 6.2vw, 1.9rem); }

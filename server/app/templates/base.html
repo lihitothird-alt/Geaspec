@@ -87,26 +87,13 @@
   {%- endmacro -%}
 
   <a class="skip" href="#main">本文へスキップ</a>
-  {% if settings.is_staging %}
-  <div class="staging-bar" role="status" data-env="{{ settings.app_env }}">
-    <span class="staging-badge">{{ settings.staging_banner_label or ("TEST ENVIRONMENT" if en else "テスト環境") }}</span>
-    {% if en %}
-    <span>Not production. No emails or notifications are sent.</span>
-    {% else %}
-    <span>本番ではありません。メールなどの通知は送られません。</span>
-    {% endif %}
-  </div>
-  {% endif %}
-  {% if free_mode %}
-  {% if en %}<p class="experiment-bar">{{ settings.service_name }} is in a <strong>free test</strong>. Everything is free while the test runs.</p>
-  {% else %}<p class="experiment-bar">{{ settings.service_name }} は、いま<strong>{{ "コミュニティ限定の" if settings.invite_only or settings.site_password else "" }}実験段階</strong>です。実験のあいだ、利用はすべて無料です。<a href="/legal/terms" class="nowrap">実験について</a></p>{% endif %}
-  {% endif %}
   <header class="site-header">
     <div class="wrap header-inner">
       {# Geaspec のマークは、どのサイトからでもトップへ戻る。横の印 (AI・VR など) は、そのサイトの入口へ #}
       <div class="logo-wrap">
         <a class="logo" href="{{ main_url ~ ('/en' if en else '/') }}" aria-label="{{ settings.service_name }} トップ">{{ logo_mark() }}<span class="logo-text">{{ settings.service_name }}</span></a>
         {% if area_label %}<a class="logo-sub" href="{{ area_home }}">{{ area_label }}</a>{% endif %}
+        {% if settings.is_staging %}<span class="staging-badge" role="status" data-env="{{ settings.app_env }}" title="{{ 'Not production. No emails or notifications are sent.' if en else '本番ではありません。メールなどの通知は送られません。' }}">{{ settings.staging_banner_label or ("TEST" if en else "テスト環境") }}</span>{% endif %}
       </div>
 
       {#- サイトごとのメニュー: 予約する・一覧・貸し出し -#}
@@ -162,6 +149,10 @@
       </div>
     </div>
   </header>
+  {% if free_mode %}
+  {% if en %}<p class="experiment-bar">{{ settings.service_name }} is in a <strong>free test</strong>. Everything is free while the test runs.</p>
+  {% else %}<p class="experiment-bar"><span class="nowrap">{{ settings.service_name }} は、いま<strong>{{ "コミュニティ限定の" if settings.invite_only or settings.site_password else "" }}実験段階</strong>です。</span><span class="nowrap">実験のあいだ、利用はすべて無料です。</span><a href="/legal/terms" class="nowrap">実験について</a></p>{% endif %}
+  {% endif %}
 
   <main id="main">
     {% if messages %}

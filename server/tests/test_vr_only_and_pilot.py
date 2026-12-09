@@ -58,8 +58,9 @@ def test_vr_only_top_is_vr_and_hides_ai_studio(tmp_path):
         # 先行登録は小さく (折りたたみの中に) 残す
         assert 'class="section flush-top prereg-small"' in r.text
         assert 'action="/test"' in r.text
-        # テスト環境の帯は残す
-        assert 'class="staging-bar"' in r.text
+        # テスト環境のバッジをヘッダーに出す（赤い帯は出さない）
+        assert 'class="staging-bar"' not in r.text
+        assert 'class="staging-badge"' in r.text
         for path in ("/ai", "/gamedev", "/ai/requests", "/ai/host", "/gamedev/host", "/ai/chat"):
             assert client.get(path).status_code == 404, path
 
