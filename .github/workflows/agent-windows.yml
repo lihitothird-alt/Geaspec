@@ -88,6 +88,7 @@ jobs:
           if (Test-Path server_url.txt) { Copy-Item server_url.txt $out; Write-Host "予約サイト: $(Get-Content server_url.txt)" }
           Copy-Item packaging\GeaspecAgent.cmd $out
           Copy-Item packaging\geaspec.ico $out
+          Copy-Item guides "$out\guides" -Recurse
           # 画面 (tkinter) は埋め込み版に入っていないので、同じバージョンの公式 Python からコピーする
           $base = python -c "import sys; print(sys.base_prefix)"
           Copy-Item "$base\DLLs\_tkinter.pyd" "$out\python\"
@@ -116,6 +117,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dry-run failed" }
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import tkinter, geaspec_gui, pystray; print('tcl', tkinter.Tcl().eval('info patchlevel'))"
           if ($LASTEXITCODE -ne 0) { throw "tkinter / GUI import failed" }
+          # 案内画像が同梱されていて読み込めること
+          & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import geaspec_gui; from PIL import Image; p = geaspec_gui.STEAM_OVERLAY_GUIDE_IMAGE; assert p.is_file(), p; im = Image.open(p); print('guide image ok', p.name, im.size)"
+          if ($LASTEXITCODE -ne 0) { throw "guide image check failed" }
           # VR の中のタイマーの部品 (SteamVR がなくても読み込めること・文字の画像を作れること)
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import openvr, vr_timer, pathlib, tempfile; p = vr_timer.render('残り 42分', vr_timer.WATCH_SIZE, pathlib.Path(tempfile.gettempdir()) / 'w.png'); print('vr timer ok', p)"
           if ($LASTEXITCODE -ne 0) { throw "VR timer import failed" }
