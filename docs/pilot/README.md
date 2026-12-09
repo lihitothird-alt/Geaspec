@@ -5,6 +5,9 @@
 
 - [貸し手 PC（コワーキング）の準備](lender-pc-coworking.md)
 - [友だち向けの手順書（1 ページ）](friends-guide.md)
+- [今日のテスト：ワークフローのストーリー](tester-story.md)
+- [今日のテスト：借り手役向けの手順書（Tailscale 共有版・1 ページ）](tester-guide-tailscale.md)
+- [今日のテスト：杉井さん向けの当日チェックリスト](owner-checklist-today.md)
 
 ## 本番とテスト環境のちがい（この PC で両方動かすとき）
 
