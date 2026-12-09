@@ -228,6 +228,8 @@ class AgentController:
             self.cfg.wipe_targets = h.default_wipe_targets(self.cfg.keep_screenshots)
         self.poll_interval = float(self.config.get("poll_interval", POLL_INTERVAL_DEFAULT))
         self.cfg.ai_share = bool(self.config.get("ai_share", False))
+        # 画面のあるアプリでは、この画面の幕 (CoverWindow) がデスクトップを覆う (host_agent の覆いは重ねない)
+        self.cfg.cover_screen = False
         self.cfg.ai_model = str(self.config.get("ai_model", ""))
 
     @property
@@ -686,6 +688,7 @@ class CoverWindow:
         self.visible = False
         self.styled = False
         self.size = (0, 0)
+        self.rect: tuple[int, int, int, int] | None = None
         self.dots = 0
 
     def _no_activate(self) -> None:
@@ -760,10 +763,15 @@ class CoverWindow:
         c.create_text(cx, hgt - 64 * k, text=content["footer"], font=font(28), fill=COVER["foot"])
 
     def show(self, state: str, ends_at: dt.datetime | None, total_seconds: float) -> None:
-        if not self.visible:
-            x, y, w, hgt = virtual_screen(self.window.root)
-            self.size = (w, hgt)
+        # 毎回 (0.5 秒ごと) 全部のモニターの範囲を測り直す。借り手が Virtual Desktop でつながると、
+        # VD の仮想モニター (Virtual Desktop Monitor) が増えることがあり、最初の大きさのままだと
+        # 増えたモニターにデスクトップが見えてしまう (2026-12-08 のテストで見えていた)
+        rect = virtual_screen(self.window.root)
+        if rect != self.rect:
+            x, y, w, hgt = rect
+            self.rect, self.size = rect, (w, hgt)
             self.top.geometry(f"{w}x{hgt}{x:+d}{y:+d}")
+        if not self.visible:
             self.top.deiconify()
             self._no_activate()
             self.visible = True

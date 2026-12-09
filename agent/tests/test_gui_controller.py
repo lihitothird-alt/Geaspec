@@ -32,6 +32,10 @@ class ControllerTest(unittest.TestCase):
     def controller(self):
         return g.AgentController(config_path=self.config, home=self.root / "home")
 
+    def test_gui_does_not_stack_a_second_cover(self):
+        # 画面のあるアプリでは CoverWindow が覆うので、host_agent の覆いは出さない (2 枚が手前を取り合わない)
+        self.assertFalse(self.controller().cfg.cover_screen)
+
     def test_first_run_needs_setup_and_cannot_start(self):
         c = self.controller()
         self.assertTrue(c.needs_setup())
@@ -325,6 +329,22 @@ class CoverTest(unittest.TestCase):
         self.assertTrue(g.should_cover("cleaning"))
         for state in ("idle", "stopped", "unreachable", "auth_error"):
             self.assertFalse(g.should_cover(state), state)
+
+    def test_cover_refits_when_a_monitor_is_added(self):
+        """VD がつながって仮想モニターが増えたら、幕をその大きさに広げ直す。"""
+        cover = g.CoverWindow.__new__(g.CoverWindow)
+        cover.window = mock.Mock()
+        cover.top = mock.Mock()
+        cover.visible, cover.styled, cover.size, cover.rect, cover.dots = False, True, (0, 0), None, 0
+        cover._draw = mock.Mock()
+        screens = [(0, 0, 2560, 1600), (0, 0, 2560, 1600), (-1920, 0, 4480, 1600)]
+        with mock.patch.object(g, "virtual_screen", side_effect=screens):
+            for _ in screens:
+                cover.show("session", None, 3600)
+        geometries = [c.args[0] for c in cover.top.geometry.call_args_list]
+        self.assertEqual(geometries, ["2560x1600+0+0", "4480x1600-1920+0"])
+        self.assertEqual(cover.size, (4480, 1600))
+        cover.top.deiconify.assert_called_once()
 
 
 class LendingWarningTest(unittest.TestCase):

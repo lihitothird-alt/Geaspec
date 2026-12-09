@@ -54,6 +54,8 @@ from typing import Callable, Iterable, Protocol
 
 import psutil
 
+from cover_screen import COVER_TEXT, CoverScreen
+
 if sys.platform == "win32":
     import winreg
 else:  # テスト・dry-run 用に Windows 以外でも import できるようにする
@@ -140,6 +142,10 @@ FOLDERID_PICTURES = "{33E28130-4E1E-4676-835A-98395C3BC3BB}"
 
 # 残り時間をアナウンスするタイミング (秒)
 ANNOUNCE_AT = (30 * 60, 10 * 60, 5 * 60, 60)
+# 終わりの片づけの間、覆いの画面の真ん中に出す文字
+COVER_TEXT_CLEANUP = "Geaspec：貸し出しを終えています…"
+# VRChat が VR で動いている間 (借り手が VD でデスクトップに切り替えたときに見える)
+COVER_TEXT_LENDING = "Geaspec：貸し出し中です（VRChat はヘッドセットに表示されています）"
 
 
 @dataclass
@@ -152,6 +158,8 @@ class AgentConfig:
     borrower_meta_username: str | None = None
     # 利用中は、この PC のキーボードとマウスを止める (VR の操作には影響しない)
     block_input: bool = True
+    # 貸し出しの準備から VRChat が VR で立ち上がるまで (と片づけの間)、デスクトップを黒い覆いで隠す
+    cover_screen: bool = True
     launch_delay_sec: float = 2.0
     # 貸し出しの前に起動しておくもの (実行ファイルのパス)。内蔵 GPU だけの PC では
     # ALVR Dashboard を先に起動しないと、SteamVR が GPU を認識しない
@@ -1009,6 +1017,39 @@ def is_admin_account() -> bool | None:
     return "S-1-5-32-544" in out if out else None
 
 
+# 貸し手が PC の前で、貸し出しを非常停止するキーの組み合わせ (本物のキーボードで押したときだけ効く)
+EMERGENCY_KEYS_LABEL = "Ctrl + Alt + Shift + F12"
+VK_SHIFT_KEYS = (0x10, 0xA0, 0xA1)
+VK_CONTROL_KEYS = (0x11, 0xA2, 0xA3)
+VK_ALT_KEYS = (0x12, 0xA4, 0xA5)
+VK_F12 = 0x7B
+
+
+class EmergencyCombo:
+    """非常停止のキーの組み合わせ (Ctrl + Alt + Shift + F12) を見分ける。
+
+    Virtual Desktop などがソフトで送ったキー (injected) は数えない。借り手がコントローラーで
+    同じキーを送っても止まらず、PC の前の貸し手の本物のキーボードだけで止められる。
+    フックでキーを捨てると Windows のキーの状態が変わらないので、押されているキーは自分で覚える。
+    """
+
+    def __init__(self) -> None:
+        self.down: set[int] = set()
+
+    def feed(self, vk: int, pressed: bool, injected: bool) -> bool:
+        """キーの上げ下げを 1 つ渡す。組み合わせがそろって F12 が押された瞬間だけ True。"""
+        if injected:
+            return False
+        if not pressed:
+            self.down.discard(vk)
+            return False
+        repeat = vk in self.down
+        self.down.add(vk)
+        if vk != VK_F12 or repeat:
+            return False
+        return all(self.down & set(group) for group in (VK_SHIFT_KEYS, VK_CONTROL_KEYS, VK_ALT_KEYS))
+
+
 class InputBlocker:
     """利用中は、この PC のキーボードとマウスの操作を受け付けない。
 
@@ -1016,15 +1057,33 @@ class InputBlocker:
     借り手が Virtual Desktop でパソコンの画面を開いて操作しようとしても届かない。VR のコントローラーは
     SteamVR を通るので、遊ぶのには影響しない。Ctrl+Alt+Del だけは Windows の決まりで止められない
     (貸し手が PC の前でどうしても止めたいときは、そこからサインアウトできる)。
+    Win キー・Alt+Tab・Ctrl+Esc・タスクバーのクリックも、ここで捨てるので効かない。
+
+    非常停止: 貸し手が本物のキーボードで Ctrl + Alt + Shift + F12 を押すと on_emergency を呼ぶ
+    (貸し出しを止めて片づけ、覆いの画面を消し、キーボードとマウスを戻す)。
     """
 
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x0012
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
+    LLKHF_INJECTED = 0x10
 
     def __init__(self) -> None:
         self.thread: threading.Thread | None = None
         self.thread_id = 0
         self.ready = threading.Event()
         self.active = False
+        self.combo = EmergencyCombo()
+        # 非常停止のキーが押されたときに呼ぶ (フックの外の別スレッドで呼ぶ)
+        self.on_emergency: Callable[[], None] | None = None
+
+    def handle_key(self, message: int, vk: int, flags: int) -> None:
+        """キーボードのフックから呼ぶ。非常停止の組み合わせなら on_emergency を別スレッドで呼ぶ。"""
+        pressed = message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
+        if message not in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN, self.WM_KEYUP, self.WM_SYSKEYUP):
+            return
+        if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_INJECTED)) and self.on_emergency:
+            log.warning("貸し手が非常停止のキー (%s) を押しました", EMERGENCY_KEYS_LABEL)
+            threading.Thread(target=self.on_emergency, name="geaspec-emergency", daemon=True).start()
 
     def start(self) -> bool:
         """止め始める。止められたら True (Windows 以外や失敗したときは False)。"""
@@ -1058,14 +1117,30 @@ class InputBlocker:
         user32.SetWindowsHookExW.restype = wintypes.HHOOK
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
         def swallow(code, wparam, lparam):
             if code >= 0:
                 return 1  # この入力は捨てる
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
+        def swallow_key(code, wparam, lparam):
+            if code >= 0:
+                try:
+                    info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    self.handle_key(int(wparam), int(info.vkCode), int(info.flags))
+                except Exception:  # noqa: BLE001 - 見分けられなくても入力は捨てる
+                    pass
+                return 1
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
         proc = hook_proc(swallow)  # 参照を持っておく (消えるとフックが落ちる)
+        key_proc = hook_proc(swallow_key)
         module = kernel32.GetModuleHandleW(None)
-        hooks = [user32.SetWindowsHookExW(kind, proc, module, 0) for kind in (self.WH_KEYBOARD_LL, self.WH_MOUSE_LL)]
+        hooks = [user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, key_proc, module, 0),
+                 user32.SetWindowsHookExW(self.WH_MOUSE_LL, proc, module, 0)]
         self.thread_id = kernel32.GetCurrentThreadId()
         self.active = all(hooks)
         if not self.active:
@@ -1085,7 +1160,7 @@ class InputBlocker:
             if self.active:
                 log.info("キーボードとマウスを元に戻しました")
             self.active = False
-            del proc
+            del proc, key_proc
 
 
 def vrchat_log_names(log_dir: Path | None) -> set[str]:
@@ -1252,7 +1327,12 @@ class HostAgent:
         self.input_blocker = InputBlocker()
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
+        # 借り手に貸し手のデスクトップが見えないようにする覆い (Windows の本番だけ、本物の画面を出す)
+        self.cover = CoverScreen(enabled=cfg.cover_screen and self._guards_steam())
+        self.input_blocker.on_emergency = self.emergency_stop
         self._closed_games: set[str] = set()
+        # 貸し手が非常停止のキーを押した
+        self.emergency = False
         # 起動の問題 (「VR モードで VRChat を起動できませんでした」など) を予約サイトに知らせる。
         # 空文字で呼ぶと「直った」の意味。サーバーモードのときだけ設定される
         self.on_problem: Callable[[str], None] | None = None
@@ -1291,6 +1371,8 @@ class HostAgent:
 
     def prepare_session(self) -> None:
         log.info("=== 前処理を開始します ===")
+        # VD Streamer を起動する前から覆っておく (借り手が接続した直後に見えるのは覆いだけ)
+        self.cover.show("貸し出しの準備", COVER_TEXT)
         previous = self._read_state()
         if previous.get("status") == "running":
             log.warning(
@@ -1324,6 +1406,13 @@ class HostAgent:
                 raise AgentError(problems[0] + "。安全のため、貸し出しを始めませんでした")
             # PC のスピーカーとマイクを消音し、VRChat 以外のアプリの音を止める
             self.warnings += self.audio_guard.apply()
+        # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
+        self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
+        # パソコンの画面を開いても、キーボードとマウスで操作できないようにする (覆いの画面も閉じられない)。
+        # 借り手がつなげるようになる (VD Streamer の起動) より前に止めておく
+        if self.cfg.block_input and not self.cfg.dry_run and not self.input_blocker.start() and sys.platform == "win32":
+            self.warnings.append("キーボードとマウスを止められませんでした")
+        self.cover.show("VD Streamer の起動の前", COVER_TEXT)
         label = STREAMERS[self.cfg.streamer]["label"]
         exe = self.cfg.streamer_path
         if self.cfg.dry_run:
@@ -1342,11 +1431,6 @@ class HostAgent:
         # VRChat は、借り手の Quest がつながってから起動する (待機の中で見張る)。
         # つながる前に起動すると SteamVR のエラーで VR にならない (2026-12-07 の真っ暗の原因)
         log.info("借り手の Quest がつながるのを待っています (つながったら VR モードで VRChat を起動します)")
-        # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
-        self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
-        # パソコンの画面を開いても、キーボードとマウスで操作できないようにする
-        if self.cfg.block_input and not self.cfg.dry_run and not self.input_blocker.start() and sys.platform == "win32":
-            self.warnings.append("キーボードとマウスを止められませんでした")
 
         self.started_at = dt.datetime.now()
         self._write_state("running")
@@ -1559,6 +1643,17 @@ class HostAgent:
                 if self.cfg.streamer_watch:
                     self._watch_streamer(streamer_state)
                 self._check_vrchat()
+            # 覆いは貸し出し中ずっと出し、真ん中の文字だけ変える (閉じられたら 1 秒のうちに「準備しています」)
+            self._update_cover()
+
+    def _update_cover(self) -> None:
+        """覆いの画面は貸し出し中ずっと出す (VD のメニューで「デスクトップ」に切り替えても、見えるのは覆いだけ)。
+
+        VRChat が VR で動いている (ログで確かめた) 間は「貸し出し中」、それ以外は「準備しています」と出す。
+        VR の表示はヘッドセットに出るので、覆いは VRChat の VR を邪魔しない。
+        """
+        vr_up = self._vr["ok"] and is_process_running(VRCHAT_PROCESSES[:1])
+        self.cover.show("貸し出し中", COVER_TEXT_LENDING if vr_up else COVER_TEXT)
 
     def _check_vrchat(self) -> None:
         """VRChat を見張る (待機の中で数秒ごと)。
@@ -1592,6 +1687,7 @@ class HostAgent:
             if result == "ok":
                 st["ok"], st["retries"] = True, 0
                 log.info("VRChat が VR で起動しました (VRChat のログ: %s)", VRCHAT_VR_OK)
+                self.cover.show("VRChat が VR で立ち上がりました", COVER_TEXT_LENDING)
                 if self._problem_is_launch:
                     self._report_problem("")
             elif result == "fail":
@@ -1645,6 +1741,7 @@ class HostAgent:
 
     def _restart_vrchat(self, reason: str) -> None:
         log.warning("%s", reason)
+        self.cover.show("VRChat を起動し直します", COVER_TEXT)
         kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
         self._vr.update(seen=False, ok=False, gone_at=None, waiting_logged=False,
                         next_try=time.monotonic() + 30)
@@ -1707,28 +1804,40 @@ class HostAgent:
             if self._cleaned_up:
                 return
             log.info("=== 終了処理を開始します ===")
-            self.input_blocker.stop()
-            self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
-            self._terminate_all()
-            # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
-            if self._guards_steam():
-                self.warnings += self.steamvr_lock.restore()
-                self.warnings += self.audio_guard.restore()
-            if self.before_wipe:
-                try:
-                    self.before_wipe()
-                except Exception as exc:  # noqa: BLE001 - 送信に失敗しても削除は必ず行う
-                    log.exception("削除前の処理に失敗")
-                    self.warnings.append(f"削除前の処理に失敗: {exc}")
-            self._wipe_all()
-            self.ended_at = dt.datetime.now()
-            self._write_state("completed" if not self.errors else "completed_with_errors")
-            self._save_report()
-            self._cleaned_up = True
-            if self.errors:
-                log.error("=== 終了処理が完了しました (エラー %d 件) ===", len(self.errors))
-            else:
-                log.info("=== 終了処理が完了しました。クリーンな状態です ===")
+            # VRChat を閉じる前に覆う (片づけが終わるまで、借り手にデスクトップを見せない)
+            self.cover.show("終わりの片づけ", COVER_TEXT_CLEANUP)
+            try:
+                self._cleanup_steps()
+            finally:
+                # 片づけの途中で失敗しても、キーボードとマウスは戻し、覆いは必ず消す
+                self.input_blocker.stop()
+                self.cover.close()
+
+    def _cleanup_steps(self) -> None:
+        """終了処理の中身 (cleanup_session から 1 回だけ呼ぶ)。"""
+        # VD Streamer を閉じてから、キーボードとマウスを戻す (借り手がつながっている間は止めたまま)
+        self._terminate_all()
+        self.input_blocker.stop()
+        self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
+        # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
+        if self._guards_steam():
+            self.warnings += self.steamvr_lock.restore()
+            self.warnings += self.audio_guard.restore()
+        if self.before_wipe:
+            try:
+                self.before_wipe()
+            except Exception as exc:  # noqa: BLE001 - 送信に失敗しても削除は必ず行う
+                log.exception("削除前の処理に失敗")
+                self.warnings.append(f"削除前の処理に失敗: {exc}")
+        self._wipe_all()
+        self.ended_at = dt.datetime.now()
+        self._write_state("completed" if not self.errors else "completed_with_errors")
+        self._save_report()
+        self._cleaned_up = True
+        if self.errors:
+            log.error("=== 終了処理が完了しました (エラー %d 件) ===", len(self.errors))
+        else:
+            log.info("=== 終了処理が完了しました。クリーンな状態です ===")
 
     def _authorize_borrower(self) -> None:
         """借り手の Meta ユーザー名だけが接続できるようにする。
@@ -1747,6 +1856,17 @@ class HostAgent:
     def request_stop(self, reason: str) -> None:
         self.end_reason = reason
         self.stop_event.set()
+
+    def emergency_stop(self) -> None:
+        """貸し手の非常停止 (Ctrl + Alt + Shift + F12)。貸し出しを止めて片づける (覆いも消える)。
+
+        サーバーモードでは、予約の受付もやめる (同じ予約をすぐ再開しない)。貸し手アプリを起動し直すと待機に戻る。
+        """
+        self.emergency = True
+        msg = f"貸し手が非常停止しました（{EMERGENCY_KEYS_LABEL}）"
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+        self.request_stop("lender_emergency_stop")
 
     # --- 内部処理 --------------------------------------------------------
 
@@ -2292,6 +2412,10 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         done.set()
     client.finished(booking_id, agent.build_report())
     STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
+    if agent.emergency:
+        # 非常停止のあとは、同じ予約をすぐ始め直さないよう、受付をやめる (貸し手アプリで始め直す)
+        log.warning("非常停止したので、予約の受付をやめます")
+        return True
     return interrupted
 
 
@@ -2437,7 +2561,7 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
                 update_next_booking(None)
             if job and job.get("action") in ("start", "cleanup"):
                 if run_server_job(job, cfg, client, home):
-                    log.info("Ctrl+C によりサーバーモードを終了します")
+                    log.info("Ctrl+C または非常停止により、サーバーモードを終了します")
                     return 0
                 continue  # 終わったらすぐ次を確認する
             stop.wait(poll_interval)

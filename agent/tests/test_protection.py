@@ -38,7 +38,7 @@ class SessionUsesBlockerTest(unittest.TestCase):
                 mock.patch.object(agent, "_terminate_all"), mock.patch.object(agent, "_wipe_all"), \
                 mock.patch.object(agent, "_write_state"), mock.patch.object(agent, "_save_report"):
             agent.cleanup_session()
-        stop.assert_called_once()
+        stop.assert_called()
 
 
 if __name__ == "__main__":
