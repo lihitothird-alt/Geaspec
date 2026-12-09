@@ -83,7 +83,7 @@ jobs:
           Invoke-WebRequest "https://www.python.org/ftp/python/$env:EMBED_PYTHON/python-$env:EMBED_PYTHON-embed-amd64.zip" -OutFile $zip
           Expand-Archive $zip "$out\python"
           python -m pip install psutil openvr pillow pystray six pycaw==20240210 comtypes --only-binary=:all: --python-version 3.12 --platform win_amd64 --target "$out\lib"
-          Copy-Item host_agent.py, geaspec_gui.py, vr_timer.py, tray.py, cover_screen.py $out
+          Copy-Item host_agent.py, geaspec_gui.py, vr_timer.py, tray.py, cover_screen.py, lending_lockdown.py $out
           # 予約サイトのアドレスが決まっていれば組み込む (貸し手はログインするだけでよくなる)
           if (Test-Path server_url.txt) { Copy-Item server_url.txt $out; Write-Host "予約サイト: $(Get-Content server_url.txt)" }
           Copy-Item packaging\GeaspecAgent.cmd $out
@@ -126,6 +126,9 @@ jobs:
           # デスクトップを覆う画面の部品 (同梱されていて読み込めること)
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import cover_screen; c = cover_screen.CoverScreen(enabled=False); c.show(); c.close(); print('cover ok')"
           if ($LASTEXITCODE -ne 0) { throw "cover screen import failed" }
+          # explorer 停止・回復とショートカット遮断の部品 (同梱されていて読み込めること)
+          & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import lending_lockdown; assert lending_lockdown.is_shell_escape_key(0x5B); print('lockdown ok')"
+          if ($LASTEXITCODE -ne 0) { throw "lending_lockdown import failed" }
           # 貸し出し中に PC の音を止める部品 (pycaw) が、同梱した Python で動くか確かめる
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import comtypes, pycaw.pycaw, pycaw.constants, host_agent; print('audio parts ok')"
           if ($LASTEXITCODE -ne 0) { throw "audio guard import failed" }

@@ -1662,7 +1662,8 @@ class HomeView:
 
     MARKS = {"ok": ("✓", "ok"), "ng": ("!", "bad"), "wait": ("…", "muted")}
     GUARDS = (
-        "キーボードとマウスの操作を止めます（VR の操作はそのまま使えます）",
+        "キーボードとマウスの操作（Win キー・Alt+Tab・Ctrl+Esc を含む）を止めます（VR の操作はそのまま使えます）",
+        "貸し出し中はタスクバーとスタートメニュー（explorer.exe）を止め、終わったら自動で戻します",
         "画面を幕でかくして、パソコンの中を見せません",
         "終わったら VRChat から自動でログアウトして、借りた人のデータを消します",
         "借りる人は、標準ユーザーの外（あなたのファイル）には入れません",
@@ -2312,6 +2313,8 @@ def main() -> int:
             pass
     controller = AgentController()
     h.setup_logging(controller.home, dry_run=False)
+    for problem in h.recover_lockdown(controller.home):
+        h.log.warning("起動時のデスクトップ回復で問題: %s", problem)
     register_url_protocol()
     log_queue: "queue.Queue[str]" = queue.Queue()
     h.log.addHandler(QueueLogHandler(log_queue))

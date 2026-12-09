@@ -39,6 +39,11 @@ WM_MOUSEACTIVATE = 0x0021
 WM_DISPLAYCHANGE = 0x007E
 WM_SYSCOMMAND = 0x0112
 WM_TIMER = 0x0113
+# Virtual Desktop の "Use touch input" 経由で届くタッチ／ポインター入力を覆いで吸い取る
+WM_TOUCH = 0x0240
+WM_POINTERUPDATE = 0x0245
+WM_POINTERDOWN = 0x0246
+WM_POINTERUP = 0x0247
 WM_APP = 0x8000
 MSG_SHOW, MSG_HIDE, MSG_QUIT = WM_APP + 1, WM_APP + 2, WM_APP + 3
 SC_CLOSE = 0xF060
@@ -269,6 +274,8 @@ class CoverScreen:
                 return 1  # サインアウト・シャットダウンは止めない (貸し手の非常時の止め方)
             if msg == WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE
+            if msg in (WM_TOUCH, WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP):
+                return 0
             if msg == WM_SETCURSOR:
                 user32.SetCursor(None)  # マウスのカーソルも隠す
                 return 1

@@ -55,6 +55,15 @@ from typing import Callable, Iterable, Protocol
 import psutil
 
 from cover_screen import COVER_TEXT, CoverScreen
+from lending_lockdown import (
+    ALT_VKS,
+    CTRL_VKS,
+    SHIFT_VKS,
+    WIN_VKS,
+    ExplorerLock,
+    is_shell_escape_key,
+    run_parent_watcher,
+)
 
 if sys.platform == "win32":
     import winreg
@@ -204,6 +213,8 @@ class AgentConfig:
     vd_ready: bool = False
     # 利用中は、この PC のキーボードとマウスを止める (VR の操作には影響しない)
     block_input: bool = True
+    # 貸し出しの準備から片づけまで、explorer.exe (タスクバー・スタートメニュー) を止めて終わったら戻す
+    lock_explorer: bool = True
     # 貸し出しの準備から VRChat が VR で立ち上がるまで (と片づけの間)、デスクトップを黒い覆いで隠す
     cover_screen: bool = True
     launch_delay_sec: float = 2.0
@@ -1283,10 +1294,14 @@ class InputBlocker:
     借り手が Virtual Desktop でパソコンの画面を開いて操作しようとしても届かない。VR のコントローラーは
     SteamVR を通るので、遊ぶのには影響しない。Ctrl+Alt+Del だけは Windows の決まりで止められない
     (貸し手が PC の前でどうしても止めたいときは、そこからサインアウトできる)。
-    Win キー・Alt+Tab・Ctrl+Esc・タスクバーのクリックも、ここで捨てるので効かない。
+    Win キー・Win+*・Alt+Tab・Alt+Esc・Alt+F4・Alt+Space・Ctrl+Esc・Ctrl+Shift+Esc も、
+    VD が SendInput で送ったもの (LLKHF_INJECTED) を含めてここで捨てる。
+
+    block_all=True (既定): キーボードとマウスの全入力を捨てる。
+    block_all=False: 上記のシェル脱出ショートカットだけを捨てる。
 
     非常停止: 貸し手が本物のキーボードで Ctrl + Alt + Shift + F12 を押すと on_emergency を呼ぶ
-    (貸し出しを止めて片づけ、覆いの画面を消し、キーボードとマウスを戻す)。
+    (貸し出しを止めて片づけ、explorer.exe・覆いの画面・キーボードとマウスを必ず戻す)。
     """
 
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x0012
@@ -1295,25 +1310,64 @@ class InputBlocker:
     # ソフトで送られたキー (LLKHF_INJECTED と LLKHF_LOWER_IL_INJECTED)。非常停止には数えない
     LLKHF_SOFTWARE = 0x12
 
-    def __init__(self) -> None:
+    def __init__(self, block_all: bool = True) -> None:
+        self.block_all = block_all
         self.thread: threading.Thread | None = None
         self.thread_id = 0
         self.ready = threading.Event()
         self.active = False
         self.combo = EmergencyCombo()
+        # 物理・注入 (VD) の両方の修飾キー状態を追う (Alt+Tab / Ctrl+Esc / Win+* の判定用)
+        self._down_keys: set[int] = set()
         # 止める指示 (立っている間、フックは入力を捨てずに素通しにする)
         self._stopping = threading.Event()
         # 非常停止のキーが押されたときに呼ぶ (フックの外の別スレッドで呼ぶ)
         self.on_emergency: Callable[[], None] | None = None
 
-    def handle_key(self, message: int, vk: int, flags: int) -> None:
-        """キーボードのフックから呼ぶ。非常停止の組み合わせなら on_emergency を別スレッドで呼ぶ。"""
-        pressed = message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
-        if message not in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN, self.WM_KEYUP, self.WM_SYSKEYUP):
-            return
+    def handle_key(self, message: int, vk: int, flags: int) -> bool:
+        """キーボードのフックから呼ぶ。遮断すべきキーなら True を返す。
+
+        非常停止の組み合わせ (本物のキーボードの Ctrl+Alt+Shift+F12) なら on_emergency を別スレッドで呼ぶ。
+        フック内で I/O (ログ出力など) をすると LowLevelHooksTimeout で Windows にフックを外されるため、
+        ログ出力も含めて別スレッドへ逃がす。
+        """
+        if message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
+            pressed = True
+            self._down_keys.add(vk)
+        elif message in (self.WM_KEYUP, self.WM_SYSKEYUP):
+            pressed = False
+            self._down_keys.discard(vk)
+        else:
+            return self.block_all
         if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_SOFTWARE)) and self.on_emergency:
-            log.warning("貸し手が非常停止のキー (%s) を押しました", EMERGENCY_KEYS_LABEL)
-            threading.Thread(target=self.on_emergency, name="geaspec-emergency", daemon=True).start()
+            callback = self.on_emergency
+
+            def _trigger() -> None:
+                log.warning("貸し手が非常停止のキー (%s) を押しました", EMERGENCY_KEYS_LABEL)
+                callback()
+
+            threading.Thread(target=_trigger, name="geaspec-emergency", daemon=True).start()
+            return True
+        if self.block_all:
+            return True
+        return is_shell_escape_key(
+            vk,
+            flags,
+            ctrl_down=bool(self._down_keys & CTRL_VKS),
+            alt_down=bool(self._down_keys & ALT_VKS),
+            shift_down=bool(self._down_keys & SHIFT_VKS),
+            win_down=bool(self._down_keys & WIN_VKS),
+        )
+
+    def is_healthy(self) -> bool:
+        """フックのスレッドが正常に動いていて遮断中か。"""
+        return bool(self.active and self.thread is not None and self.thread.is_alive() and not self._stopping.is_set())
+
+    def ensure_running(self) -> bool:
+        """利用中にフックスレッドが落ちていれば張り直す。"""
+        if self.is_healthy():
+            return True
+        return self.start()
 
     def start(self) -> bool:
         """止め始める。止められたら True (Windows 以外や失敗したときは False)。"""
@@ -1321,6 +1375,8 @@ class InputBlocker:
             return False
         if self.thread is not None and self.thread.is_alive():
             return self.active
+        self._down_keys.clear()
+        self.combo.down.clear()
         self._stopping.clear()
         self.ready.clear()
         self.thread = threading.Thread(target=self._run, name="geaspec-input-block", daemon=True)
@@ -1335,6 +1391,8 @@ class InputBlocker:
         2. フックのスレッドに WM_QUIT を送る (届かなくても、スレッドは 0.2 秒ごとに _stopping を見て終わる)
         """
         self._stopping.set()
+        self._down_keys.clear()
+        self.combo.down.clear()
         thread = self.thread
         if thread is None:
             return
@@ -1384,9 +1442,10 @@ class InputBlocker:
                         ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
         stopping = self._stopping
+        block_all = self.block_all
 
         def swallow(code, wparam, lparam):
-            if code >= 0 and not stopping.is_set():
+            if code >= 0 and not stopping.is_set() and block_all:
                 return 1  # この入力は捨てる
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
@@ -1394,10 +1453,10 @@ class InputBlocker:
             if code >= 0 and not stopping.is_set():
                 try:
                     info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    self.handle_key(int(wparam), int(info.vkCode), int(info.flags))
-                except Exception:  # noqa: BLE001 - 見分けられなくても入力は捨てる
-                    pass
-                return 1
+                    if self.handle_key(int(wparam), int(info.vkCode), int(info.flags)):
+                        return 1
+                except Exception:  # noqa: BLE001 - 見分けられなくても安全側で入力は捨てる
+                    return 1
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
         proc = hook_proc(swallow)  # 参照を持っておく (消えるとフックが落ちる)
@@ -1412,15 +1471,21 @@ class InputBlocker:
             if stopping.is_set():
                 return  # 張る前に止める指示が来ていたら、張らない
             module = kernel32.GetModuleHandleW(None)
-            for kind, p in ((self.WH_KEYBOARD_LL, key_proc), (self.WH_MOUSE_LL, proc)):
+            targets = ((self.WH_KEYBOARD_LL, key_proc), (self.WH_MOUSE_LL, proc)) if block_all else (
+                (self.WH_KEYBOARD_LL, key_proc),
+            )
+            for kind, p in targets:
                 hook = user32.SetWindowsHookExW(kind, p, module, 0)
                 if hook:
                     hooks.append(hook)
-            self.active = len(hooks) == 2 and not stopping.is_set()
+            self.active = len(hooks) == len(targets) and not stopping.is_set()
             if not self.active:
                 log.warning("キーボードとマウスを止められませんでした")
                 return
-            log.info("利用中は、この PC のキーボードとマウスを止めます")
+            if block_all:
+                log.info("利用中は、この PC のキーボードとマウスを止めます")
+            else:
+                log.info("利用中は、Win キー・Alt+Tab・Ctrl+Esc などのショートカットを止めます")
             # WM_QUIT が届かなくても、0.2 秒ごとに目を覚まして _stopping を見る
             timer = user32.SetTimer(None, 0, 200, None)
             self.ready.set()
@@ -1639,7 +1704,12 @@ def launch_path_error(value: str, check_exists: bool = True) -> str | None:
 
 
 def _open_target(target: str) -> None:
-    """steam:// の URL はそのまま開き、それ以外は実行ファイルとして起動する。"""
+    """steam:// の URL は explorer.exe が止まっていても開けるよう steam.exe へ直接渡し、それ以外は起動する。"""
+    if target.lower().startswith("steam://"):
+        root = steam_root()
+        if root is not None and (root / "steam.exe").is_file():
+            subprocess.Popen([str(root / "steam.exe"), target], cwd=str(root))
+            return
     if "://" in target:
         os.startfile(target)  # type: ignore[attr-defined]
     else:
@@ -1679,7 +1749,9 @@ class HostAgent:
         self._cleaned_up = False
         # 終了処理で、VRChat を閉じた後・削除する前に呼ぶ (スクリーンショットの送信用)
         self.before_wipe: Callable[[], None] | None = None
-        self.input_blocker = InputBlocker()
+        self.input_blocker = InputBlocker(block_all=cfg.block_input)
+        self._input_started = False
+        self.explorer_lock = ExplorerLock(self.home)
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
         # 借り手に貸し手のデスクトップが見えないようにする覆い (Windows の本番だけ、本物の画面を出す)
@@ -1738,6 +1810,9 @@ class HostAgent:
         log.info("=== 前処理を開始します ===")
         # VD Streamer を起動する前から覆っておく (借り手が接続した直後に見えるのは覆いだけ)
         self.cover.show("貸し出しの準備", COVER_TEXT)
+        # 準備の段階から explorer.exe (タスクバー・スタートメニュー) を止めておき、片づけ終了後に必ず戻す
+        if self._guards_explorer():
+            self.warnings += self.explorer_lock.apply(self.session_id)
         previous = self._read_state()
         if previous.get("status") == "running":
             log.warning(
@@ -1779,10 +1854,16 @@ class HostAgent:
                 self.warnings.append(msg)
         # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
         self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
+        # 準備を飛ばして start_session が直接呼ばれた場合も explorer.exe を確実に止めておく
+        if self._guards_explorer() and not self.explorer_lock.is_locked():
+            self.warnings += self.explorer_lock.apply(self.session_id)
         # パソコンの画面を開いても、キーボードとマウスで操作できないようにする (覆いの画面も閉じられない)。
         # 借り手がつなげるようになる (VD Streamer の起動) より前に止めておく
-        if self.cfg.block_input and not self.cfg.dry_run and not self.input_blocker.start() and sys.platform == "win32":
-            self.warnings.append("キーボードとマウスを止められませんでした")
+        if not self.cfg.dry_run and sys.platform == "win32" and (self.cfg.block_input or self._guards_steam()):
+            self.input_blocker.block_all = bool(self.cfg.block_input)
+            self._input_started = True
+            if not self.input_blocker.start():
+                self.warnings.append("キーボードとマウスを止められませんでした")
         self.cover.show("VD Streamer の起動の前", COVER_TEXT)
         label = STREAMERS[self.cfg.streamer]["label"]
         exe = self.cfg.streamer_path
@@ -1797,7 +1878,8 @@ class HostAgent:
             except OSError as exc:
                 raise AgentError(f"{label} の起動に失敗: {exc}") from exc
 
-        time.sleep(self.cfg.launch_delay_sec)
+        if self.cfg.launch_delay_sec > 0 and self.stop_event.wait(self.cfg.launch_delay_sec):
+            return
 
         # VRChat は、借り手の Quest がつながってから起動する (待機の中で見張る)。
         # つながる前に起動すると SteamVR のエラーで VR にならない (2026-12-07 の真っ暗の原因)
@@ -2008,6 +2090,10 @@ class HostAgent:
             # VRChat が閉じられたら、少し待ってからもう一度起動する (借り手は VRChat の中だけで過ごす)
             if not self.cfg.dry_run and now - last_vrchat_check >= self.cfg.vrchat_check_sec:
                 last_vrchat_check = now
+                if self._guards_explorer():
+                    self.explorer_lock.ensure_stopped()
+                if self._input_started and not self.stop_event.is_set():
+                    self.input_blocker.ensure_running()
                 if self._guards_steam():
                     self._close_other_games()
                     for problem in self.audio_guard.apply():
@@ -2261,6 +2347,10 @@ class HostAgent:
         """Steam を守る処理 (メニューを止める・ほかのゲームを閉じる) をするか。Windows の本番だけ。"""
         return sys.platform == "win32" and not self.cfg.dry_run
 
+    def _guards_explorer(self) -> bool:
+        """貸し出し中に explorer.exe (タスクバー・スタートメニュー) を止めるか。Windows の本番だけ。"""
+        return self.cfg.lock_explorer and self._guards_steam()
+
     def _recover_vd_steamvr_driver(self) -> None:
         """Virtual Desktop の利用時、SteamVR のセーフモード等で無効化されたドライバを有効に戻す。"""
         if not self._guards_steam() or self.cfg.streamer != "vd":
@@ -2308,9 +2398,11 @@ class HostAgent:
             try:
                 self._cleanup_steps()
             finally:
-                # 片づけの途中で失敗しても、キーボードとマウスとタスクマネージャーは戻し、覆いは必ず消す
+                # 片づけの途中で失敗しても、キーボードとマウス・タスクマネージャー・explorer.exe は戻し、覆いは必ず消す
+                self._input_started = False
                 for step in (self.input_blocker.stop,
                              lambda: set_task_manager_locked(False, self.cfg.dry_run),
+                             self.explorer_lock.restore,
                              self.cover.close):
                     try:
                         step()
@@ -2319,10 +2411,13 @@ class HostAgent:
 
     def _cleanup_steps(self) -> None:
         """終了処理の中身 (cleanup_session から 1 回だけ呼ぶ)。"""
-        # VD Streamer を閉じてから、キーボードとマウスを戻す (借り手がつながっている間は止めたまま)
+        # VD Streamer を閉じてから、キーボードとマウス・explorer.exe を戻す (借り手がつながっている間は止めたまま)
         self._terminate_all()
+        self._input_started = False
         self.input_blocker.stop()
         self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
+        if self._guards_explorer() or self.explorer_lock.is_locked():
+            self.warnings += self.explorer_lock.restore()
         # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
         if self._guards_steam():
             self.warnings += self.steamvr_lock.restore()
@@ -2389,21 +2484,23 @@ class HostAgent:
         VirtualDesktop.Service (Windows のサービス) は止めない。
         """
         self.errors += kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
-        self._close_steamvr()
+        graceful_sec = min(self.cfg.graceful_close_sec, 5.0) if self.emergency else self.cfg.graceful_close_sec
+        self._close_steamvr(graceful_sec=graceful_sec)
         streamer = STREAMERS[self.cfg.streamer]
-        errors, forced = close_processes(streamer["processes"], self.cfg.graceful_close_sec, self.cfg.dry_run,
+        errors, forced = close_processes(streamer["processes"], graceful_sec, self.cfg.dry_run,
                                          kill_timeout=self.cfg.kill_timeout_sec)
         self.errors += errors
         if forced:
             self.warnings.append(f"{streamer['label']} が自分で終わらなかったので、力ずくで終了しました")
 
-    def _close_steamvr(self) -> None:
+    def _close_steamvr(self, graceful_sec: float | None = None) -> None:
         """SteamVR を正規の方法で閉じる (vrmonitor に合図 → vrserver・vrcompositor が自分で終わるのを待つ)。
 
         力ずくで終わらせたときは、次に SteamVR が立ち上がるときにセーフモードで VD のドライバが止められることがあるので、
         記録に残す (次の準備・VRChat の起動の前に recover_vd_steamvr_driver で必ず戻す)。
         """
-        errors, forced = close_processes(STEAMVR_PROCESSES, self.cfg.graceful_close_sec, self.cfg.dry_run,
+        timeout = self.cfg.graceful_close_sec if graceful_sec is None else graceful_sec
+        errors, forced = close_processes(STEAMVR_PROCESSES, timeout, self.cfg.dry_run,
                                          signal_names=(STEAMVR_MONITOR,), kill_timeout=self.cfg.kill_timeout_sec)
         self.errors += errors
         if forced:
@@ -3113,12 +3210,38 @@ def ai_worker(client: "ServerClient", stop: threading.Event, preferred_model: st
             client.ai_result(int(job["id"]), error=str(exc)[:200])
 
 
+def recover_lockdown(
+    home: Path,
+    *,
+    explorer_lock: ExplorerLock | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """前回の貸し出し中に Agent が落ちた・電源断したあとでも、PC のデスクトップ環境を必ず戻す。
+
+    Agent 起動時 (GUI / serve)・Windows サインイン時 (RunOnce)・親プロセス監視ガードから呼ぶ。
+    記録ファイルがなければ explorer.exe に触れない (通常の起動では何もしない)。
+    """
+    problems: list[str] = []
+    problems += set_task_manager_locked(False, dry_run)
+    if dry_run:
+        return problems
+    lock = explorer_lock or ExplorerLock(home)
+    if lock.is_locked():
+        log.warning("前回の貸し出しの explorer 停止記録が残っていたため、デスクトップ環境を回復します")
+        problems += lock.restore()
+    if sys.platform == "win32":
+        problems += SteamVRLock(home).restore()
+        problems += AudioGuard(home).restore()
+    return problems
+
+
 def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: float,
           stop: threading.Event | None = None) -> int:
     stop = stop or threading.Event()
     log.info("予約の受付を始めました: %s (%.0f 秒ごとに確認)", client.base_url, poll_interval)
-    # 前回が途中で止まっていても、タスクマネージャーを止めたままにしない
-    set_task_manager_locked(False)
+    # 前回が途中で止まっていても、タスクマネージャー・explorer.exe 等を止めたままにしない
+    for problem in recover_lockdown(home, dry_run=cfg.dry_run):
+        log.warning("起動時の回復で問題: %s", problem)
     install_console_handler()
     specs_sent = False
     if cfg.ai_share:
@@ -3194,6 +3317,8 @@ CONFIG_KEYS = {
     # VRChat のショップで購入しようとしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
     "shop_block": bool,
     "shop_patterns": list,
+    # 貸し出し中に explorer.exe (タスクバー・スタートメニュー) を止めるか (既定: True)
+    "lock_explorer": bool,
 }
 
 
@@ -3437,6 +3562,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--cleanup-only", action="store_true", help="プロセス終了と痕跡削除だけを行う")
     mode.add_argument("--server", help="予約サイトの URL。指定するとサーバーの指示でセッションを行う")
     mode.add_argument("--setup", action="store_true", help="予約サイトの URL とトークンを設定し直す")
+    mode.add_argument("--recover-lockdown", action="store_true",
+                      help="異常終了後に残った explorer.exe 停止・タスクマネージャー制限などを回復する")
+    mode.add_argument("--watch-parent", type=int, metavar="PID", help=argparse.SUPPRESS)
+    parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--token",
         default=env_or_file("PCVR_AGENT_TOKEN", "token"),
@@ -3504,11 +3633,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.steam_login_retry_max = max(1, int(file.get("steam_login_retry_max", 3)))
     args.shop_block = bool(file.get("shop_block", True))
     args.shop_patterns = [str(p) for p in file.get("shop_patterns", []) if str(p).strip()]
+    args.lock_explorer = bool(file.get("lock_explorer", True))
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
-    if not (args.duration or args.cleanup_only or args.server or args.setup):
+    if not (args.duration or args.cleanup_only or args.server or args.setup
+            or args.recover_lockdown or args.watch_parent):
         args.server = env_or_file("PCVR_SERVER", "server")
-    args.needs_setup = args.setup or not (args.duration or args.cleanup_only or args.server)
+    args.needs_setup = args.setup or not (
+        args.duration or args.cleanup_only or args.server or args.recover_lockdown or args.watch_parent
+    )
     if args.server and not args.token and not args.needs_setup:
         parser.error("--server には --token (または環境変数 PCVR_AGENT_TOKEN・設定ファイル) が必要です")
     return args
@@ -3530,6 +3663,7 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         steam_login_retry_max=getattr(args, "steam_login_retry_max", 3),
         shop_block=bool(getattr(args, "shop_block", True)),
         shop_patterns=list(getattr(args, "shop_patterns", None) or []),
+        lock_explorer=bool(getattr(args, "lock_explorer", True)),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,
         registry_baseline=args.registry_baseline,
@@ -3556,6 +3690,18 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="replace")
     args = parse_args(argv)
     try:
+        if args.recover_lockdown:
+            home = args.home or agent_home()
+            setup_logging(home, args.dry_run)
+            problems = recover_lockdown(home, dry_run=args.dry_run)
+            for problem in problems:
+                log.error("%s", problem)
+            return 1 if problems else 0
+        if args.watch_parent:
+            home = args.home or agent_home()
+            setup_logging(home, dry_run=False)
+            problems = run_parent_watcher(args.watch_parent, home, recover_fn=recover_lockdown)
+            return 1 if problems else 0
         if args.needs_setup:
             if not _interactive():
                 print("予約サイトの URL とトークンが未設定です。--setup で設定してください", file=sys.stderr)
