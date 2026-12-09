@@ -243,6 +243,11 @@ class SteamGuardTest(unittest.TestCase):
         agent = h.HostAgent(cfg, home=self.home)
         agent.steamvr_lock = self.lock
         with mock.patch.object(h.HostAgent, "_guards_steam", return_value=True), \
+                mock.patch.object(agent.input_blocker, "start", return_value=True), \
+                mock.patch.object(agent.explorer_lock, "apply", return_value=[]), \
+                mock.patch.object(agent.explorer_lock, "ensure_recovery_armed"), \
+                mock.patch.object(agent.toast_guard, "apply", return_value=[]), \
+                mock.patch.object(h, "close_current_session_task_manager", return_value=[]), \
                 mock.patch.object(agent, "_terminate_all"), \
                 mock.patch.object(agent.audio_guard, "restore", return_value=[]), \
                 mock.patch.object(agent, "_wipe_all"), \
@@ -262,6 +267,11 @@ class SteamGuardTest(unittest.TestCase):
         )
         alvr_agent.steamvr_lock = self.lock
         with mock.patch.object(h.HostAgent, "_guards_steam", return_value=True), \
+                mock.patch.object(alvr_agent.input_blocker, "start", return_value=True), \
+                mock.patch.object(alvr_agent.explorer_lock, "apply", return_value=[]), \
+                mock.patch.object(alvr_agent.explorer_lock, "ensure_recovery_armed"), \
+                mock.patch.object(alvr_agent.toast_guard, "apply", return_value=[]), \
+                mock.patch.object(h, "close_current_session_task_manager", return_value=[]), \
                 mock.patch.object(alvr_agent, "_terminate_all"), \
                 mock.patch.object(alvr_agent.audio_guard, "restore", return_value=[]), \
                 mock.patch.object(alvr_agent, "_wipe_all"), \
