@@ -61,8 +61,12 @@ from lending_lockdown import (
     SHIFT_VKS,
     WIN_VKS,
     ExplorerLock,
+    ToastGuard,
+    close_current_session_task_manager,
     is_shell_escape_key,
+    recovery_mutex,
     run_parent_watcher,
+    vd_touch_input_enabled,
 )
 
 if sys.platform == "win32":
@@ -1309,6 +1313,13 @@ class InputBlocker:
     LLKHF_INJECTED = 0x10
     # ソフトで送られたキー (LLKHF_INJECTED と LLKHF_LOWER_IL_INJECTED)。非常停止には数えない
     LLKHF_SOFTWARE = 0x12
+    # KEYUP を取りこぼしても修飾キー (特に Win キー) が押されたまま固まらない上限 (秒)
+    MODIFIER_STUCK_TIMEOUT_SEC = 5.0
+    # コールバックがこの秒数を超えたら LowLevelHooksTimeout で外された恐れありとして張り直す
+    CALLBACK_SLOW_WARN_SEC = 0.15
+    # OS により無言で外されていても定期的に無瞬断で張り直す間隔 (秒)
+    REHOOK_INTERVAL_SEC = 60.0
+    _TRACKED_MODIFIERS = CTRL_VKS | ALT_VKS | SHIFT_VKS | WIN_VKS
 
     def __init__(self, block_all: bool = True) -> None:
         self.block_all = block_all
@@ -1317,26 +1328,49 @@ class InputBlocker:
         self.ready = threading.Event()
         self.active = False
         self.combo = EmergencyCombo()
-        # 物理・注入 (VD) の両方の修飾キー状態を追う (Alt+Tab / Ctrl+Esc / Win+* の判定用)
-        self._down_keys: set[int] = set()
+        # 修飾キーごとの最終押下時刻 (KEYUP を取りこぼしても一定時間で自動解除)
+        self._down_at: dict[int, float] = {}
         # 止める指示 (立っている間、フックは入力を捨てずに素通しにする)
         self._stopping = threading.Event()
+        # コールバック遅延等で OS に外された疑いがあるフラグ
+        self._needs_rehook = threading.Event()
         # 非常停止のキーが押されたときに呼ぶ (フックの外の別スレッドで呼ぶ)
         self.on_emergency: Callable[[], None] | None = None
 
-    def handle_key(self, message: int, vk: int, flags: int) -> bool:
+    def reset_modifiers(self) -> None:
+        """押されたままの修飾キー状態をリセットする。"""
+        self._down_at.clear()
+        self.combo.down.clear()
+
+    def _expire_stale_modifiers(self, now: float) -> None:
+        """一定時間 KEYUP が来ない修飾キー (取りこぼし) を自動解除する。"""
+        if not self._down_at:
+            return
+        cutoff = now - self.MODIFIER_STUCK_TIMEOUT_SEC
+        stale = [vk for vk, ts in self._down_at.items() if ts <= cutoff]
+        for vk in stale:
+            self._down_at.pop(vk, None)
+            self.combo.down.discard(vk)
+
+    def mark_stopping(self) -> None:
+        """フックを即座に素通し状態にする (非常停止・片づけ開始時の先頭で呼ぶ)。"""
+        self._stopping.set()
+        self.reset_modifiers()
+
+    def handle_key(self, message: int, vk: int, flags: int, *, now: float | None = None) -> bool:
         """キーボードのフックから呼ぶ。遮断すべきキーなら True を返す。
 
-        非常停止の組み合わせ (本物のキーボードの Ctrl+Alt+Shift+F12) なら on_emergency を別スレッドで呼ぶ。
-        フック内で I/O (ログ出力など) をすると LowLevelHooksTimeout で Windows にフックを外されるため、
-        ログ出力も含めて別スレッドへ逃がす。
+        フック内で重い処理や I/O (ログ出力など) をすると LowLevelHooksTimeout で Windows に
+        フックを無言解除されるため、ここは最小限の O(1) 処理だけにして非常停止は別スレッドへ逃がす。
         """
+        ts = time.monotonic() if now is None else now
         if message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
             pressed = True
-            self._down_keys.add(vk)
+            if vk in self._TRACKED_MODIFIERS:
+                self._down_at[vk] = ts
         elif message in (self.WM_KEYUP, self.WM_SYSKEYUP):
             pressed = False
-            self._down_keys.discard(vk)
+            self._down_at.pop(vk, None)
         else:
             return self.block_all
         if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_SOFTWARE)) and self.on_emergency:
@@ -1350,23 +1384,36 @@ class InputBlocker:
             return True
         if self.block_all:
             return True
+        self._expire_stale_modifiers(ts)
+        down = self._down_at
         return is_shell_escape_key(
             vk,
             flags,
-            ctrl_down=bool(self._down_keys & CTRL_VKS),
-            alt_down=bool(self._down_keys & ALT_VKS),
-            shift_down=bool(self._down_keys & SHIFT_VKS),
-            win_down=bool(self._down_keys & WIN_VKS),
+            ctrl_down=any(k in down for k in CTRL_VKS),
+            alt_down=any(k in down for k in ALT_VKS),
+            shift_down=any(k in down for k in SHIFT_VKS),
+            win_down=any(k in down for k in WIN_VKS),
         )
 
     def is_healthy(self) -> bool:
-        """フックのスレッドが正常に動いていて遮断中か。"""
-        return bool(self.active and self.thread is not None and self.thread.is_alive() and not self._stopping.is_set())
+        """フックのスレッドが正常に動いていて、脱落疑いもなく遮断中か。"""
+        return bool(
+            self.active
+            and self.thread is not None
+            and self.thread.is_alive()
+            and not self._stopping.is_set()
+            and not self._needs_rehook.is_set()
+        )
 
     def ensure_running(self) -> bool:
-        """利用中にフックスレッドが落ちていれば張り直す。"""
+        """利用中にフックスレッドが落ちていれば張り直す (停止指示後は絶対に張り直さない)。"""
+        if self._stopping.is_set():
+            return False
         if self.is_healthy():
             return True
+        if self.thread is not None and self.thread.is_alive():
+            # スレッドは生きているが _needs_rehook が立っている場合は 0.2 秒タイマーで自動張り直しされる
+            return self.active
         return self.start()
 
     def start(self) -> bool:
@@ -1375,8 +1422,8 @@ class InputBlocker:
             return False
         if self.thread is not None and self.thread.is_alive():
             return self.active
-        self._down_keys.clear()
-        self.combo.down.clear()
+        self.reset_modifiers()
+        self._needs_rehook.clear()
         self._stopping.clear()
         self.ready.clear()
         self.thread = threading.Thread(target=self._run, name="geaspec-input-block", daemon=True)
@@ -1391,8 +1438,7 @@ class InputBlocker:
         2. フックのスレッドに WM_QUIT を送る (届かなくても、スレッドは 0.2 秒ごとに _stopping を見て終わる)
         """
         self._stopping.set()
-        self._down_keys.clear()
-        self.combo.down.clear()
+        self.reset_modifiers()
         thread = self.thread
         if thread is None:
             return
@@ -1442,6 +1488,8 @@ class InputBlocker:
                         ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
         stopping = self._stopping
+        needs_rehook = self._needs_rehook
+        slow_limit = self.CALLBACK_SLOW_WARN_SEC
         block_all = self.block_all
 
         def swallow(code, wparam, lparam):
@@ -1451,11 +1499,15 @@ class InputBlocker:
 
         def swallow_key(code, wparam, lparam):
             if code >= 0 and not stopping.is_set():
+                t0 = time.monotonic()
                 try:
                     info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    if self.handle_key(int(wparam), int(info.vkCode), int(info.flags)):
-                        return 1
+                    blocked = self.handle_key(int(wparam), int(info.vkCode), int(info.flags), now=t0)
                 except Exception:  # noqa: BLE001 - 見分けられなくても安全側で入力は捨てる
+                    blocked = True
+                if time.monotonic() - t0 >= slow_limit:
+                    needs_rehook.set()
+                if blocked:
                     return 1
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
@@ -1464,6 +1516,23 @@ class InputBlocker:
         hooks: list[int] = []
         timer = 0
         msg = wintypes.MSG()
+
+        def install_targets(module_handle, targets):
+            installed: list[int] = []
+            for kind, p in targets:
+                h = user32.SetWindowsHookExW(kind, p, module_handle, 0)
+                if h:
+                    installed.append(h)
+            return installed
+
+        def unhook_all(handles: list[int]) -> None:
+            for h in handles:
+                try:  # 1 本目で失敗しても 2 本目は外す
+                    if not user32.UnhookWindowsHookEx(h):
+                        log.error("フックを外せませんでした (%d)", kernel32.GetLastError())
+                except Exception:  # noqa: BLE001
+                    log.exception("フックを外せませんでした")
+
         try:
             # フックを張る前に、このスレッドのメッセージの受け口を作る (作る前の WM_QUIT は届かずに消えるため)
             user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
@@ -1474,10 +1543,7 @@ class InputBlocker:
             targets = ((self.WH_KEYBOARD_LL, key_proc), (self.WH_MOUSE_LL, proc)) if block_all else (
                 (self.WH_KEYBOARD_LL, key_proc),
             )
-            for kind, p in targets:
-                hook = user32.SetWindowsHookExW(kind, p, module, 0)
-                if hook:
-                    hooks.append(hook)
+            hooks = install_targets(module, targets)
             self.active = len(hooks) == len(targets) and not stopping.is_set()
             if not self.active:
                 log.warning("キーボードとマウスを止められませんでした")
@@ -1486,29 +1552,43 @@ class InputBlocker:
                 log.info("利用中は、この PC のキーボードとマウスを止めます")
             else:
                 log.info("利用中は、Win キー・Alt+Tab・Ctrl+Esc などのショートカットを止めます")
-            # WM_QUIT が届かなくても、0.2 秒ごとに目を覚まして _stopping を見る
+            # WM_QUIT が届かなくても、0.2 秒ごとに目を覚まして _stopping / 修飾キー期限 / フック張り直しを見る
             timer = user32.SetTimer(None, 0, 200, None)
+            last_refresh = time.monotonic()
             self.ready.set()
             while not stopping.is_set():
                 if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
                     break
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+                now = time.monotonic()
+                self._expire_stale_modifiers(now)
+                if not stopping.is_set() and (
+                    needs_rehook.is_set() or (now - last_refresh >= self.REHOOK_INTERVAL_SEC)
+                ):
+                    # 新しいフックを先に張ってから古いフックを外す (無瞬断張り直し)
+                    fresh = install_targets(module, targets)
+                    if len(fresh) == len(targets):
+                        old = hooks
+                        hooks = fresh
+                        unhook_all(old)
+                        self.reset_modifiers()
+                        needs_rehook.clear()
+                        last_refresh = now
+                    else:
+                        unhook_all(fresh)
+                        last_refresh = now
         except Exception:  # noqa: BLE001 - 何があっても下でフックを外す
             log.exception("キーボードとマウスのフックでエラー")
         finally:
             stopping.set()  # 解除までのあいだも素通し
+            self.reset_modifiers()
             if timer:
                 try:
                     user32.KillTimer(None, timer)
                 except Exception:  # noqa: BLE001
                     pass
-            for hook in hooks:
-                try:  # 1 本目で失敗しても 2 本目は外す
-                    if not user32.UnhookWindowsHookEx(hook):
-                        log.error("フックを外せませんでした (%d)", kernel32.GetLastError())
-                except Exception:  # noqa: BLE001
-                    log.exception("フックを外せませんでした")
+            unhook_all(hooks)
             if self.active:
                 log.info("キーボードとマウスを元に戻しました")
             self.active = False
@@ -1751,7 +1831,10 @@ class HostAgent:
         self.before_wipe: Callable[[], None] | None = None
         self.input_blocker = InputBlocker(block_all=cfg.block_input)
         self._input_started = False
+        self._lockdown_lock = threading.RLock()
+        self._lockdown_released = False
         self.explorer_lock = ExplorerLock(self.home)
+        self.toast_guard = ToastGuard(self.home)
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
         # 借り手に貸し手のデスクトップが見えないようにする覆い (Windows の本番だけ、本物の画面を出す)
@@ -1804,15 +1887,63 @@ class HostAgent:
         self.warnings.append(f"VPN「{iface}」がつながっていません（なくても貸し出せます）")
         return True
 
+    def _start_input_blocker(self) -> None:
+        """入力停止と非常停止キー (Ctrl+Alt+Shift+F12) を開始する (explorer を止めるより前に呼ぶ)。"""
+        with self._lockdown_lock:
+            if self._lockdown_released or self.stop_event.is_set() or self.emergency:
+                return
+            if self.cfg.dry_run or sys.platform != "win32":
+                return
+            if not (self.cfg.block_input or self._guards_steam()):
+                return
+            self.input_blocker.block_all = bool(self.cfg.block_input)
+            self._input_started = True
+            if not self.input_blocker.start():
+                msg = "キーボードとマウスを止められませんでした"
+                if msg not in self.warnings:
+                    self.warnings.append(msg)
+
+    def _maintain_lockdown(self) -> None:
+        """利用中の定期見張り (片づけ・非常停止が始まったら絶対に再停止・再装着しない)。"""
+        with self._lockdown_lock:
+            if self._lockdown_released or self.stop_event.is_set() or self.emergency:
+                return
+            if self._guards_explorer():
+                self.explorer_lock.ensure_stopped()
+            if self._input_started:
+                self.input_blocker.ensure_running()
+
+    def _release_lockdown_immediately(self) -> None:
+        """非常停止時に通信・終了処理・写真送信を待たず、入力・タスクマネージャー・explorer・通知・覆いを即戻す。"""
+        for step in (
+            self.input_blocker.stop,
+            lambda: set_task_manager_locked(False, self.cfg.dry_run),
+            self.explorer_lock.restore,
+            self.toast_guard.restore,
+            self.cover.close,
+        ):
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - 1 つ失敗しても残りは必ず戻す
+                log.exception("非常停止の即時解除に失敗")
+
     # --- 2. 前処理 -------------------------------------------------------
 
     def prepare_session(self) -> None:
         log.info("=== 前処理を開始します ===")
+        with self._lockdown_lock:
+            self._lockdown_released = False
         # VD Streamer を起動する前から覆っておく (借り手が接続した直後に見えるのは覆いだけ)
-        self.cover.show("貸し出しの準備", COVER_TEXT)
-        # 準備の段階から explorer.exe (タスクバー・スタートメニュー) を止めておき、片づけ終了後に必ず戻す
+        if not self.emergency:
+            self.cover.show("貸し出しの準備", COVER_TEXT)
+        # 非常停止 (Ctrl+Alt+Shift+F12) が効く状態を作ってから explorer.exe を止める
         if self._guards_explorer():
-            self.warnings += self.explorer_lock.apply(self.session_id)
+            self._start_input_blocker()
+            if not self.emergency and not self.stop_event.is_set():
+                self.warnings += self.explorer_lock.apply(self.session_id)
+        if self._guards_steam():
+            self.warnings += close_current_session_task_manager(dry_run=self.cfg.dry_run)
+            self.warnings += self.toast_guard.apply()
         previous = self._read_state()
         if previous.get("status") == "running":
             log.warning(
@@ -1854,17 +1985,15 @@ class HostAgent:
                 self.warnings.append(msg)
         # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
         self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
-        # 準備を飛ばして start_session が直接呼ばれた場合も explorer.exe を確実に止めておく
-        if self._guards_explorer() and not self.explorer_lock.is_locked():
+        if self._guards_steam():
+            self.warnings += close_current_session_task_manager(dry_run=self.cfg.dry_run)
+            self.warnings += self.toast_guard.apply()
+        # 非常停止 (Ctrl+Alt+Shift+F12) が効く状態を作ってから explorer.exe を止める (prepare_session を飛ばした場合用)
+        self._start_input_blocker()
+        if self._guards_explorer() and not self.explorer_lock.is_locked() and not self.emergency and not self.stop_event.is_set():
             self.warnings += self.explorer_lock.apply(self.session_id)
-        # パソコンの画面を開いても、キーボードとマウスで操作できないようにする (覆いの画面も閉じられない)。
-        # 借り手がつなげるようになる (VD Streamer の起動) より前に止めておく
-        if not self.cfg.dry_run and sys.platform == "win32" and (self.cfg.block_input or self._guards_steam()):
-            self.input_blocker.block_all = bool(self.cfg.block_input)
-            self._input_started = True
-            if not self.input_blocker.start():
-                self.warnings.append("キーボードとマウスを止められませんでした")
-        self.cover.show("VD Streamer の起動の前", COVER_TEXT)
+        if not self.emergency:
+            self.cover.show("VD Streamer の起動の前", COVER_TEXT)
         label = STREAMERS[self.cfg.streamer]["label"]
         exe = self.cfg.streamer_path
         if self.cfg.dry_run:
@@ -2090,10 +2219,7 @@ class HostAgent:
             # VRChat が閉じられたら、少し待ってからもう一度起動する (借り手は VRChat の中だけで過ごす)
             if not self.cfg.dry_run and now - last_vrchat_check >= self.cfg.vrchat_check_sec:
                 last_vrchat_check = now
-                if self._guards_explorer():
-                    self.explorer_lock.ensure_stopped()
-                if self._input_started and not self.stop_event.is_set():
-                    self.input_blocker.ensure_running()
+                self._maintain_lockdown()
                 if self._guards_steam():
                     self._close_other_games()
                     for problem in self.audio_guard.apply():
@@ -2110,7 +2236,10 @@ class HostAgent:
 
         VRChat が VR で動いている (ログで確かめた) 間は「貸し出し中」、それ以外は「準備しています」と出す。
         VR の表示はヘッドセットに出るので、覆いは VRChat の VR を邪魔しない。
+        非常停止のあとは覆いを出し直さない。
         """
+        if self.emergency or self._lockdown_released:
+            return
         vr_up = self._vr["ok"] and is_process_running(VRCHAT_PROCESSES[:1])
         self.cover.show("貸し出し中", COVER_TEXT_LENDING if vr_up else COVER_TEXT)
 
@@ -2389,20 +2518,27 @@ class HostAgent:
 
     def cleanup_session(self) -> None:
         """何度呼ばれても 1 回だけ実行する (Ctrl+C とウィンドウ閉じが重なっても安全)。"""
+        # 片づけ開始を即座に宣言し、_wait_loop からの再停止・再装着を完全に止める
+        with self._lockdown_lock:
+            self._lockdown_released = True
+            self._input_started = False
+            self.explorer_lock.mark_released()
         with self._cleanup_lock:
             if self._cleaned_up:
                 return
             log.info("=== 終了処理を開始します ===")
-            # VRChat を閉じる前に覆う (片づけが終わるまで、借り手にデスクトップを見せない)
-            self.cover.show("終わりの片づけ", COVER_TEXT_CLEANUP)
+            # VRChat を閉じる前に覆う (非常停止時はすでに幕を消しているので出し直さない)
+            if not self.emergency:
+                self.cover.show("終わりの片づけ", COVER_TEXT_CLEANUP)
             try:
                 self._cleanup_steps()
             finally:
-                # 片づけの途中で失敗しても、キーボードとマウス・タスクマネージャー・explorer.exe は戻し、覆いは必ず消す
+                # 片づけの途中で失敗しても、キーボードとマウス・タスクマネージャー・explorer.exe・通知は戻し、覆いは必ず消す
                 self._input_started = False
                 for step in (self.input_blocker.stop,
                              lambda: set_task_manager_locked(False, self.cfg.dry_run),
                              self.explorer_lock.restore,
+                             self.toast_guard.restore,
                              self.cover.close):
                     try:
                         step()
@@ -2418,6 +2554,7 @@ class HostAgent:
         self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
         if self._guards_explorer() or self.explorer_lock.is_locked():
             self.warnings += self.explorer_lock.restore()
+        self.warnings += self.toast_guard.restore()
         # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
         if self._guards_steam():
             self.warnings += self.steamvr_lock.restore()
@@ -2463,15 +2600,25 @@ class HostAgent:
         self.stop_event.set()
 
     def emergency_stop(self) -> None:
-        """貸し手の非常停止 (Ctrl + Alt + Shift + F12)。貸し出しを止めて片づける (覆いも消える)。
+        """貸し手の非常停止 (Ctrl + Alt + Shift + F12)。
 
-        サーバーモードでは、予約の受付もやめる (同じ予約をすぐ再開しない)。貸し手アプリを起動し直すと待機に戻る。
+        押した瞬間に通信・終了処理・写真送信を待たず、入力停止の解除・explorer.exe の復帰・
+        タスクマネージャーと通知の復帰・覆いの画面 (GUI の CoverWindow 含む) の消去を即座に行う。
+        そのあと裏で通常の後片付け (VRChat/VD の終了と痕跡削除) に進む。
+        サーバーモードでは、予約の受付もやめる (同じ予約をすぐ再開しない)。
         """
-        self.emergency = True
+        with self._lockdown_lock:
+            self.emergency = True
+            self._lockdown_released = True
+            self._input_started = False
+            self.input_blocker.mark_stopping()
+            self.explorer_lock.mark_released()
+        STATUS.set_emergency(True)
         msg = f"貸し手が非常停止しました（{EMERGENCY_KEYS_LABEL}）"
         if msg not in self.warnings:
             self.warnings.append(msg)
         self.request_stop("lender_emergency_stop")
+        self._release_lockdown_immediately()
 
     # --- 内部処理 --------------------------------------------------------
 
@@ -2784,6 +2931,18 @@ class AgentStatus:
     # 新しい予約に気づいた回数。GUI はこれが増えたらウィンドウを前に出し、通知を出す
     new_bookings: int = 0
     seen_booking_ids: set = field(default_factory=set)
+    # 非常停止 (Ctrl+Alt+Shift+F12) が押された。GUI の覆い (CoverWindow) を即座に消すのに使う
+    emergency: bool = False
+    on_emergency_ui: Callable[[], None] | None = None
+
+    def set_emergency(self, value: bool) -> None:
+        self.emergency = bool(value)
+        cb = self.on_emergency_ui
+        if self.emergency and cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 STATUS = AgentStatus()
@@ -3076,6 +3235,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         client.finished(booking_id, agent.build_report())
         return False
 
+    STATUS.set_emergency(False)
     STATUS.state, STATUS.booking_id = "session", booking_id
     STATUS.session_ends_at = dt.datetime.now() + dt.timedelta(seconds=remaining)
     STATUS.session_total_seconds = float(remaining)
@@ -3214,24 +3374,28 @@ def recover_lockdown(
     home: Path,
     *,
     explorer_lock: ExplorerLock | None = None,
+    toast_guard: ToastGuard | None = None,
     dry_run: bool = False,
 ) -> list[str]:
     """前回の貸し出し中に Agent が落ちた・電源断したあとでも、PC のデスクトップ環境を必ず戻す。
 
     Agent 起動時 (GUI / serve)・Windows サインイン時 (RunOnce)・親プロセス監視ガードから呼ぶ。
-    記録ファイルがなければ explorer.exe に触れない (通常の起動では何もしない)。
+    プロセス間ロックで同時回復の競合を防ぎ、記録ファイルがなければ explorer.exe に触れない。
     """
     problems: list[str] = []
     problems += set_task_manager_locked(False, dry_run)
     if dry_run:
         return problems
-    lock = explorer_lock or ExplorerLock(home)
-    if lock.is_locked():
-        log.warning("前回の貸し出しの explorer 停止記録が残っていたため、デスクトップ環境を回復します")
-        problems += lock.restore()
-    if sys.platform == "win32":
-        problems += SteamVRLock(home).restore()
-        problems += AudioGuard(home).restore()
+    with recovery_mutex(home):
+        lock = explorer_lock or ExplorerLock(home)
+        if lock.is_locked():
+            log.warning("前回の貸し出しの explorer 停止記録が残っていたため、デスクトップ環境を回復します")
+            problems += lock.restore()
+        t_guard = toast_guard or ToastGuard(home)
+        problems += t_guard.restore()
+        if sys.platform == "win32":
+            problems += SteamVRLock(home).restore()
+            problems += AudioGuard(home).restore()
     return problems
 
 
@@ -3565,6 +3729,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--recover-lockdown", action="store_true",
                       help="異常終了後に残った explorer.exe 停止・タスクマネージャー制限などを回復する")
     mode.add_argument("--watch-parent", type=int, metavar="PID", help=argparse.SUPPRESS)
+    parser.add_argument("--watch-session", default="", help=argparse.SUPPRESS)
     parser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--token",
@@ -3700,7 +3865,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.watch_parent:
             home = args.home or agent_home()
             setup_logging(home, dry_run=False)
-            problems = run_parent_watcher(args.watch_parent, home, recover_fn=recover_lockdown)
+            problems = run_parent_watcher(
+                args.watch_parent,
+                home,
+                session_token=args.watch_session,
+                recover_fn=recover_lockdown,
+            )
             return 1 if problems else 0
         if args.needs_setup:
             if not _interactive():

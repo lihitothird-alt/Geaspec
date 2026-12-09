@@ -1,26 +1,12 @@
-"""貸し出し中のデスクトップ抜け道対策 (explorer.exe の停止・回復とショートカット遮断)。
+"""貸し出し中のデスクトップ抜け道対策 (explorer.exe の安全な停止・回復、トースト抑止、タッチ吸い取り、ショートカット判定)。
 
-Virtual Desktop (VD) のデスクトップモードでタスクバーやスタートメニューを操作されてしまう抜け道を防ぐため、
-貸し出しの準備から片づけまでのあいだ以下を行う:
-
-1. ExplorerLock:
-   - `explorer.exe` (タスクバー・スタートメニュー) を正規の終了メッセージ (`WM_USER + 436` = `0x5B4` →
-     `Shell_TrayWnd`) で止める。正規終了は Winlogon の `AutoRestartShell=1` を発動させず、
-     管理者権限も不要。
-   - もし `explorer.exe` が残る／自動再起動 (`AutoRestartShell=1`) する場合は、
-     権限があるときだけ元の値を記録して一時的に `AutoRestartShell=0` にし、権限がないときは
-     セッション中の再停止 (`ensure_stopped`) とタスクバー非表示 (`SW_HIDE`) で多層防御する。
-   - 終わったら (通常終了・例外・非常停止 `Ctrl+Alt+Shift+F12` のいずれでも) 必ず `explorer.exe` と
-     設定を元に戻す。
-   - Agent が異常終了・電源断・サインアウトしても戻らなくなる事故を防ぐため、3 重の回復を持つ:
-     (a) 記録ファイル (`explorer_lock.json`) ＋ 次回 Agent 起動時の自動回復
-     (b) ログオン時回復 (`HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce`)
-     (c) 親プロセス監視ガード (`--watch-parent <PID>`): Agent が強制終了しても即座に回復
-
-2. シェル脱出キーの判定 (`is_shell_escape_key`):
-   - Win キー (`VK_LWIN` / `VK_RWIN`), `Win+*`, `Alt+Tab`, `Alt+Esc`, `Alt+F4`, `Alt+Space`,
-     `Ctrl+Esc`, `Ctrl+Shift+Esc`, メニューキー (`VK_APPS`) を判定する。
-   - Virtual Desktop が `SendInput` で注入するキー (`LLKHF_INJECTED`) にもそのまま効く。
+安全最優先の設計原則:
+- HKLM レジストリは一切書き換えない (AutoRestartShell は書き換えず、正規終了 0x5B4 と非表示フォールバックのみ)。
+- explorer.exe / Taskmgr.exe の判定・操作は「現在の Windows セッション」のみに限定する (他セッション・他ユーザーには一切触らない)。
+- explorer.exe を強制終了 (terminate / kill) しない。
+- ロックファイル・バックアップファイルはすべて flush + fsync してから os.replace で原子的書き込みする。
+- 復元処理 (restore) は、ロックファイルが存在すれば中身が壊れていても無条件に全部 (タスクバー再表示・explorer 起動・RunOnce 削除) を戻す。
+- 同時回復 (非常停止・片づけ・親監視ガード・起動時回復) はプロセス間ロックで直列化し、競合を防ぐ。
 """
 
 from __future__ import annotations
@@ -33,34 +19,62 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
+import uuid
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 
 import psutil
 
 if sys.platform == "win32":
+    import msvcrt
     import winreg
-else:  # Linux/macOS でもテスト・import できるようにする
+else:  # Linux / macOS でもテスト・import できるようにする
+    msvcrt = None  # type: ignore[assignment]
     winreg = None  # type: ignore[assignment]
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover
+        fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("GeaspecAgent")
 
 # Win32 定数
 WM_CLOSE = 0x0010
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
+WM_TOUCH = 0x0240
+WM_POINTERUPDATE = 0x0245
+WM_POINTERDOWN = 0x0246
+WM_POINTERUP = 0x0247
+WM_POINTERENTER = 0x0249
+WM_POINTERLEAVE = 0x024A
+WM_POINTERCAPTURECHANGED = 0x024C
 # タスクバーの Ctrl+Shift+右クリック「エクスプローラーの終了」と同じ内部終了メッセージ (WM_USER + 436)
 WM_EXIT_EXPLORER = 0x05B4
 SW_HIDE = 0
 SW_SHOW = 5
+GWLP_WNDPROC = -4
 SYNCHRONIZE = 0x00100000
-INFINITE = 0xFFFFFFFF
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_PARAMETER = 87
 
-WINLOGON_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
-AUTO_RESTART_SHELL_VALUE = "AutoRestartShell"
 RUNONCE_KEY = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
 RUNONCE_VALUE_NAME = "GeaspecExplorerRecover"
 EXPLORER_LOCK_FILENAME = "explorer_lock.json"
+RECOVERY_LOCK_FILENAME = "lockdown_recover.lock"
+
+PUSH_NOTIFICATIONS_KEY = r"Software\Microsoft\Windows\CurrentVersion\PushNotifications"
+TOAST_ENABLED_VALUE = "ToastEnabled"
+TOAST_BACKUP_FILENAME = "toast_backup.json"
+_NOT_SET = "__geaspec_not_set__"
+
+VD_STREAMER_SETTINGS_DEFAULT = Path(r"C:\ProgramData\Virtual Desktop\StreamerSettings.json")
 
 # シェル脱出に使われる仮想キーコード
 VK_TAB = 0x09
@@ -82,6 +96,14 @@ CTRL_VKS = frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
 ALT_VKS = frozenset({VK_MENU, VK_LMENU, VK_RMENU})
 SHIFT_VKS = frozenset({VK_SHIFT, VK_LSHIFT, VK_RSHIFT})
 WIN_VKS = frozenset({VK_LWIN, VK_RWIN})
+TOUCH_ABSORB_MESSAGES = frozenset({
+    WM_POINTERUPDATE,
+    WM_POINTERDOWN,
+    WM_POINTERUP,
+    WM_POINTERENTER,
+    WM_POINTERLEAVE,
+    WM_POINTERCAPTURECHANGED,
+})
 
 
 def is_shell_escape_key(
@@ -118,11 +140,475 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_json(path: Path, data: dict) -> None:
+def _write_json_durable(path: Path, data: dict) -> None:
+    """電源断でも破損しないよう flush + fsync してから os.replace で原子的置換する。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".geaspec-tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.geaspec-tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# セッション ID・マルチモニター仮想矩形・タッチ吸い取り (Win32 共通ヘルパー)
+# ---------------------------------------------------------------------------
+
+
+def pid_session_id(pid: int) -> int | None:
+    """指定 PID が属する Windows セッション ID を返す。取得できなければ None。"""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.ProcessIdToSessionId.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+    kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+    sid = wintypes.DWORD()
+    if not kernel32.ProcessIdToSessionId(wintypes.DWORD(pid), ctypes.byref(sid)):
+        return None
+    return int(sid.value)
+
+
+def current_session_id() -> int | None:
+    """このプロセス自身の Windows セッション ID を返す。"""
+    return pid_session_id(os.getpid())
+
+
+def current_session_pids_by_name(
+    names: tuple[str, ...] | set[str],
+    *,
+    session_id_fn: Callable[[int], int | None] = pid_session_id,
+    my_session_fn: Callable[[], int | None] = current_session_id,
+    process_iter_fn: Callable = psutil.process_iter,
+) -> list[int]:
+    """現在の Windows セッションで動いている指定プロセス名の PID 一覧 (他セッションは絶対に除外)。"""
+    wanted = {n.lower() for n in names}
+    my_sid = my_session_fn()
+    if my_sid is None:
+        return []
+    found: list[int] = []
+    for proc in process_iter_fn(["pid", "name"]):
+        try:
+            info = getattr(proc, "info", proc)
+            name = (info.get("name") or "").lower()
+            pid = int(info.get("pid") or 0)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+            continue
+        if not pid or name not in wanted:
+            continue
+        if session_id_fn(pid) == my_sid:
+            found.append(pid)
+    return found
+
+
+def all_monitors_virtual_rect() -> tuple[int, int, int, int] | None:
+    """全モニターの物理座標を合わせた外接矩形 (x, y, width, height) を返す。
+
+    DPI スケールが異なるモニター混在時 (本体 150% + VD 仮想モニター 100% 等) でも、
+    EnumDisplayMonitors の実モニター矩形の和集合を使うことで覆いのすき間を防ぐ。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        rects: list[tuple[int, int, int, int]] = []
+        monitor_proc = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+
+        def on_monitor(_hmon, _hdc, rect_ptr, _data):
+            r = rect_ptr.contents
+            rects.append((int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            return True
+
+        user32.EnumDisplayMonitors(None, None, monitor_proc(on_monitor), 0)
+        if rects:
+            left = min(r[0] for r in rects)
+            top = min(r[1] for r in rects)
+            right = max(r[2] for r in rects)
+            bottom = max(r[3] for r in rects)
+            if right > left and bottom > top:
+                return left, top, right - left, bottom - top
+        x, y = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+        w, hgt = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+        if w > 0 and hgt > 0:
+            return int(x), int(y), int(w), int(hgt)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def enable_per_monitor_dpi_awareness() -> None:
+    """プロセス全体を Per-Monitor DPI Aware V2 に設定し、混在 DPI モニターでの覆いのズレを防ぐ。"""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    for level in (2, 1):  # PROCESS_PER_MONITOR_DPI_AWARE -> PROCESS_SYSTEM_DPI_AWARE
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(level)
+            return
+        except Exception:  # noqa: BLE001
+            continue
+
+
+class WindowTouchShield:
+    """任意の Win32 ウィンドウ (Tkinter CoverWindow 等) にタッチ入力の吸い取りを組み込む。
+
+    1. RegisterTouchWindow(hwnd, 0) を呼び、WM_TOUCH を受け取れるようにする。
+    2. SetWindowLongPtrW で WndProc をサブクラス化し、WM_TOUCH (CloseTouchInputHandle で解放)・
+       WM_POINTER*・WM_MOUSEACTIVATE を吸い取る。
+    """
+
+    def __init__(self) -> None:
+        self.hwnd: int = 0
+        self.installed: bool = False
+        self.touch_registered: bool = False
+        self._orig_wndproc: int = 0
+        self._subclass_ref = None  # GC 防止
+
+    def install(self, hwnd: int) -> bool:
+        if sys.platform != "win32" or not hwnd or self.installed:
+            return self.installed
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            lresult = ctypes.c_ssize_t
+            wndproc_t = ctypes.WINFUNCTYPE(lresult, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            # RegisterTouchWindow / CloseTouchInputHandle
+            user32.RegisterTouchWindow.argtypes = (wintypes.HWND, wintypes.ULONG)
+            user32.RegisterTouchWindow.restype = wintypes.BOOL
+            user32.CloseTouchInputHandle.argtypes = (wintypes.HANDLE,)
+            user32.CloseTouchInputHandle.restype = wintypes.BOOL
+            self.touch_registered = bool(user32.RegisterTouchWindow(wintypes.HWND(hwnd), 0))
+
+            # 64-bit safe SetWindowLongPtrW / CallWindowProcW
+            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+            set_long.restype = ctypes.c_ssize_t
+            user32.CallWindowProcW.argtypes = (
+                ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            )
+            user32.CallWindowProcW.restype = lresult
+
+            orig_box = [0]
+
+            def wndproc(h, msg, wp, lp):
+                if msg == WM_TOUCH:
+                    try:
+                        user32.CloseTouchInputHandle(wintypes.HANDLE(lp))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return 0
+                if msg in TOUCH_ABSORB_MESSAGES:
+                    return 0
+                if msg == WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE
+                return user32.CallWindowProcW(orig_box[0], h, msg, wp, lp)
+
+            cb = wndproc_t(wndproc)
+            cb_addr = ctypes.cast(cb, ctypes.c_void_p).value or 0
+            if not cb_addr:
+                return False
+            prev = set_long(wintypes.HWND(hwnd), GWLP_WNDPROC, ctypes.c_ssize_t(cb_addr))
+            if not prev:
+                return False
+            orig_box[0] = int(prev)
+            self._orig_wndproc = int(prev)
+            self._subclass_ref = cb
+            self.hwnd = int(hwnd)
+            self.installed = True
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.debug("タッチ吸い取りの組み込みに失敗: %s", exc)
+            return False
+
+    def uninstall(self) -> None:
+        if not self.installed or sys.platform != "win32":
+            self.installed = False
+            return
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+            set_long.restype = ctypes.c_ssize_t
+            if self.hwnd and self._orig_wndproc:
+                set_long(wintypes.HWND(self.hwnd), GWLP_WNDPROC, ctypes.c_ssize_t(self._orig_wndproc))
+            if self.hwnd and self.touch_registered:
+                user32.UnregisterTouchWindow.argtypes = (wintypes.HWND,)
+                user32.UnregisterTouchWindow.restype = wintypes.BOOL
+                user32.UnregisterTouchWindow(wintypes.HWND(self.hwnd))
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self.installed = False
+            self.touch_registered = False
+            self._orig_wndproc = 0
+            self._subclass_ref = None
+            self.hwnd = 0
+
+
+# ---------------------------------------------------------------------------
+# プロセス間・スレッド間の回復直列化ロック
+# ---------------------------------------------------------------------------
+
+
+_recovery_thread_lock = threading.RLock()
+_recovery_held = threading.local()
+
+
+@contextmanager
+def recovery_mutex(home: Path, timeout: float = 10.0) -> Iterator[None]:
+    """複数スレッド・複数プロセス (非常停止・片づけ・見張り役) の同時回復を 1 つずつ直列化する。
+
+    同一スレッドからの再入 (recover_lockdown -> ExplorerLock.restore) はファイルロックを二重取得しない。
+    """
+    lock_path = (home / RECOVERY_LOCK_FILENAME).resolve(strict=False)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    held: set[Path] = getattr(_recovery_held, "paths", None)
+    if held is None:
+        held = set()
+        _recovery_held.paths = held
+    if lock_path in held:
+        yield
+        return
+    with _recovery_thread_lock:
+        fh = None
+        locked = False
+        try:
+            fh = lock_path.open("a+b")
+            deadline = time.monotonic() + max(0.1, timeout)
+            while True:
+                try:
+                    if sys.platform == "win32" and msvcrt is not None:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    elif fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        log.warning("回復ロックの待機がタイムアウトしたため続行します: %s", lock_path)
+                        break
+                    time.sleep(0.05)
+            held.add(lock_path)
+            try:
+                yield
+            finally:
+                held.discard(lock_path)
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        if sys.platform == "win32" and msvcrt is not None:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        elif fcntl is not None:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# 既に開いているタスクマネージャーを閉じる (現在のセッションのみ)
+# ---------------------------------------------------------------------------
+
+
+def close_current_session_task_manager(
+    *,
+    dry_run: bool = False,
+    pids_fn: Callable[[tuple[str, ...]], list[int]] | None = None,
+    post_close_fn: Callable[[list[int]], int] | None = None,
+) -> list[str]:
+    """貸し出し開始前に既に開いている Taskmgr.exe (現在のセッションのみ) を閉じる。"""
+    pids = (pids_fn or current_session_pids_by_name)(("Taskmgr.exe",))
+    if not pids:
+        return []
+    if dry_run:
+        log.info("[dry-run] 既に開いているタスクマネージャーを閉じます: pids=%s", pids)
+        return []
+    if post_close_fn is not None:
+        try:
+            post_close_fn(pids)
+        except Exception as exc:  # noqa: BLE001
+            return [f"タスクマネージャーを閉じられませんでした: {exc}"]
+        return []
+    errors: list[str] = []
+    procs = []
+    for pid in pids:
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            procs.append(p)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            # 管理者昇格で開かれた Taskmgr.exe は非管理者から閉じられない (警告のみ)
+            errors.append(f"既に開いているタスクマネージャー (pid={pid}) を閉じられませんでした (管理者権限で起動中)")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"タスクマネージャー (pid={pid}) を閉じられませんでした: {exc}")
+    if procs:
+        _, alive = psutil.wait_procs(procs, timeout=2.0)
+        for p in alive:
+            try:
+                p.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    if procs:
+        log.info("既に開いていたタスクマネージャーを閉じました (pids=%s)", [p.pid for p in procs])
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Virtual Desktop Streamer の「Use touch input」読み取り専用チェック (書き換えない)
+# ---------------------------------------------------------------------------
+
+
+def vd_touch_input_enabled(settings_path: Path | None = None) -> bool | None:
+    """Virtual Desktop Streamer の「Use touch input」がオンかを読み取り専用で判定する。
+
+    StreamerSettings.json は規定値 (True) のときキーを省略するため、
+    ファイルが存在し JSON 辞書として読めた場合:
+      - UseTouchInput が False / 0 -> False (オフ = 安全)
+      - UseTouchInput が True / 1 または未記載 -> True (オン = 要設定)
+    ファイルが存在しない・壊れている -> None (判定不能)。
+    VD の設定ファイルやレジストリには一切書き込まない。
+    """
+    path = settings_path or VD_STREAMER_SETTINGS_DEFAULT
+    if not path.is_file():
+        return None
+    try:
+        data = _read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not data:
+        return None
+    for key, val in data.items():
+        if key.lower() == "usetouchinput":
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(val)
+            if isinstance(val, str):
+                return val.strip().lower() not in ("false", "0", "no", "off")
+            return True
+    # StreamerSettings.json に UseTouchInput が無ければ VD の既定値 (オン)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 貸し出し中の Windows トースト通知抑止 (HKCU のみ・必ず復元)
+# ---------------------------------------------------------------------------
+
+
+class ToastBackend(Protocol):
+    def get_toast_enabled(self) -> int | None: ...
+    def set_toast_enabled(self, value: int | None) -> None: ...
+
+
+class WindowsToastBackend:
+    """HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications\\ToastEnabled を読み書きする。"""
+
+    def get_toast_enabled(self) -> int | None:
+        if winreg is None:
+            return None
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PUSH_NOTIFICATIONS_KEY) as key:
+                val, _ = winreg.QueryValueEx(key, TOAST_ENABLED_VALUE)
+                return int(val)
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def set_toast_enabled(self, value: int | None) -> None:
+        if winreg is None:
+            return
+        if value is None:
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, PUSH_NOTIFICATIONS_KEY, 0, winreg.KEY_SET_VALUE
+                ) as key:
+                    winreg.DeleteValue(key, TOAST_ENABLED_VALUE)
+            except FileNotFoundError:
+                pass
+            return
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, PUSH_NOTIFICATIONS_KEY) as key:
+            winreg.SetValueEx(key, TOAST_ENABLED_VALUE, 0, winreg.REG_DWORD, int(value))
+
+
+class ToastGuard:
+    """貸し出し中だけ Windows のトースト通知 (HKCU\\...\\ToastEnabled=0) を止め、終了時に必ず戻す。
+
+    HKCU のみ変更するため標準ユーザー権限で動作する。バックアップは fsync 付きで保存し、
+    バックアップファイルが壊れていても ToastEnabled=1 へ安全側で復元する。
+    """
+
+    def __init__(self, home: Path, backend: ToastBackend | None = None) -> None:
+        self.home = home
+        self.backup = home / TOAST_BACKUP_FILENAME
+        self.backend: ToastBackend = backend or WindowsToastBackend()
+        self._lock = threading.RLock()
+
+    def apply(self) -> list[str]:
+        with self._lock:
+            try:
+                if not self.backup.exists():
+                    orig = self.backend.get_toast_enabled()
+                    _write_json_durable(self.backup, {"original": _NOT_SET if orig is None else orig})
+                self.backend.set_toast_enabled(0)
+                log.info("貸し出し中のため Windows のトースト通知を止めました")
+                return []
+            except OSError as exc:
+                return [f"トースト通知を止められませんでした: {exc}"]
+
+    def restore(self) -> list[str]:
+        with self._lock:
+            if not self.backup.exists():
+                return []
+            try:
+                try:
+                    data = _read_json(self.backup)
+                    orig = data.get("original", 1)
+                except (OSError, ValueError):
+                    # 壊れていた場合は安全側 (通知オン = 1) に戻す
+                    orig = 1
+                if orig == _NOT_SET:
+                    self.backend.set_toast_enabled(None)
+                else:
+                    self.backend.set_toast_enabled(int(orig))
+                try:
+                    self.backup.unlink()
+                except FileNotFoundError:
+                    pass
+                log.info("Windows のトースト通知設定を元に戻しました")
+                return []
+            except (OSError, ValueError, TypeError) as exc:
+                return [f"トースト通知設定を元に戻せませんでした: {exc}"]
+
+
+# ---------------------------------------------------------------------------
+# explorer.exe 停止・回復 (HKLM 不使用・現在セッション限定・強制終了しない)
+# ---------------------------------------------------------------------------
 
 
 def _pythonw_executable(executable: str | None = None) -> str:
@@ -141,12 +627,20 @@ def build_recovery_command(home: Path, script_path: Path | None = None, executab
     return f'"{py}" "{script}" --recover-lockdown --home "{home}"'
 
 
-def build_watcher_args(parent_pid: int, home: Path, script_path: Path | None = None,
-                       executable: str | None = None) -> list[str]:
+def build_watcher_args(
+    parent_pid: int,
+    home: Path,
+    session_token: str = "",
+    script_path: Path | None = None,
+    executable: str | None = None,
+) -> list[str]:
     """親プロセス監視ガード (`--watch-parent`) の起動引数。"""
     py = _pythonw_executable(executable)
     script = script_path or (Path(__file__).resolve().parent / "host_agent.py")
-    return [py, str(script), "--watch-parent", str(parent_pid), "--home", str(home)]
+    args = [py, str(script), "--watch-parent", str(parent_pid), "--home", str(home)]
+    if session_token:
+        args += ["--watch-session", session_token]
+    return args
 
 
 class ExplorerBackend(Protocol):
@@ -155,54 +649,98 @@ class ExplorerBackend(Protocol):
     def is_explorer_running(self) -> bool: ...
     def post_exit_explorer(self) -> bool: ...
     def close_explorer_windows(self) -> int: ...
-    def terminate_explorer(self, timeout: float) -> list[str]: ...
     def start_explorer(self) -> None: ...
     def set_taskbar_visible(self, visible: bool) -> bool: ...
-    def get_auto_restart_shell(self) -> int | None: ...
-    def set_auto_restart_shell(self, value: int) -> bool: ...
     def register_logon_recovery(self, command: str) -> bool: ...
     def clear_logon_recovery(self) -> None: ...
-    def spawn_crash_guardian(self, parent_pid: int, home: Path) -> bool: ...
+    def spawn_crash_guardian(self, parent_pid: int, home: Path, session_token: str) -> bool: ...
+    def stop_crash_guardian(self) -> None: ...
     def sleep(self, seconds: float) -> None: ...
 
 
+# 同一 Agent プロセス内で見張り役を最大 1 つに保つための管理
+_guardian_lock = threading.Lock()
+_guardian_proc: subprocess.Popen | None = None
+
+
 class WindowsExplorerBackend:
-    """Windows 実機向けの explorer.exe 制御・回復バックエンド。"""
+    """Windows 実機向けの explorer.exe 制御・回復バックエンド。
 
-    def is_explorer_running(self) -> bool:
-        for proc in psutil.process_iter(["name"]):
-            try:
-                if (proc.info.get("name") or "").lower() == "explorer.exe":
-                    return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        return False
+    - 現在の Windows セッションのみ対象 (セッション ID 一致 + Shell_TrayWnd の有無)。
+    - explorer.exe を強制終了しない (0x5B4 正規終了と SW_HIDE のみ)。
+    - HKLM には一切触れない。
+    """
 
-    def post_exit_explorer(self) -> bool:
-        """タスクバー (`Shell_TrayWnd`) に正規の終了メッセージ `0x5B4` を送る。"""
-        if sys.platform != "win32":
-            return False
-        from ctypes import wintypes
+    def __init__(
+        self,
+        *,
+        find_tray_fn: Callable[[], int] | None = None,
+        session_id_fn: Callable[[int], int | None] = pid_session_id,
+        my_session_fn: Callable[[], int | None] = current_session_id,
+        process_iter_fn: Callable = psutil.process_iter,
+    ) -> None:
+        self._find_tray_fn = find_tray_fn
+        self._session_id_fn = session_id_fn
+        self._my_session_fn = my_session_fn
+        self._process_iter_fn = process_iter_fn
 
-        user32 = ctypes.windll.user32
-        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
-        user32.FindWindowW.restype = wintypes.HWND
-        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        user32.PostMessageW.restype = wintypes.BOOL
-        hwnd = user32.FindWindowW("Shell_TrayWnd", None)
-        if not hwnd:
-            return False
-        return bool(user32.PostMessageW(hwnd, WM_EXIT_EXPLORER, 0, 0))
-
-    def close_explorer_windows(self) -> int:
-        """開いているフォルダウィンドウ (`CabinetWClass` / `ExploreWClass`) に `WM_CLOSE` を送る。"""
+    def _find_shell_tray_hwnd(self) -> int:
+        if self._find_tray_fn is not None:
+            return int(self._find_tray_fn() or 0)
         if sys.platform != "win32":
             return 0
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        return int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+
+    def current_session_explorer_pids(self) -> list[int]:
+        """現在のセッションに属する explorer.exe の PID のみ返す (他セッションは絶対に返さない)。"""
+        return current_session_pids_by_name(
+            ("explorer.exe",),
+            session_id_fn=self._session_id_fn,
+            my_session_fn=self._my_session_fn,
+            process_iter_fn=self._process_iter_fn,
+        )
+
+    def is_explorer_running(self) -> bool:
+        """現在のセッションで explorer.exe (シェル) が動いているか。
+
+        FindWindowW('Shell_TrayWnd') は現在のインタラクティブデスクトップ固有なので、
+        他ユーザーの explorer.exe を誤認しない。プロセス列挙も現在のセッション ID に限定する。
+        """
+        if self._find_shell_tray_hwnd():
+            return True
+        return bool(self.current_session_explorer_pids())
+
+    def post_exit_explorer(self) -> bool:
+        """現在のセッションのタスクバー (`Shell_TrayWnd`) に正規終了メッセージ `0x5B4` を送る。"""
+        if sys.platform != "win32":
+            return False
+        from ctypes import wintypes
+
+        hwnd = self._find_shell_tray_hwnd()
+        if not hwnd:
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.PostMessageW.restype = wintypes.BOOL
+        return bool(user32.PostMessageW(wintypes.HWND(hwnd), WM_EXIT_EXPLORER, 0, 0))
+
+    def close_explorer_windows(self) -> int:
+        """現在のセッションのフォルダウィンドウ (`CabinetWClass` / `ExploreWClass`) に `WM_CLOSE` を送る。"""
+        if sys.platform != "win32":
+            return 0
+        from ctypes import wintypes
+
+        my_sid = self._my_session_fn()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
         user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         user32.PostMessageW.restype = wintypes.BOOL
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -211,44 +749,17 @@ class WindowsExplorerBackend:
 
         def visit(hwnd, _lparam):
             if user32.GetClassNameW(hwnd, buf, 128) and buf.value in ("CabinetWClass", "ExploreWClass"):
+                if my_sid is not None:
+                    pid = wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value and self._session_id_fn(int(pid.value)) != my_sid:
+                        return True
                 if user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
                     sent[0] += 1
             return True
 
         user32.EnumWindows(enum_proc(visit), 0)
         return sent[0]
-
-    def terminate_explorer(self, timeout: float) -> list[str]:
-        targets = []
-        for proc in psutil.process_iter(["name"]):
-            try:
-                if (proc.info.get("name") or "").lower() == "explorer.exe":
-                    targets.append(proc)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        if not targets:
-            return []
-        errors: list[str] = []
-        for proc in targets:
-            try:
-                proc.terminate()
-            except psutil.NoSuchProcess:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"explorer.exe (pid={proc.pid}) の終了に失敗: {exc}")
-        _, alive = psutil.wait_procs(targets, timeout=timeout)
-        for proc in alive:
-            try:
-                proc.kill()
-            except psutil.NoSuchProcess:
-                pass
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"explorer.exe (pid={proc.pid}) の強制終了に失敗: {exc}")
-        if alive:
-            _, still = psutil.wait_procs(alive, timeout=min(timeout, 2.0))
-            for proc in still:
-                errors.append(f"explorer.exe (pid={proc.pid}) が終了しませんでした")
-        return errors
 
     def start_explorer(self) -> None:
         if sys.platform != "win32":
@@ -260,12 +771,12 @@ class WindowsExplorerBackend:
         subprocess.Popen(cmd, creationflags=flags)
 
     def set_taskbar_visible(self, visible: bool) -> bool:
-        """フォールバック: タスクバーウィンドウの表示/非表示を切り替える。"""
+        """タスクバーウィンドウの表示/非表示を切り替える (現在のデスクトップのみ)。"""
         if sys.platform != "win32":
             return False
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
         user32.FindWindowW.restype = wintypes.HWND
         user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -279,7 +790,6 @@ class WindowsExplorerBackend:
             if hwnd:
                 user32.ShowWindow(hwnd, cmd)
                 changed = True
-        # マルチモニターで 2 つ目以降の Shell_SecondaryTrayWnd がある場合に備える
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         buf = ctypes.create_unicode_buffer(128)
 
@@ -292,26 +802,6 @@ class WindowsExplorerBackend:
 
         user32.EnumWindows(enum_proc(visit), 0)
         return changed
-
-    def get_auto_restart_shell(self) -> int | None:
-        if winreg is None:
-            return None
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, WINLOGON_KEY) as key:
-                val, _ = winreg.QueryValueEx(key, AUTO_RESTART_SHELL_VALUE)
-                return int(val)
-        except (OSError, TypeError, ValueError):
-            return None
-
-    def set_auto_restart_shell(self, value: int) -> bool:
-        if winreg is None:
-            return False
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, WINLOGON_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, AUTO_RESTART_SHELL_VALUE, 0, winreg.REG_DWORD, int(value))
-            return True
-        except OSError:
-            return False
 
     def register_logon_recovery(self, command: str) -> bool:
         if winreg is None:
@@ -333,21 +823,42 @@ class WindowsExplorerBackend:
         except OSError:
             pass
 
-    def spawn_crash_guardian(self, parent_pid: int, home: Path) -> bool:
+    def spawn_crash_guardian(self, parent_pid: int, home: Path, session_token: str) -> bool:
+        global _guardian_proc
         if sys.platform != "win32":
             return False
-        args = build_watcher_args(parent_pid, home)
-        flags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
+        with _guardian_lock:
+            # 既に生きている見張り役がいれば増やさない (予約ごとに増殖させない)
+            if _guardian_proc is not None and _guardian_proc.poll() is None:
+                return True
+            args = build_watcher_args(parent_pid, home, session_token=session_token)
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+            try:
+                _guardian_proc = subprocess.Popen(args, creationflags=flags, close_fds=True)
+                return True
+            except OSError as exc:
+                log.warning("explorer 回復の監視プロセスを起動できませんでした: %s", exc)
+                return False
+
+    def stop_crash_guardian(self) -> None:
+        """セッション終了時に見張り役を確実に片づける (ロックファイル削除でも 1 秒以内に自発終了する)。"""
+        global _guardian_proc
+        with _guardian_lock:
+            proc = _guardian_proc
+            _guardian_proc = None
+        if proc is None or proc.poll() is not None:
+            return
         try:
-            subprocess.Popen(args, creationflags=flags, close_fds=True)
-            return True
-        except OSError as exc:
-            log.warning("explorer 回復の監視プロセスを起動できませんでした: %s", exc)
-            return False
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
@@ -378,14 +889,13 @@ def _register_atexit(lock: "ExplorerLock") -> None:
 
 
 class ExplorerLock:
-    """貸し出し中だけ explorer.exe (タスクバー・スタートメニュー) を止め、終了時に必ず戻す。
+    """貸し出し中だけ現在セッションの explorer.exe (タスクバー・スタートメニュー) を止め、終了時に必ず戻す。
 
-    - 止める前に必ず記録ファイル (`explorer_lock.json`)・ログオン時回復 (`RunOnce`)・
-      親監視ガードプロセスを張ってから `explorer.exe` を閉じる。
-    - まず `0x5B4` (正規終了) で閉じるため、管理者権限なし・`AutoRestartShell` 書き換えなしで
-      自動再起動を避けられる。
-    - それでも `explorer.exe` が残る／自動再起動した場合は、`AutoRestartShell` の一時変更
-      (管理者権限があるときのみ・元の値を記録して必ず復元) またはタスクバー非表示 + 監視再停止で対処する。
+    - HKLM は一切書き換えない。explorer.exe は強制終了しない (0x5B4 正規終了 + タスクバー非表示のみ)。
+    - 止める前に必ず記録ファイル (`explorer_lock.json`, fsync 付き)・ログオン時回復 (`RunOnce`)・
+      単一の親監視ガードプロセスを張ってから `explorer.exe` を閉じる。
+    - 戻す処理 (`restore`) はロックファイルがあれば中身が壊れていても無条件に全部戻し、
+      プロセス間ロック (`recovery_mutex`) で競合を防ぐ。
     """
 
     def __init__(
@@ -407,7 +917,8 @@ class ExplorerLock:
         self.restore_timeout = restore_timeout
         self.spawn_guardian = spawn_guardian
         self.register_atexit_hook = register_atexit_hook
-        self._guardian_spawned = False
+        self._state_lock = threading.RLock()
+        self._released = False
 
     def is_locked(self) -> bool:
         return self.lock_file.exists()
@@ -419,7 +930,7 @@ class ExplorerLock:
             return {}
 
     def _save_state(self, state: dict) -> None:
-        _write_json(self.lock_file, state)
+        _write_json_durable(self.lock_file, state)
 
     def _wait_for_explorer(self, want_running: bool, timeout: float, step: float = 0.2) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -431,217 +942,266 @@ class ExplorerLock:
             self.backend.sleep(min(step, max(0.0, deadline - time.monotonic())))
 
     def apply(self, session_id: str = "") -> list[str]:
-        """explorer.exe を止める (何度呼んでも安全。前の異常終了の記録があれば元の設定値を引き継ぐ)。"""
-        warnings: list[str] = []
-        existing = self._load_state()
-        state = {
-            "active": True,
-            "stopped_at": existing.get("stopped_at") or dt.datetime.now().isoformat(timespec="seconds"),
-            "owner_pid": os.getpid(),
-            "session_id": session_id or existing.get("session_id", ""),
-            # 2 回目以降の呼び出し・クラッシュ後でも元の AutoRestartShell 値を失わない
-            "auto_restart_shell_modified": bool(existing.get("auto_restart_shell_modified", False)),
-            "auto_restart_shell_original": existing.get("auto_restart_shell_original"),
-            "taskbar_hidden": bool(existing.get("taskbar_hidden", False)),
-            "runonce_registered": bool(existing.get("runonce_registered", False)),
-        }
-        try:
-            self._save_state(state)
-        except OSError as exc:
-            msg = f"explorer 停止の記録ファイルを書けませんでした (安全のため explorer.exe は止めません): {exc}"
-            log.warning(msg)
-            return [msg]
-
-        if self.register_atexit_hook:
-            _register_atexit(self)
-
-        # 1. 止める前にログオン時回復 (RunOnce) を登録する
-        cmd = build_recovery_command(self.home)
-        if self.backend.register_logon_recovery(cmd):
-            state["runonce_registered"] = True
-            self._save_state(state)
-        else:
-            warnings.append("Windows サインイン時の explorer 回復を登録できませんでした (次回起動時の回復は有効です)")
-
-        # 2. 親プロセス監視ガードを起動 (Agent が強制終了しても即座に explorer を戻す)
-        if self.spawn_guardian and not self._guardian_spawned:
-            self._guardian_spawned = self.backend.spawn_crash_guardian(os.getpid(), self.home)
-
-        if not self.backend.is_explorer_running():
-            log.info("explorer.exe はすでに停止しています")
-            return warnings
-
-        # 3. まず正規終了 (0x5B4) で閉じる (AutoRestartShell=1 でも自動再起動せず、管理者権限も不要)
-        self.backend.close_explorer_windows()
-        sent = self.backend.post_exit_explorer()
-        stopped = self._wait_for_explorer(False, self.graceful_timeout if sent else 0.0)
-        if stopped and self.recheck_delay > 0:
-            self.backend.sleep(self.recheck_delay)
-            stopped = not self.backend.is_explorer_running()
-
-        if stopped:
-            log.info("貸し出し中のため explorer.exe (タスクバー・スタートメニュー) を停止しました")
-            return warnings
-
-        # 4. 正規終了で止まらなかった／AutoRestartShell=1 で自動再起動した場合のフォールバック
-        log.warning("explorer.exe の正規終了後も残っているため、AutoRestartShell 対策とフォールバックを行います")
-        auto_restart = self.backend.get_auto_restart_shell()
-        if auto_restart not in (None, 0) and not state["auto_restart_shell_modified"]:
-            # 先に元の値を記録してから書き換える (途中で落ちても元の値に戻せる)
-            state["auto_restart_shell_original"] = auto_restart
-            state["auto_restart_shell_modified"] = True
-            self._save_state(state)
-            if not self.backend.set_auto_restart_shell(0):
-                state["auto_restart_shell_modified"] = False
-                state["auto_restart_shell_original"] = None
+        """現在セッションの explorer.exe を正規終了 (0x5B4) で止める。"""
+        with self._state_lock:
+            self._released = False
+            warnings: list[str] = []
+            existing = self._load_state()
+            session_token = existing.get("session_token") or uuid.uuid4().hex
+            state = {
+                "active": True,
+                "stopped_at": existing.get("stopped_at") or dt.datetime.now().isoformat(timespec="seconds"),
+                "owner_pid": os.getpid(),
+                "session_id": session_id or existing.get("session_id", ""),
+                "session_token": session_token,
+                "runonce_registered": bool(existing.get("runonce_registered", False)),
+            }
+            try:
                 self._save_state(state)
-                log.info("管理者権限がないため AutoRestartShell は変更しません (監視とタスクバー非表示で対処します)")
+            except OSError as exc:
+                msg = f"explorer 停止の記録ファイルを書けませんでした (安全のため explorer.exe は止めません): {exc}"
+                log.warning(msg)
+                return [msg]
 
-        term_errors = self.backend.terminate_explorer(timeout=2.0)
-        if term_errors:
-            warnings.extend(term_errors)
-        stopped = self._wait_for_explorer(False, 1.5)
-        if stopped and self.recheck_delay > 0:
-            self.backend.sleep(self.recheck_delay)
-            stopped = not self.backend.is_explorer_running()
+            if self.register_atexit_hook:
+                _register_atexit(self)
 
-        if stopped:
-            log.info("貸し出し中のため explorer.exe を停止しました")
+            # 1. 止める前にログオン時回復 (RunOnce) を登録する
+            cmd = build_recovery_command(self.home)
+            if self.backend.register_logon_recovery(cmd):
+                state["runonce_registered"] = True
+                try:
+                    self._save_state(state)
+                except OSError:
+                    pass
+            else:
+                warnings.append("Windows サインイン時の explorer 回復を登録できませんでした (次回起動時の回復は有効です)")
+
+            # 2. 親プロセス監視ガードを起動 (同一プロセス内で最大 1 つ)
+            if self.spawn_guardian:
+                self.backend.spawn_crash_guardian(os.getpid(), self.home, session_token)
+
+            if not self.backend.is_explorer_running():
+                log.info("explorer.exe はすでに停止しています")
+                return warnings
+
+            # 3. 正規終了 (0x5B4) で閉じる (HKLM AutoRestartShell を触らず、強制終了もしない)
+            self.backend.close_explorer_windows()
+            sent = self.backend.post_exit_explorer()
+            stopped = self._wait_for_explorer(False, self.graceful_timeout if sent else 0.0)
+            if stopped and self.recheck_delay > 0:
+                self.backend.sleep(self.recheck_delay)
+                stopped = not self.backend.is_explorer_running()
+
+            if stopped:
+                log.info("貸し出し中のため explorer.exe (タスクバー・スタートメニュー) を停止しました")
+                return warnings
+
+            # 4. 正規終了で閉じきらない／OS が自動再起動した場合は、強制終了せずタスクバー非表示 + 監視で対処
+            self.backend.set_taskbar_visible(False)
+            msg = "explorer.exe が自動再起動したため、タスクバー非表示と監視で抑止しています"
+            log.warning(msg)
+            warnings.append(msg)
             return warnings
-
-        # 5. 非管理者かつ AutoRestartShell=1 で即復活した環境向けの多層防御: タスクバーを非表示にする
-        if self.backend.set_taskbar_visible(False):
-            state["taskbar_hidden"] = True
-            self._save_state(state)
-        msg = "explorer.exe が自動再起動したため、タスクバー非表示と監視で抑止しています"
-        log.warning(msg)
-        warnings.append(msg)
-        return warnings
 
     def ensure_stopped(self) -> list[str]:
-        """貸し出し中の定期監視: explorer.exe が復活していたら再度閉じる。"""
-        if not self.is_locked() or not self.backend.is_explorer_running():
+        """貸し出し中の定期監視: 片づけ開始前のみ、explorer.exe が復活していたら正規終了で再度閉じる。"""
+        with self._state_lock:
+            if self._released or not self.is_locked() or not self.backend.is_explorer_running():
+                return []
+            log.warning("貸し出し中に explorer.exe が再起動していたため、再度停止します")
+            self.backend.close_explorer_windows()
+            sent = self.backend.post_exit_explorer()
+            if sent and self._wait_for_explorer(False, 2.0):
+                return []
+            self.backend.set_taskbar_visible(False)
             return []
-        log.warning("貸し出し中に explorer.exe が再起動していたため、再度停止します")
-        self.backend.close_explorer_windows()
-        sent = self.backend.post_exit_explorer()
-        if sent and self._wait_for_explorer(False, 2.0):
-            return []
-        state = self._load_state()
-        if self.backend.set_taskbar_visible(False):
-            state["taskbar_hidden"] = True
-            try:
-                self._save_state(state)
-            except OSError:
-                pass
-        return []
+
+    def mark_released(self) -> None:
+        """片づけ・非常停止の開始を即座に宣言し、以降 ensure_stopped が再停止しないようにする。"""
+        with self._state_lock:
+            self._released = True
 
     def restore(self) -> list[str]:
-        """explorer.exe とタスクバー・AutoRestartShell・ログオン回復を必ず元に戻す。"""
-        if not self.lock_file.exists():
-            return []
-        problems: list[str] = []
-        state = self._load_state()
+        """ロックファイルがあれば中身が壊れていても無条件に全部 (タスクバー表示・explorer・RunOnce) を戻す。"""
+        with self._state_lock:
+            self._released = True
+            with recovery_mutex(self.home):
+                if not self.lock_file.exists():
+                    return []
+                problems: list[str] = []
 
-        # 1. AutoRestartShell を変更していれば必ず元に戻す
-        if state.get("auto_restart_shell_modified"):
-            original = state.get("auto_restart_shell_original")
-            target_val = 1 if original is None else int(original)
-            if not self.backend.set_auto_restart_shell(target_val):
-                msg = f"AutoRestartShell を元の値 ({target_val}) に戻せませんでした"
-                log.error(msg)
-                problems.append(msg)
-            else:
-                log.info("AutoRestartShell を元の値 (%d) に戻しました", target_val)
-
-        # 2. タスクバーを非表示にしていれば必ず再表示する
-        if state.get("taskbar_hidden"):
-            try:
-                self.backend.set_taskbar_visible(True)
-            except Exception as exc:  # noqa: BLE001
-                problems.append(f"タスクバーの再表示に失敗: {exc}")
-
-        # 3. explorer.exe が止まっていれば起動して、立ち上がったことを確かめる (最大 2 回試す)
-        explorer_ok = self.backend.is_explorer_running()
-        if not explorer_ok:
-            for attempt in range(2):
+                # 1. ロックファイルが壊れていても無条件にタスクバーを再表示する
                 try:
-                    self.backend.start_explorer()
+                    self.backend.set_taskbar_visible(True)
                 except Exception as exc:  # noqa: BLE001
-                    log.error("explorer.exe の再起動に失敗 (%d/2): %s", attempt + 1, exc)
-                    if attempt == 1:
-                        problems.append(f"explorer.exe を元に戻せませんでした: {exc}")
-                    continue
-                if self._wait_for_explorer(True, self.restore_timeout):
-                    explorer_ok = True
-                    log.info("explorer.exe (タスクバー・スタートメニュー) を元に戻しました")
-                    break
-            if not explorer_ok and not problems:
-                msg = "explorer.exe の再起動を確認できませんでした"
-                log.error(msg)
-                problems.append(msg)
+                    problems.append(f"タスクバーの再表示に失敗: {exc}")
 
-        # 4. すべて戻せたときだけ記録ファイルと RunOnce を消す (失敗時は次回起動・サインイン時に再試行)
-        if not problems:
-            try:
-                self.backend.clear_logon_recovery()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("RunOnce の削除に失敗: %s", exc)
-            try:
-                self.lock_file.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                problems.append(f"explorer 停止の記録ファイルを消せませんでした: {exc}")
-        self._guardian_spawned = False
-        return problems
+                # 2. 現在セッションで explorer.exe が止まっていれば起動して立ち上がりを確認 (最大 2 回)
+                explorer_ok = self.backend.is_explorer_running()
+                if not explorer_ok:
+                    for attempt in range(2):
+                        try:
+                            self.backend.start_explorer()
+                        except Exception as exc:  # noqa: BLE001
+                            log.error("explorer.exe の再起動に失敗 (%d/2): %s", attempt + 1, exc)
+                            if attempt == 1:
+                                problems.append(f"explorer.exe を元に戻せませんでした: {exc}")
+                            continue
+                        if self._wait_for_explorer(True, self.restore_timeout):
+                            explorer_ok = True
+                            log.info("explorer.exe (タスクバー・スタートメニュー) を元に戻しました")
+                            break
+                    if not explorer_ok and not problems:
+                        msg = "explorer.exe の再起動を確認できませんでした"
+                        log.error(msg)
+                        problems.append(msg)
+
+                # 3. すべて戻せたときだけ RunOnce とロックファイルを消し、見張り役も終了させる
+                if not problems:
+                    try:
+                        self.backend.clear_logon_recovery()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("RunOnce の削除に失敗: %s", exc)
+                    try:
+                        self.lock_file.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        problems.append(f"explorer 停止の記録ファイルを消せませんでした: {exc}")
+                    try:
+                        self.backend.stop_crash_guardian()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return problems
 
 
-def wait_for_parent_exit(parent_pid: int) -> None:
-    """Windows のプロセスハンドルで親プロセスの終了を待機する (CPU 消費ゼロ)。"""
+# ---------------------------------------------------------------------------
+# 親プロセス監視ガード (--watch-parent)
+# ---------------------------------------------------------------------------
+
+
+def _lock_belongs_to_watcher(lock_file: Path, parent_pid: int, session_token: str) -> bool:
+    """監視対象セッションのロックがまだ残っているか。消えていれば監視を終了してよい。"""
+    if not lock_file.exists():
+        return False
+    try:
+        state = _read_json(lock_file)
+    except (OSError, ValueError):
+        # 壊れたロックファイルは親が生きていれば監視継続・親が死んだら回復対象とする
+        return True
+    owner = state.get("owner_pid")
+    if owner is not None and int(owner) != int(parent_pid):
+        return False
+    if session_token and state.get("session_token") and state.get("session_token") != session_token:
+        return False
+    return True
+
+
+def wait_for_parent_exit(
+    parent_pid: int,
+    lock_file: Path | None = None,
+    session_token: str = "",
+    *,
+    poll_interval_ms: int = 1000,
+    open_process_fn: Callable[[int], tuple[int, int]] | None = None,
+    wait_single_fn: Callable[[int, int], int] | None = None,
+    close_handle_fn: Callable[[int], None] | None = None,
+    pid_exists_fn: Callable[[int], bool] = psutil.pid_exists,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str:
+    """親プロセスの終了を待機し、結果を返す: 'exited' / 'cancelled' / 'inaccessible'。
+
+    - OpenProcess がアクセス拒否 (ERROR_ACCESS_DENIED=5) などで失敗した場合に
+      「親が死んだ」と誤判定して全解除しない。
+    - ロックファイルが消えた (セッションが正常終了した) 場合は 1 秒以内に 'cancelled' で終了し、
+      見張り役が居残らないようにする。
+    """
     if parent_pid <= 0:
-        return
-    if sys.platform == "win32":
-        from ctypes import wintypes
+        return "inaccessible"
 
-        kernel32 = ctypes.windll.kernel32
-        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        kernel32.WaitForSingleObject.restype = wintypes.DWORD
-        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+    def still_needed() -> bool:
+        return True if lock_file is None else _lock_belongs_to_watcher(lock_file, parent_pid, session_token)
+
+    if sys.platform == "win32" or open_process_fn is not None:
+        if open_process_fn is None:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            def _open(pid: int) -> tuple[int, int]:
+                h = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+                return int(h or 0), (0 if h else int(ctypes.get_last_error()))
+
+            def _wait(h: int, ms: int) -> int:
+                return int(kernel32.WaitForSingleObject(wintypes.HANDLE(h), wintypes.DWORD(ms)))
+
+            def _close(h: int) -> None:
+                kernel32.CloseHandle(wintypes.HANDLE(h))
+
+            open_process_fn = _open
+            wait_single_fn = _wait
+            close_handle_fn = _close
+
+        handle, err = open_process_fn(parent_pid)
         if not handle:
-            return
+            if err == ERROR_INVALID_PARAMETER and not pid_exists_fn(parent_pid):
+                return "exited"
+            if err == ERROR_ACCESS_DENIED:
+                log.warning("親プロセス (pid=%d) の監視権限がないため (ERROR_ACCESS_DENIED)、回復を発動せず終了します", parent_pid)
+                return "inaccessible"
+            if not pid_exists_fn(parent_pid):
+                return "exited"
+            log.warning("OpenProcess(pid=%d) に失敗 (error=%d)。親は生存中のため誤回復しません", parent_pid, err)
+            return "inaccessible"
+
         try:
-            kernel32.WaitForSingleObject(handle, INFINITE)
+            assert wait_single_fn is not None
+            while True:
+                rc = wait_single_fn(handle, poll_interval_ms)
+                if rc == WAIT_OBJECT_0:
+                    return "exited"
+                if rc == WAIT_TIMEOUT:
+                    if not still_needed():
+                        return "cancelled"
+                    continue
+                # 予期しない待機エラー (WAIT_FAILED 等): 生存確認して誤回復を防ぐ
+                return "exited" if not pid_exists_fn(parent_pid) else "inaccessible"
         finally:
-            kernel32.CloseHandle(handle)
-        return
-    while psutil.pid_exists(parent_pid):
-        time.sleep(0.5)
+            if close_handle_fn is not None:
+                close_handle_fn(handle)
+
+    while pid_exists_fn(parent_pid):
+        if not still_needed():
+            return "cancelled"
+        sleep_fn(poll_interval_ms / 1000.0)
+    return "exited"
 
 
 def run_parent_watcher(
     parent_pid: int,
     home: Path,
     *,
+    session_token: str = "",
     recover_fn: Callable[[Path], list[str]],
-    wait_fn: Callable[[int], None] = wait_for_parent_exit,
+    wait_fn: Callable[..., str] | None = None,
 ) -> list[str]:
-    """親 Agent の終了を待ち、ロックファイルが残っていれば強制クラッシュと判断して回復する。"""
-    wait_fn(parent_pid)
+    """親 Agent の終了を待ち、親が本当に終了してロックファイルが残っているときだけ回復する。"""
     lock_file = home / EXPLORER_LOCK_FILENAME
-    if not lock_file.exists():
+    if wait_fn is None:
+        outcome = wait_for_parent_exit(parent_pid, lock_file=lock_file, session_token=session_token)
+    else:
+        outcome = wait_fn(parent_pid)
+    if outcome != "exited":
         return []
-    try:
-        state = _read_json(lock_file)
-    except (OSError, ValueError):
-        state = {}
-    owner = state.get("owner_pid")
-    if owner is not None and int(owner) != int(parent_pid):
-        # すでに別の新しい Agent が管理を引き継いでいる
-        return []
-    log.warning("Agent (pid=%d) が後片づけ前に終了したため、デスクトップ環境を自動回復します", parent_pid)
-    return recover_fn(home)
+    with recovery_mutex(home):
+        if not _lock_belongs_to_watcher(lock_file, parent_pid, session_token):
+            return []
+        log.warning("Agent (pid=%d) が後片づけ前に終了したため、デスクトップ環境を自動回復します", parent_pid)
+        return recover_fn(home)
