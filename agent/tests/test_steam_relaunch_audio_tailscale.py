@@ -52,6 +52,38 @@ class SteamLogParseTest(unittest.TestCase):
             self.assertEqual(text3, "new\n")
             self.assertEqual(offset3, log_path.stat().st_size)
 
+    def test_steam_is_ready_ignores_old_or_dead_pid(self):
+        """steam_is_ready は再起動前の古い PID や存在しない PID で True を返さない。"""
+        reg_values = {"pid": 100, "ActiveUser": 99999}
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        fake_winreg = mock.Mock()
+        fake_winreg.HKEY_CURRENT_USER = 1
+        fake_winreg.OpenKey.return_value = FakeKey()
+        fake_winreg.QueryValueEx.side_effect = lambda _k, name: (reg_values[name], 4)
+        live = [SimpleNamespace(pid=200, info={"name": "steam.exe"})]
+
+        with mock.patch.object(h.sys, "platform", "win32"), \
+                mock.patch.object(h, "winreg", fake_winreg), \
+                mock.patch.object(h, "_find_processes", return_value=live):
+            # 再起動前の古い PID (100) は False
+            self.assertFalse(h.steam_is_ready(exclude_pids={100}))
+            # 実在する steam.exe (200) と一致しない PID (555) は False
+            reg_values["pid"] = 555
+            self.assertFalse(h.steam_is_ready(exclude_pids={100}))
+            # 新しい PID (200) かつ ActiveUser > 0 で初めて True
+            reg_values["pid"] = 200
+            self.assertTrue(h.steam_is_ready(exclude_pids={100}))
+            # ActiveUser == 0 (ログイン前) は False
+            reg_values["ActiveUser"] = 0
+            self.assertFalse(h.steam_is_ready(exclude_pids={100}))
+
 
 class SteamRestartRecoveryTest(unittest.TestCase):
     VR_OK = "[SteamVR] Initialized. Connected to oculus(oculus_virtualdesktop) : Meta Quest 3\n"
@@ -107,7 +139,7 @@ class SteamRestartRecoveryTest(unittest.TestCase):
             mock.patch.object(h.subprocess, "Popen", side_effect=fake_popen),
             mock.patch.object(h, "kill_processes", side_effect=fake_kill),
             mock.patch.object(h, "is_process_running", side_effect=lambda names: bool({n.lower() for n in self.running} & {n.lower() for n in names})),
-            mock.patch.object(h, "steam_is_ready", side_effect=lambda: self.steam_ready_value),
+            mock.patch.object(h, "steam_is_ready", side_effect=lambda *_a, **_k: self.steam_ready_value),
             mock.patch.object(h, "check_vd_tailscale", return_value=(None, [])),
         ):
             p.start()
@@ -164,8 +196,10 @@ class SteamRestartRecoveryTest(unittest.TestCase):
         self.assertIn("vrserver.exe", self.running)
         self.assertEqual(self.opened, [h.DEFAULT_VRCHAT_TARGET, h.DEFAULT_VRCHAT_TARGET])
         self.assertIn(h.STEAM_RESTARTING_PROBLEM, self.problems)
+        # 再起動が完了して VRChat を起動し直した時点で「再起動しています」の案内は消える
+        self.assertEqual(self.problems[-1], "")
 
-        # VRChat が立ち上がれば「再起動しています」の案内は消える
+        # 次の確認でも問題なしのまま
         agent._check_vrchat()
         self.assertEqual(self.problems[-1], "")
 
@@ -272,6 +306,81 @@ class SteamRestartRecoveryTest(unittest.TestCase):
         self._append_steam_log(self.LOG_ERR16)
         agent._check_vrchat()
         self.assertEqual(self.popen_cmds, [])
+
+    def test_default_shutdown_timeout_covers_real_lg_14s_timing(self):
+        self.assertGreaterEqual(h.AgentConfig(duration_min=10).steam_shutdown_timeout_sec, 45.0)
+
+    def test_may_launch_re_evaluated_after_steam_restart_when_quest_reconnects_or_disconnects(self):
+        # ケース A: 再起動開始時に Quest が切れていて、再起動完了までに再接続したら即起動する
+        agent = self._agent()
+        agent._check_vrchat()  # 初回起動
+        self.running.discard("VirtualDesktop.Server.exe")  # 再起動開始前に一時切断
+        self._append_steam_log(self.LOG_ERR16)
+
+        orig_restart = agent._restart_steam
+
+        def restart_and_reconnect():
+            ok = orig_restart()
+            self.running.add("VirtualDesktop.Server.exe")  # 再起動中に Quest が再接続
+            return ok
+
+        self.open_starts_vrchat = True
+        with mock.patch.object(agent, "_restart_steam", side_effect=restart_and_reconnect):
+            agent._check_vrchat()
+        self.assertEqual(len(self.opened), 2)
+        self.assertIn("VRChat.exe", self.running)
+        self.assertEqual(self.problems[-1], "")
+
+        # ケース B: 再起動中に Quest が切断されたら案内を消して未起動状態に戻し、再接続ですぐ起動する
+        self.running = {"steam.exe", "VirtualDesktop.Server.exe"}
+        self.opened.clear()
+        self.problems.clear()
+        self.open_starts_vrchat = False
+        agent2 = self._agent(vrchat_start_timeout_sec=180.0)
+        agent2._check_vrchat()
+        self._append_steam_log(self.LOG_ERR16)
+
+        orig_restart2 = agent2._restart_steam
+
+        def restart_and_disconnect():
+            ok = orig_restart2()
+            self.running.discard("VirtualDesktop.Server.exe")  # 再起動中に Quest 切断
+            return ok
+
+        with mock.patch.object(agent2, "_restart_steam", side_effect=restart_and_disconnect):
+            agent2._check_vrchat()
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.problems[-1], "")  # 「立ち上げ直しています」は消える
+        self.assertIsNone(agent2._vrchat_launched_at)  # 180 秒待ちにならない
+
+        # Quest がつながり直したら即座に VRChat を起動する
+        self.running.add("VirtualDesktop.Server.exe")
+        self.open_starts_vrchat = True
+        agent2._check_vrchat()
+        self.assertEqual(len(self.opened), 2)
+        self.assertIn("VRChat.exe", self.running)
+
+    def test_steamvr_exiting_during_steam_shutdown_recovers_driver_and_lock(self):
+        agent = self._agent()
+        agent._vr["steamvr_since"] = 123.0
+        self.running.update({"vrmonitor.exe", "vrserver.exe", "vrcompositor.exe"})
+        orig_popen = h.subprocess.Popen.side_effect
+
+        def popen_that_also_stops_steamvr(cmd, cwd=None):
+            res = orig_popen(cmd, cwd=cwd)
+            if "-shutdown" in cmd:
+                self.running.difference_update({"vrmonitor.exe", "vrserver.exe", "vrcompositor.exe"})
+            return res
+
+        with mock.patch.object(h.HostAgent, "_guards_steam", return_value=True), \
+                mock.patch.object(h.subprocess, "Popen", side_effect=popen_that_also_stops_steamvr), \
+                mock.patch.object(agent, "_recover_vd_steamvr_driver") as recover_vd, \
+                mock.patch.object(agent.steamvr_lock, "is_applied", return_value=False), \
+                mock.patch.object(agent.steamvr_lock, "apply", return_value=[]) as apply_lock:
+            self.assertTrue(agent._restart_steam())
+        self.assertIsNone(agent._vr["steamvr_since"])
+        recover_vd.assert_called_once()
+        apply_lock.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +550,87 @@ class AudioGuardVrchatFixTest(unittest.TestCase):
         self.assertFalse(sessions[0].is_system)
         self.assertTrue(sessions[1].is_system)
 
+    def test_vrchat_display_name_is_exact_match_and_vd_only_excludes_empty_endpoint(self):
+        # DisplayName に "vrchat" を部分一致で含む別アプリは VRChat 扱いせず消音する
+        self.audio.add_session("helper", 600, "helper.exe", "Virtual Desktop Audio",
+                               muted=False, volume=1.0, display_name="VRChat Helper Tool")
+        # 完全一致の "VRChat" は許可＋消音解除
+        self.audio.add_session("vrc_exact", 601, "", "Virtual Desktop Audio",
+                               muted=True, volume=0.3, display_name="VRChat")
+        # endpoint_name が空文字のセッションは vd_only=True の対象外 (誤って非 VD デバイスを触らない)
+        self.audio.add_session("vrc_unknown_ep", 602, "VRChat.exe", "",
+                               muted=True, volume=0.3)
+
+        self.assertEqual(self.guard.apply(), [])
+        self.assertTrue(self.audio.session_mute["helper"])
+        self.assertFalse(self.audio.session_mute["vrc_exact"])
+        self.assertEqual(self.audio.session_vol["vrc_exact"], 1.0)
+        self.assertTrue(self.audio.session_mute["vrc_unknown_ep"])  # vd_only=True では触らない
+
+        # restore (vd_only=False) では消音のまま残さない
+        self.assertEqual(self.guard.restore(), [])
+        self.assertFalse(self.audio.session_mute["vrc_unknown_ep"])
+        self.assertEqual(self.audio.session_vol["vrc_unknown_ep"], 1.0)
+
+    def test_preserves_original_session_mute_state_including_after_crash(self):
+        # 貸し出し前から消音だったアプリ・システム音は、終了後も消音のまま戻す
+        self.audio.add_session("discord", 501, "discord.exe", "Virtual Desktop Audio", muted=True, volume=1.0)
+        self.audio.add_session("chrome", 502, "chrome.exe", "Virtual Desktop Audio", muted=False, volume=1.0)
+        self.audio.add_session("sys", 0, "", "Virtual Desktop Audio", muted=True, volume=1.0, is_system=True)
+
+        self.assertEqual(self.guard.apply(), [])
+        self.assertTrue(self.audio.session_mute["discord"])
+        self.assertTrue(self.audio.session_mute["chrome"])
+        self.assertTrue(self.audio.session_mute["sys"])
+
+        # クラッシュ後に別インスタンスで restore しても元の状態に戻る
+        recovered = h.AudioGuard(self.home, backend_factory=lambda: self.audio)
+        self.assertEqual(recovered.restore(), [])
+        self.assertTrue(self.audio.session_mute["discord"])
+        self.assertFalse(self.audio.session_mute["chrome"])
+        self.assertTrue(self.audio.session_mute["sys"])
+        self.assertFalse(recovered.backup.exists())
+
+    def test_single_device_or_session_error_does_not_abort_remaining_audio_guard_work(self):
+        self.audio.ep_names["hdmi"] = "壊れた HDMI"
+        self.audio.ep_mute["hdmi"] = False
+        self.audio.add_session("vrc_broken", 400, "VRChat.exe", "Virtual Desktop Audio", muted=True, volume=0.0)
+        self.audio.add_session("vrc_ok", 401, "VRChat.exe", "Virtual Desktop Audio", muted=True, volume=0.2)
+        self.audio.add_session("app_broken", 500, "broken.exe", "Virtual Desktop Audio", muted=False, volume=1.0)
+        self.audio.add_session("app_ok", 501, "chrome.exe", "Virtual Desktop Audio", muted=False, volume=1.0)
+
+        orig_set_mute = self.audio.set_mute
+        orig_set_sess_mute = self.audio.set_session_mute
+
+        def flaky_ep_mute(eid, m):
+            if eid == "hdmi":
+                raise OSError("COMError device removed")
+            orig_set_mute(eid, m)
+
+        def flaky_sess_mute(key, m):
+            if key in ("vrc_broken", "app_broken"):
+                raise OSError("COMError session expired")
+            orig_set_sess_mute(key, m)
+
+        self.audio.set_mute = flaky_ep_mute
+        self.audio.set_session_mute = flaky_sess_mute
+
+        # 1 台・1 セッションが失敗しても、残りのスピーカー消音・他アプリ消音・VRChat 消音解除は完了する
+        problems = self.guard.apply()
+        self.assertTrue(problems)
+        self.assertTrue(self.audio.ep_mute["spk"])
+        self.assertTrue(self.audio.session_mute["app_ok"])
+        self.assertFalse(self.audio.session_mute["vrc_ok"])
+        self.assertEqual(self.audio.session_vol["vrc_ok"], 1.0)
+
+        # restore でも 1 件失敗しても残りの機器・アプリ・VRChat が復元される
+        self.audio.session_mute["vrc_ok"] = True
+        restore_problems = self.guard.restore()
+        self.assertTrue(restore_problems)
+        self.assertFalse(self.audio.ep_mute["spk"])
+        self.assertFalse(self.audio.session_mute["app_ok"])
+        self.assertFalse(self.audio.session_mute["vrc_ok"])
+
 
 # ---------------------------------------------------------------------------
 # 3. Virtual Desktop の通信相手が Tailscale (100.64.0.0/10) かの確認と表示
@@ -466,9 +656,13 @@ class TailscaleCheckTest(unittest.TestCase):
         h.STATUS = h.AgentStatus()
 
     def test_is_tailscale_ip_range(self):
-        for ok in ("100.64.0.1", "100.100.100.100", "100.127.255.254", "::ffff:100.64.5.6", "fd7a:115c:a1e0::1"):
+        for ok in ("100.64.0.1", "100.80.12.34", "100.127.255.254", "::ffff:100.64.5.6", "fd7a:115c:a1e0::1"):
             self.assertTrue(h.is_tailscale_ip(ok), ok)
-        for ng in ("100.63.255.255", "100.128.0.0", "192.168.1.50", "203.0.113.10", "127.0.0.1", "", "not-an-ip"):
+        # MagicDNS (100.100.100.100 / fd7a:115c:a1e0::53) は 100.64.0.0/10 内でも必ず除外
+        for ng in (
+            "100.100.100.100", "::ffff:100.100.100.100", "fd7a:115c:a1e0::53",
+            "100.63.255.255", "100.128.0.0", "192.168.1.50", "203.0.113.10", "127.0.0.1", "", "not-an-ip",
+        ):
             self.assertFalse(h.is_tailscale_ip(ng), ng)
 
     def test_vd_peer_ips_and_check_vd_tailscale(self):
@@ -476,28 +670,34 @@ class TailscaleCheckTest(unittest.TestCase):
             {"pid": 100, "name": "VirtualDesktop.Server.exe"},
             {"pid": 200, "name": "chrome.exe"},
         ]
-        # ループバック・他プロセス・HTTPS(443) を除外し、VD ストリーミングポートを優先
+        # ループバック・他プロセス・MagicDNS・DNS(53)・HTTPS(443)・STUN 等を除外し、確立済みの VD ポートだけ見る
         conns_ts = [
             _fake_conn(100, 50000, "127.0.0.1", 50001),
+            _fake_conn(100, 50001, "100.100.100.100", 53, status="", ctype=socket.SOCK_DGRAM),
             _fake_conn(100, 50002, "52.10.20.30", 443),
             _fake_conn(100, 38810, "100.80.12.34", 54321),
             _fake_conn(200, 50003, "203.0.113.99", 38810),
         ]
         self.assertEqual(h.check_vd_tailscale(conns_ts, procs), (True, ["100.80.12.34"]))
 
-        # Tailscale オフ (グローバル IP 経由)
+        # Tailscale オフ (グローバル IP 経由) + MagicDNS への DNS 通信があっても偽陰性にならない
         conns_direct = [
             _fake_conn(100, 50000, "127.0.0.1", 50001),
+            _fake_conn(100, 50001, "100.100.100.100", 53, status="", ctype=socket.SOCK_DGRAM),
             _fake_conn(100, 38810, "203.0.113.45", 60000),
         ]
         self.assertEqual(h.check_vd_tailscale(conns_direct, procs), (False, ["203.0.113.45"]))
 
-        # 相手のアドレスがまだ見えない (443 やループバックだけ) ときは None (誤警告しない)
-        conns_none = [
+        # VD 接続がまだ確立していない (SYN_RECV / LISTEN) や STUN・DNS・HTTPS だけのときは None (誤警告しない)
+        conns_unknown = [
             _fake_conn(100, 50000, "127.0.0.1", 50001),
+            _fake_conn(100, 50001, "100.100.100.100", 53, status="", ctype=socket.SOCK_DGRAM),
             _fake_conn(100, 50002, "52.10.20.30", 443),
+            _fake_conn(100, 50004, "34.1.2.3", 3478),  # STUN 等の VD ポート以外の通信
+            _fake_conn(100, 38810, "203.0.113.45", 60000, status="SYN_RECV"),  # 未確立
+            _fake_conn(100, 38810, "", 0, status="LISTEN"),  # 相手が空
         ]
-        self.assertEqual(h.check_vd_tailscale(conns_none, procs), (None, []))
+        self.assertEqual(h.check_vd_tailscale(conns_unknown, procs), (None, []))
 
     def test_host_agent_warns_and_clears_on_tailscale_reconnect(self):
         logs = self.root / "vrchat_logs"
@@ -600,9 +800,11 @@ class TailscaleCheckTest(unittest.TestCase):
                 f.write("[2026-12-09 23:22:00] GameAction [AppID 438100, ActionID 1] : LaunchApp failed with AppError_16\n")
             start_vrc[0] = True
             agent._check_vrchat()
-            self.assertEqual(problems[-1], h.STEAM_RESTARTING_PROBLEM)
+            # 再起動中に STEAM_RESTARTING_PROBLEM が出て、再起動完了で Tailscale 警告に戻る
+            self.assertIn(h.STEAM_RESTARTING_PROBLEM, problems)
+            self.assertEqual(problems[-1], h.TAILSCALE_WARNING)
 
-            # VRChat が動き出すと、一時的な Steam 再起動の案内から Tailscale 警告に戻る
+            # VRChat が動き出したあとも Tailscale 警告が維持される
             agent._check_vrchat()
             self.assertEqual(problems[-1], h.TAILSCALE_WARNING)
             self.assertEqual(h.STATUS.session_warning, h.TAILSCALE_WARNING)

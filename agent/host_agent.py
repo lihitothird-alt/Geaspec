@@ -148,9 +148,11 @@ STEAM_LAUNCH_FAILED_PROBLEM = ("Steam を再起動しても VRChat を起動で�
 TAILSCALE_WARNING = "Quest の Tailscale をオンにしてからつなぎ直してください"
 TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+# Tailscale のローカル MagicDNS (100.64.0.0/10 の中にあるが Quest ではないので必ず除外する)
+TAILSCALE_MAGIC_DNS = frozenset({"100.100.100.100", "fd7a:115c:a1e0::53"})
 VD_SERVER_PROCESSES = ("VirtualDesktop.Server.exe",)
 VD_STREAMING_PORTS = frozenset({38810, 38820, 38830, 38840})
-VD_CONTROL_IGNORE_PORTS = frozenset({80, 443})
+VD_CONTROL_IGNORE_PORTS = frozenset({53, 80, 443, 853, 5353})
 # 貸し出し中に動いてよいアプリ (これ以外を Steam や SteamVR から起動したら、すぐに閉じる)
 ALLOWED_APP_NAMES = {
     "vrchat.exe", "start_protected_game.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
@@ -251,8 +253,9 @@ class AgentConfig:
     # VRChat を起動してから、この秒数のうちに VRChat.exe が動かなければ、起動できなかったとみなす
     vrchat_start_timeout_sec: float = 180.0
     # Steam が WaitingPrevProcess / AppError_16 で VRChat を起動できないときに Steam を再起動する設定
+    # (実機 lg 12/09 23:05・23:23 で SteamVR 稼働中の -shutdown 完了は 14 秒だったため、余裕を見て 45 秒)
     steam_restart_max: int = 2
-    steam_shutdown_timeout_sec: float = 30.0
+    steam_shutdown_timeout_sec: float = 45.0
     steam_restart_settle_sec: float = 2.0
     steam_start_timeout_sec: float = 60.0
     steam_ready_wait_sec: float = 10.0
@@ -729,44 +732,44 @@ def is_interface_up(name: str) -> bool:
     return bool(stats and stats.isup)
 
 
-def is_tailscale_ip(ip_text: str) -> bool:
-    """アドレスが Tailscale の範囲 (100.64.0.0/10、または IPv6 fd7a:115c:a1e0::/48) か。"""
+def _normalize_ip(ip_text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     raw = str(ip_text or "").strip()
     if not raw:
-        return False
+        return None
     if "%" in raw:
         raw = raw.split("%", 1)[0]
     try:
         addr = ipaddress.ip_address(raw)
     except ValueError:
-        return False
+        return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+        return addr.ipv4_mapped
+    return addr
+
+
+def is_tailscale_ip(ip_text: str) -> bool:
+    """アドレスが Tailscale の範囲 (100.64.0.0/10、または IPv6 fd7a:115c:a1e0::/48) か (MagicDNS は除外)。"""
+    addr = _normalize_ip(ip_text)
+    if addr is None or str(addr) in TAILSCALE_MAGIC_DNS:
+        return False
     if isinstance(addr, ipaddress.IPv4Address):
         return addr in TAILSCALE_CGNAT_NET
     return addr in TAILSCALE_IPV6_NET
 
 
 def _is_usable_peer_ip(ip_text: str) -> bool:
-    raw = str(ip_text or "").strip()
-    if not raw:
+    addr = _normalize_ip(ip_text)
+    if addr is None or str(addr) in TAILSCALE_MAGIC_DNS:
         return False
-    if "%" in raw:
-        raw = raw.split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(raw)
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
     return not (addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast)
 
 
 def vd_peer_ips(connections=None, processes=None) -> list[str]:
-    """VirtualDesktop.Server.exe の通信相手 IP アドレス一覧を返す (重複なし・ループバック除外)。
+    """VirtualDesktop.Server.exe の確立済みストリーミング接続の通信相手 IP 一覧を返す (重複なし)。
 
-    VD のストリーミング用ポート (38810/38820/38830/38840) の接続があればそちらを優先し、
-    なければ HTTPS/HTTP (80/443) 以外の接続先 IP を返す。取得できなければ空リスト。
+    MagicDNS (100.100.100.100) や DNS/HTTP/HTTPS (53/80/443 等)、未確立の接続、
+    VD ストリーミングポート (38810/38820/38830/38840) 以外の外部通信 (STUN・制御サーバー等) は除外し、
+    確立した相手が分からないときは空リストを返す (誤警告を出さない)。
     """
     wanted = {n.lower() for n in VD_SERVER_PROCESSES}
     vd_pids: set[int] = set()
@@ -797,7 +800,6 @@ def vd_peer_ips(connections=None, processes=None) -> list[str]:
             return []
 
     streaming_peers: list[str] = []
-    other_peers: list[str] = []
     for conn in connections:
         pid = getattr(conn, "pid", None)
         if pid not in vd_pids:
@@ -811,22 +813,24 @@ def vd_peer_ips(connections=None, processes=None) -> list[str]:
             rport = raddr[1]
         if not _is_usable_peer_ip(str(rip)):
             continue
-        ctype = getattr(conn, "type", None)
-        status = str(getattr(conn, "status", "") or "").upper()
-        if ctype == socket.SOCK_STREAM and status and status != "ESTABLISHED":
-            continue
         laddr = getattr(conn, "laddr", None)
         lport = getattr(laddr, "port", None) if laddr else None
         if lport is None and laddr and len(laddr) >= 2:
             lport = laddr[1]
+        if rport in VD_CONTROL_IGNORE_PORTS or lport in VD_CONTROL_IGNORE_PORTS:
+            continue
+        if lport not in VD_STREAMING_PORTS and rport not in VD_STREAMING_PORTS:
+            continue
+        ctype = getattr(conn, "type", None)
+        status = str(getattr(conn, "status", "") or "").upper()
+        if ctype == socket.SOCK_STREAM and status != "ESTABLISHED":
+            continue
+        if ctype != socket.SOCK_DGRAM and status and status != "ESTABLISHED":
+            continue
         ip_str = str(rip)
-        if lport in VD_STREAMING_PORTS or rport in VD_STREAMING_PORTS:
-            if ip_str not in streaming_peers:
-                streaming_peers.append(ip_str)
-        elif rport not in VD_CONTROL_IGNORE_PORTS:
-            if ip_str not in other_peers:
-                other_peers.append(ip_str)
-    return streaming_peers or other_peers
+        if ip_str not in streaming_peers:
+            streaming_peers.append(ip_str)
+    return streaming_peers
 
 
 def check_vd_tailscale(connections=None, processes=None) -> tuple[bool | None, list[str]]:
@@ -952,8 +956,13 @@ def steam_launch_error_in_log(text: str, app_id: int = VRCHAT_APP_ID) -> tuple[s
     return waiting
 
 
-def steam_is_ready() -> bool | None:
-    """Steam が起動してログイン済みかをレジストリ (ActiveProcess) で確認する。確認できなければ None。"""
+def steam_is_ready(exclude_pids: Iterable[int] = ()) -> bool | None:
+    """Steam が起動してログイン済みかをレジストリ (ActiveProcess) で確認する。確認できなければ None。
+
+    exclude_pids には再起動前の古い steam.exe の PID を渡す。
+    -shutdown 直後のレジストリ反映遅延で古い PID を拾って早判定するのを防ぐため、
+    古い PID と一致する場合や実在する steam.exe の PID と一致しない場合は False を返す。
+    """
     if sys.platform != "win32" or winreg is None:
         return None
     try:
@@ -962,7 +971,14 @@ def steam_is_ready() -> bool | None:
             active_user = int(winreg.QueryValueEx(key, "ActiveUser")[0])
     except (OSError, TypeError, ValueError):
         return None
-    return pid > 0 and active_user > 0
+    if pid <= 0 or active_user <= 0:
+        return False
+    if pid in set(exclude_pids):
+        return False
+    live_pids = {p.pid for p in _find_processes(STEAM_PROCESS_NAMES)}
+    if live_pids and pid not in live_pids:
+        return False
+    return True
 
 
 # 貸し出し中に、VR の中から Steam (ストア・ライブラリ・フレンド) を触られないようにする。
@@ -1152,6 +1168,9 @@ VD_AUDIO_NAMES = ("virtual desktop",)
 VRCHAT_AUDIO_PROCESSES = frozenset({
     "vrchat.exe", "start_protected_game.exe",
 })
+VRCHAT_DISPLAY_NAMES = frozenset({
+    "vrchat", "vrchat.exe",
+})
 AUDIO_ALLOWED_PROCESSES = frozenset({
     "vrchat.exe", "start_protected_game.exe",
     "virtualdesktop.streamer.exe", "virtualdesktop.service.exe", "virtualdesktop.server.exe",
@@ -1263,22 +1282,28 @@ class PycawAudio:
         if collection is None:
             return []
         results: list[tuple[str, object, object]] = []
-        for dev_idx in range(collection.GetCount()):
-            mmdev = collection.Item(dev_idx)
-            if mmdev is None:
-                continue
+        try:
+            dev_count = collection.GetCount()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("音声デバイス数の取得に失敗: %s", exc)
+            return results
+        for dev_idx in range(dev_count):
             try:
+                mmdev = collection.Item(dev_idx)
+                if mmdev is None:
+                    continue
                 dev = self.utils.CreateDevice(mmdev)
                 endpoint_name = str(dev.FriendlyName or "") if dev is not None else ""
                 iface = mmdev.Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
                 mgr = iface.QueryInterface(IAudioSessionManager2)
                 se = mgr.GetSessionEnumerator()
+                if se is None:
+                    continue
+                session_count = se.GetCount()
             except Exception as exc:  # noqa: BLE001 - 1 台のデバイスで失敗しても他を続ける
                 log.debug("音声デバイスのセッション列挙に失敗 (index=%d): %s", dev_idx, exc)
                 continue
-            if se is None:
-                continue
-            for idx in range(se.GetCount()):
+            for idx in range(session_count):
                 try:
                     ctl = se.GetSession(idx)
                     if ctl is None:
@@ -1357,7 +1382,7 @@ class AudioGuard:
         self.backup = home / "audio_backup.json"
         self.backend_factory = backend_factory
         self._backend = None
-        self._muted_sessions: dict[int, str] = {}
+        self._muted_sessions: dict[str, dict] = {}
         self._unknown_logged_pids: set[int] = set()
 
     def _get_backend(self):
@@ -1374,11 +1399,19 @@ class AudioGuard:
         return session.name or exe_name_from_session_identifier(session.identifier)
 
     @classmethod
+    def _session_backup_key(cls, session: AudioSessionInfo) -> str:
+        ep = session.endpoint_name.lower()
+        resolved = cls._resolved_name(session).lower()
+        if session.is_system or (session.pid == 0 and not resolved):
+            return f"{ep}|system"
+        return f"{ep}|app|{resolved}"
+
+    @classmethod
     def is_vrchat_session(cls, session: AudioSessionInfo) -> bool:
         name = session.name.lower()
         id_exe = exe_name_from_session_identifier(session.identifier).lower()
-        disp = session.display_name.lower()
-        return name in VRCHAT_AUDIO_PROCESSES or id_exe in VRCHAT_AUDIO_PROCESSES or "vrchat" in disp
+        disp = session.display_name.strip().lower()
+        return name in VRCHAT_AUDIO_PROCESSES or id_exe in VRCHAT_AUDIO_PROCESSES or disp in VRCHAT_DISPLAY_NAMES
 
     @classmethod
     def is_allowed_session(cls, session: AudioSessionInfo) -> bool:
@@ -1388,65 +1421,98 @@ class AudioGuard:
         id_exe = exe_name_from_session_identifier(session.identifier).lower()
         return name in AUDIO_ALLOWED_PROCESSES or id_exe in AUDIO_ALLOWED_PROCESSES
 
-    def _unmute_vrchat_in_sessions(self, backend, sessions: list[AudioSessionInfo], vd_only: bool = True) -> None:
-        """VRChat の音声セッションの消音を外し、音量が下がっていれば 100% に戻す。"""
+    def _unmute_vrchat_in_sessions(self, backend, sessions: list[AudioSessionInfo], vd_only: bool = True) -> list[str]:
+        """VRChat の音声セッションの消音を外し、音量が下がっていれば 100% に戻す。1 件失敗しても残りを続ける。"""
+        problems: list[str] = []
         get_mute = getattr(backend, "get_session_mute", None)
         get_vol = getattr(backend, "get_session_volume", None)
         set_vol = getattr(backend, "set_session_volume", None)
         for session in sessions:
             if not self.is_vrchat_session(session):
                 continue
-            if vd_only and session.endpoint_name and not self.is_vd(session.endpoint_name):
+            if vd_only and not self.is_vd(session.endpoint_name):
                 continue
-            muted = bool(get_mute(session.key)) if get_mute is not None else None
-            if muted is not False:
-                backend.set_session_mute(session.key, False)
-                if muted is True:
-                    log.info(
-                        "VRChat の音声セッションの消音を解除しました (%s, pid=%s)",
-                        session.endpoint_name or "音声デバイス",
-                        session.pid,
-                    )
-            if get_vol is not None and set_vol is not None:
-                vol = float(get_vol(session.key))
-                if vol < 0.99:
-                    set_vol(session.key, 1.0)
-                    log.info(
-                        "VRChat の音声セッションの音量を戻しました (%s, pid=%s, %.0f%% -> 100%%)",
-                        session.endpoint_name or "音声デバイス",
-                        session.pid,
-                        vol * 100,
-                    )
+            try:
+                muted = bool(get_mute(session.key)) if get_mute is not None else None
+                if muted is not False:
+                    backend.set_session_mute(session.key, False)
+                    if muted is True:
+                        log.info(
+                            "VRChat の音声セッションの消音を解除しました (%s, pid=%s)",
+                            session.endpoint_name or "音声デバイス",
+                            session.pid,
+                        )
+                if get_vol is not None and set_vol is not None:
+                    vol = float(get_vol(session.key))
+                    if vol < 0.99:
+                        set_vol(session.key, 1.0)
+                        log.info(
+                            "VRChat の音声セッションの音量を戻しました (%s, pid=%s, %.0f%% -> 100%%)",
+                            session.endpoint_name or "音声デバイス",
+                            session.pid,
+                            vol * 100,
+                        )
+            except Exception as exc:  # noqa: BLE001 - 1 件失敗しても残りのセッションを続ける
+                log.warning("VRChat の音声セッション (%s, pid=%s) の操作に失敗: %s",
+                            session.endpoint_name or "不明", session.pid, exc)
+                problems.append(f"VRChat の音声セッションを確認できませんでした: {exc}")
+        return problems
 
     def ensure_vrchat_audio(self, vd_only: bool = True) -> list[str]:
         """Virtual Desktop の音声デバイス上の VRChat セッションの消音を外して音量を戻す。"""
         try:
             backend = self._get_backend()
             sessions = backend.sessions()
-            self._unmute_vrchat_in_sessions(backend, sessions, vd_only=vd_only)
         except Exception as exc:  # noqa: BLE001 - 音の設定の失敗で貸し出しは止めない
             return [f"VRChat の音の設定を確かめられませんでした: {exc}"]
-        return []
+        return self._unmute_vrchat_in_sessions(backend, sessions, vd_only=vd_only)
 
     def apply(self) -> list[str]:
-        """消音する (何度呼んでもよい。新しくつながったイヤホンなども消音する)。"""
+        """消音する (何度呼んでもよい。新しくつながったイヤホンなども消音する)。1 件の失敗で残りを止めない。"""
+        problems: list[str] = []
         try:
             backend = self._get_backend()
-            saved = _read_json_file(self.backup).get("endpoints", {}) if self.backup.exists() else {}
-            changed = False
-            for ep in backend.endpoints():
-                if self.is_vd(ep.name):
-                    continue
-                if ep.id not in saved:
-                    saved[ep.id] = {"name": ep.name, "mute": backend.get_mute(ep.id)}
+        except Exception as exc:  # noqa: BLE001 - 音の設定は PC ごとに違うので、何があっても貸し出しは止めない
+            return [f"PC の音を止められませんでした: {exc}"]
+
+        try:
+            raw_backup = _read_json_file(self.backup) if self.backup.exists() else {}
+        except (OSError, ValueError) as exc:
+            log.warning("音声のバックアップを読めませんでした: %s", exc)
+            raw_backup = {}
+        saved_endpoints: dict = dict(raw_backup.get("endpoints") or {})
+        saved_sessions: dict = dict(raw_backup.get("sessions") or {})
+        changed = False
+
+        try:
+            endpoints = backend.endpoints()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"PC の音の機器を一覧できませんでした: {exc}")
+            endpoints = []
+
+        for ep in endpoints:
+            if self.is_vd(ep.name):
+                continue
+            try:
+                if ep.id not in saved_endpoints:
+                    saved_endpoints[ep.id] = {"name": ep.name, "mute": bool(backend.get_mute(ep.id))}
                     changed = True
                 backend.set_mute(ep.id, True)
-            if changed:
-                _write_json_file(self.backup, {"endpoints": saved})
-            own = os.getpid()
+            except Exception as exc:  # noqa: BLE001 - 1 台失敗しても残りのスピーカー・マイクは消音する
+                log.warning("音の機器 (%s) を消音できませんでした: %s", ep.name, exc)
+                problems.append(f"PC の音（{ep.name}）を止められませんでした: {exc}")
+
+        try:
             sessions = backend.sessions()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"アプリの音声セッションを一覧できませんでした: {exc}")
+            sessions = []
+
+        if sessions:
             # VD の音声デバイス上の VRChat セッションは必ず消音を外して音量を戻す
-            self._unmute_vrchat_in_sessions(backend, sessions, vd_only=True)
+            problems += self._unmute_vrchat_in_sessions(backend, sessions, vd_only=True)
+            own = os.getpid()
+            get_session_mute = getattr(backend, "get_session_mute", None)
             for session in sessions:
                 if session.pid == own or self.is_allowed_session(session):
                     continue
@@ -1461,44 +1527,105 @@ class AudioGuard:
                             session.endpoint_name or "不明",
                         )
                     continue
-                backend.set_session_mute(session.key, True)
-                if session.pid not in self._muted_sessions:
-                    self._muted_sessions[session.pid] = resolved_name or "Windows の音"
-                    log.info("貸し出し中なので音を止めました: %s", self._muted_sessions[session.pid])
-        except Exception as exc:  # noqa: BLE001 - 音の設定は PC ごとに違うので、何があっても貸し出しは止めない
-            return [f"PC の音を止められませんでした: {exc}"]
-        return []
+                skey = self._session_backup_key(session)
+                try:
+                    if skey not in saved_sessions:
+                        orig_mute = bool(get_session_mute(session.key)) if get_session_mute is not None else False
+                        saved_sessions[skey] = {
+                            "pid": session.pid,
+                            "name": resolved_name or "Windows の音",
+                            "endpoint": session.endpoint_name,
+                            "mute": orig_mute,
+                        }
+                        changed = True
+                    backend.set_session_mute(session.key, True)
+                    if skey not in self._muted_sessions:
+                        self._muted_sessions[skey] = saved_sessions[skey]
+                        log.info("貸し出し中なので音を止めました: %s", saved_sessions[skey]["name"])
+                except Exception as exc:  # noqa: BLE001 - 1 セッション失敗しても残りのアプリは消音する
+                    log.warning("アプリ (%s, pid=%s) の音を止められませんでした: %s",
+                                resolved_name or "Windows の音", session.pid, exc)
+                    problems.append(f"アプリの音を止められませんでした ({resolved_name or 'Windows の音'}): {exc}")
+
+        if changed:
+            try:
+                _write_json_file(self.backup, {"endpoints": saved_endpoints, "sessions": saved_sessions})
+            except OSError as exc:
+                problems.append(f"音のバックアップを保存できませんでした: {exc}")
+        return problems
 
     def restore(self) -> list[str]:
-        problems = []
-        need_session_restore = bool(self._muted_sessions) or self.backup.exists() or self._backend is not None
+        problems: list[str] = []
+        backup_exists = self.backup.exists()
+        raw_backup: dict = {}
+        if backup_exists:
+            try:
+                raw_backup = _read_json_file(self.backup)
+            except (OSError, ValueError) as exc:
+                problems.append(f"音のバックアップを読めませんでした: {exc}")
+        saved_endpoints: dict = dict(raw_backup.get("endpoints") or {})
+        saved_sessions: dict = dict(raw_backup.get("sessions") or {})
+        for skey, info in self._muted_sessions.items():
+            saved_sessions.setdefault(skey, info)
+
+        need_session_restore = bool(saved_sessions) or backup_exists or self._backend is not None
+        failed_sessions: dict = {}
         if need_session_restore:
             try:
                 backend = self._get_backend()
                 sessions = backend.sessions()
-                if self._muted_sessions:
-                    for session in sessions:
-                        if session.pid in self._muted_sessions and not self.is_vrchat_session(session):
-                            backend.set_session_mute(session.key, False)
-                # 終わるときに VRChat を消音のまま残さない
-                self._unmute_vrchat_in_sessions(backend, sessions, vd_only=False)
             except Exception as exc:  # noqa: BLE001
                 problems.append(f"アプリの音を元に戻せませんでした: {exc}")
+                sessions = []
+                backend = None
+            if backend is not None and sessions:
+                for session in sessions:
+                    if self.is_vrchat_session(session):
+                        continue
+                    skey = self._session_backup_key(session)
+                    if skey not in saved_sessions:
+                        continue
+                    try:
+                        backend.set_session_mute(session.key, bool(saved_sessions[skey].get("mute", False)))
+                    except Exception as exc:  # noqa: BLE001 - 1 件失敗しても残りのアプリを戻す
+                        log.warning("アプリ (%s) の音を元に戻せませんでした: %s",
+                                    saved_sessions[skey].get("name"), exc)
+                        problems.append(f"アプリの音を元に戻せませんでした: {exc}")
+                        failed_sessions[skey] = saved_sessions[skey]
+                # 終わるときに VRChat を消音のまま残さない
+                problems += self._unmute_vrchat_in_sessions(backend, sessions, vd_only=False)
             self._muted_sessions.clear()
         self._unknown_logged_pids.clear()
-        if not self.backup.exists():
+
+        if not backup_exists:
             return problems
-        try:
-            saved = _read_json_file(self.backup).get("endpoints", {})
-            backend = self._get_backend()
-            present = {ep.id for ep in backend.endpoints()}
-            for endpoint_id, before in saved.items():
-                if endpoint_id in present:
+
+        failed_endpoints: dict = {}
+        if saved_endpoints:
+            try:
+                backend = self._get_backend()
+                present = {ep.id for ep in backend.endpoints()}
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"PC のスピーカーとマイクを元に戻せませんでした: {exc}")
+                return problems
+            for endpoint_id, before in saved_endpoints.items():
+                if endpoint_id not in present:
+                    continue
+                try:
                     backend.set_mute(endpoint_id, bool(before.get("mute")))
-            self.backup.unlink()
-            log.info("PC のスピーカーとマイクの消音を元に戻しました")
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"PC のスピーカーとマイクを元に戻せませんでした: {exc}")
+                except Exception as exc:  # noqa: BLE001 - 1 台失敗しても残りの機器を戻す
+                    log.warning("音の機器 (%s) の消音を元に戻せませんでした: %s", before.get("name", endpoint_id), exc)
+                    problems.append(f"PC のスピーカーとマイクを元に戻せませんでした ({before.get('name', endpoint_id)}): {exc}")
+                    failed_endpoints[endpoint_id] = before
+
+        try:
+            if failed_endpoints or failed_sessions:
+                _write_json_file(self.backup, {"endpoints": failed_endpoints, "sessions": failed_sessions})
+            else:
+                self.backup.unlink()
+                log.info("PC のスピーカーとマイクの消音を元に戻しました")
+        except OSError as exc:
+            problems.append(f"音のバックアップを更新できませんでした: {exc}")
         return problems
 
 
@@ -2348,6 +2475,8 @@ class HostAgent:
             log.error("Steam の実行ファイルが見つからないため、Steam を再起動できません: %s", steam_exe)
             return False
 
+        old_steam_pids = {p.pid for p in _find_processes(STEAM_PROCESS_NAMES)}
+        steamvr_was_running = is_process_running(STEAMVR_PROCESSES)
         if is_process_running(STEAM_PROCESS_NAMES):
             log.info("Steam を安全に終了します (%s -shutdown)。SteamVR は強制終了しません", steam_exe)
             try:
@@ -2374,24 +2503,41 @@ class HostAgent:
         end = time.monotonic() + self.cfg.steam_start_timeout_sec
         if self._deadline is not None:
             end = min(end, self._deadline)
+        started = False
         while True:
             if is_process_running(STEAM_PROCESS_NAMES):
-                ready = steam_is_ready()
+                ready = steam_is_ready(old_steam_pids)
                 if ready is True:
                     log.info("Steam の立ち上げとログインを確認しました")
                     if self._sleep_until_stop(self.cfg.steam_post_login_sec):
                         return False
-                    return True
+                    started = True
+                    break
                 if ready is None:
                     log.info("Steam の起動を確認しました (%.0f 秒待ってから VRChat を起動します)",
                              self.cfg.steam_ready_wait_sec)
                     if self._sleep_until_stop(self.cfg.steam_ready_wait_sec):
                         return False
-                    return True
+                    started = True
+                    break
             remaining = end - time.monotonic()
             if remaining <= 0 or self.stop_event.wait(min(0.5, remaining)):
                 log.warning("Steam が %.0f 秒以内に準備完了しませんでした", self.cfg.steam_start_timeout_sec)
                 return False
+
+        if started:
+            steamvr_running = is_process_running(STEAMVR_PROCESSES)
+            if steamvr_was_running and steamvr_running:
+                log.info("Steam の再起動が完了しました (SteamVR は稼働したまま残っています)")
+            elif not steamvr_running:
+                if steamvr_was_running:
+                    log.warning("Steam の再起動中に SteamVR が終了しました。VD ドライバと SteamVR の設定を確認してから VRChat を起動します")
+                self._vr["steamvr_since"] = None
+                if self._guards_steam():
+                    self._recover_vd_steamvr_driver()
+                    if not self.steamvr_lock.is_applied():
+                        self.warnings += self.steamvr_lock.apply()
+        return started
 
     def _handle_steam_launch_stuck(self, reason: str, may_launch: bool) -> bool:
         """Steam が VRChat を起動できない詰まりを検知したときの復旧 (上限回数まで Steam 再起動)。"""
@@ -2427,12 +2573,29 @@ class HostAgent:
                     self._vr["gone_at"] = time.monotonic() + 60
             return True
 
-        if may_launch:
+        # 再起動に数十秒かかるため、完了時点の最新状態で Quest 接続・起動要求を見直す
+        headset_now = self._headset_connected()
+        if headset_now and not self._vr["headset_seen"]:
+            self._vr["headset_seen"] = True
+            log.info("借り手の Quest がつながりました")
+        requested_now = self.launch_requested.is_set()
+        if requested_now:
+            self.launch_requested.clear()
+        may_launch_now = headset_now or requested_now or (self._vr["seen"] and not self._vr["headset_seen"])
+
+        # 「Steam を再起動して起動し直しています」の案内を消す (Tailscale 警告中ならそちらへ戻す)
+        if self._problem_kind == "steam_launch":
+            self._clear_launch_problem()
+
+        if may_launch_now:
             self._relaunch_vr()
             if self._vr["seen"]:
                 self._vr["gone_at"] = time.monotonic() + 60
         else:
             sl["awaiting"] = False
+            self._vrchat_launched_at = None
+            if self._vr["seen"]:
+                self._vr["gone_at"] = time.monotonic()
         return True
 
     def _check_steam_launch_failure(self, now: float, may_launch: bool) -> bool:

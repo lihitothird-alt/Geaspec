@@ -2049,3 +2049,20 @@ def test_tailscale_warning_shows_tailscale_guidance_on_booking_page(setup, now):
 
     agent.post("/api/agent/bookings/1/problem", json={"message": ""})
     assert msg not in user.get("/bookings/1").text
+
+
+def test_exhausted_retry_problem_says_could_not_auto_retry_on_booking_page(setup, now):
+    """再起動の上限に達したときは「自動でやり直しています」ではなく「やり直せませんでした」と出す。"""
+    _, _, user, agent = setup
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+
+    msg = "Steam を再起動しても VRChat を起動できませんでした（少し待ってから予約ページの「VRChat を起動」を押すか、運営に連絡してください）"
+    r = agent.post("/api/agent/bookings/1/problem", json={"message": msg})
+    assert r.status_code == 200
+    page = user.get("/bookings/1").text
+    assert f"PC からのお知らせ：{msg}" in page
+    assert "自動でやり直せませんでした" in page
+    assert "自動でやり直しています" not in page
