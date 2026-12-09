@@ -806,6 +806,13 @@ class AgentController:
         # 貸し出し用の標準ユーザーの確認は、試作のあいだは外している (始めやすくするため)
         return items
 
+    def session_warning(self) -> str:
+        """利用中の注意 (Tailscale 未接続など)。なければ空。"""
+        st = h.STATUS
+        if st.state != "session":
+            return ""
+        return str(st.session_warning or "").strip()
+
     def sleep_warning(self, now: dt.datetime | None = None) -> str:
         """予約の前に PC のスリープ設定が短いときの注意文。問題なければ空。"""
         st = h.STATUS
@@ -1097,19 +1104,22 @@ def countdown_text(seconds: float) -> str:
 
 
 def cover_content(state: str, ends_at: dt.datetime | None, total_seconds: float,
-                  now: dt.datetime, dots: int = 3) -> dict:
+                  now: dt.datetime, dots: int = 3, warning: str = "") -> dict:
     """幕に出す文言と色 (デザイン案: 利用中 / 残り 5 分 / 片づけ中)。"""
+    warn = str(warning or "").strip()
     if state == "cleaning":
         return {
             "mode": "cleaning", "pill": "貸し出しは終了しました", "pill_bg": COVER["mint"], "pill_fg": COVER["bg"],
             "big": "データを片づけています" + "." * dots, "lines": ("ご利用ありがとうございました", "ふつうは数分で終わります"),
             "footer": "片づけが終わると、この画面は自動で消えます。電源は切らないでください",
+            "warning": "",
         }
     if ends_at is None:
         return {
             "mode": "preparing", "pill": "Geaspec で貸し出し中", "pill_bg": COVER["primary"], "pill_fg": COVER["bg"],
             "big": "準備しています" + "." * dots, "lines": ("まもなく始まります", ""),
             "footer": "このパソコンは利用中のため操作できません",
+            "warning": warn,
         }
     left = (ends_at - now).total_seconds()
     progress = max(0.0, min(1.0, left / total_seconds)) if total_seconds > 0 else 0.0
@@ -1124,6 +1134,7 @@ def cover_content(state: str, ends_at: dt.datetime | None, total_seconds: float,
         "lines": ("写真の撮り忘れはありませんか？", "終わる時間になると、自動で終了します") if ending else
                  ("ゲームはそのまま続いています", "デスクトップ表示を閉じると、VR に戻れます"),
         "footer": f"このパソコンは貸し出し中です。{ends_at:%H:%M} に自動で元に戻ります",
+        "warning": warn,
     }
 
 
@@ -1271,9 +1282,13 @@ class CoverWindow:
             y += 32 * k * 1.5
         if second:
             c.create_text(cx, y + 13 * k, text=second, font=font(24), fill=COVER["muted"])
+            y += 24 * k * 1.5
+        if content.get("warning"):
+            y += 16 * k
+            c.create_text(cx, y + 16 * k, text=f"⚠ {content['warning']}", font=font(30, True), fill=COVER["yellow"])
         c.create_text(cx, hgt - 64 * k, text=content["footer"], font=font(28), fill=COVER["foot"])
 
-    def show(self, state: str, ends_at: dt.datetime | None, total_seconds: float) -> None:
+    def show(self, state: str, ends_at: dt.datetime | None, total_seconds: float, warning: str = "") -> None:
         # 毎回 (0.5 秒ごと) 全部のモニターの範囲を測り直す。借り手が Virtual Desktop でつながると、
         # VD の仮想モニター (Virtual Desktop Monitor) が増えることがあり、最初の大きさのままだと
         # 増えたモニターにデスクトップが見えてしまう (2026-12-08 のテストで見えていた)
@@ -1287,7 +1302,7 @@ class CoverWindow:
             self._no_activate()
             self.visible = True
         self.dots = self.dots % 3 + 1
-        self._draw(cover_content(state, ends_at, total_seconds, dt.datetime.now(), self.dots))
+        self._draw(cover_content(state, ends_at, total_seconds, dt.datetime.now(), self.dots, warning=warning))
         # ほかのウィンドウが前に出ても、毎回いちばん前に戻す (DPI 混在でも物理座標で隙間なく覆う)
         self.top.attributes("-topmost", True)
         self.top.lift()
@@ -1411,6 +1426,7 @@ class AgentWindow:
         # 非常停止 (Ctrl+Alt+Shift+F12) が押されたら 500ms の tick を待たず即座に GUI の幕を消す
         h.STATUS.on_emergency_ui = self._on_emergency_ui
         self.seen_new_bookings = h.STATUS.new_bookings
+        self.seen_session_warning = ""
         # 画面右下 (通知領域) のアイコン。ふだんはウィンドウを閉じて、ここで動き続ける
         self.tray = tray.Tray()
         self.told_about_tray = False
@@ -1481,6 +1497,11 @@ class AgentWindow:
                 if h.STATUS.next_meta_username and not h.STATUS.next_vd_ready:
                     self.tray.notify(note)
                 self.bring_to_front()
+        session_warn = self.c.session_warning()
+        if session_warn != self.seen_session_warning:
+            self.seen_session_warning = session_warn
+            if session_warn:
+                self.tray.notify(session_warn)
         self.drain_logs()
         if self.closing and not self.c.running():
             h.STATUS.on_emergency_ui = None
@@ -1558,7 +1579,7 @@ class AgentWindow:
             self.cover.hide()
             return
         try:
-            self.cover.show(st.state, st.session_ends_at, st.session_total_seconds)
+            self.cover.show(st.state, st.session_ends_at, st.session_total_seconds, warning=self.c.session_warning())
         except self.tk.TclError:
             pass
 
@@ -1899,6 +1920,12 @@ class HomeView:
         )
         self.sleep_warn_link.pack(fill="x", padx=10, pady=(0, 6))
         self.sleep_warn_link.bind("<Button-1>", lambda e: open_uri("ms-settings:powersleep"))
+        self.session_warn_frame = tk.Frame(hero, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+        self.session_warn_label = tk.Label(
+            self.session_warn_frame, text="", font=window.font_bold, fg=COLORS["ink"], bg=COLORS["warn_bg"],
+            anchor="w", justify="left", wraplength=480,
+        )
+        self.session_warn_label.pack(fill="x", padx=10, pady=8)
 
         # --- 次の人の Meta ユーザー名 (予約があるときだけ出す。Streamer の設定ファイル等は書き換えない) ---
         vd = self.vd_card = tk.Frame(self.main, bg=COLORS["card"], highlightbackground=COLORS["warn"],
@@ -2071,6 +2098,13 @@ class HomeView:
                 self.sleep_warn_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
         elif self.sleep_warn_frame.winfo_ismapped():
             self.sleep_warn_frame.pack_forget()
+        session_warn = c.session_warning()
+        if session_warn:
+            self.session_warn_label.configure(text=nbsp("⚠ " + session_warn))
+            if not self.session_warn_frame.winfo_ismapped():
+                self.session_warn_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
+        elif self.session_warn_frame.winfo_ismapped():
+            self.session_warn_frame.pack_forget()
         self.menu.entryconfigure(self.cleanup_index, state="disabled" if c.in_session() else "normal")
         busy = h.STATUS.state in ("session", "cleaning")
         self.web_button.configure(text="予約を Web で見る" if busy else "貸し出す時間を決める（Web サイト）",
