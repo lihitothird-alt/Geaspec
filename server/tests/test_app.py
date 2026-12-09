@@ -2029,3 +2029,23 @@ def test_borrower_can_ask_the_pc_to_launch_vrchat(setup, now):
     other = TestClient(app)
     signup(other, "other@example.com")
     assert other.post("/bookings/1/launch-vrchat").status_code == 404
+
+
+def test_tailscale_warning_shows_tailscale_guidance_on_booking_page(setup, now):
+    """Tailscale 経由でない VD 接続を Agent が知らせたとき、予約ページに案内が出て、直れば消える。"""
+    _, _, user, agent = setup
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+
+    msg = "Quest の Tailscale をオンにしてからつなぎ直してください"
+    r = agent.post("/api/agent/bookings/1/problem", json={"message": msg})
+    assert r.status_code == 200
+    page = user.get("/bookings/1").text
+    assert f"PC からのお知らせ：{msg}" in page
+    assert "音が大きく遅れたり途切れたり" in page
+    assert "自動でやり直しています" not in page
+
+    agent.post("/api/agent/bookings/1/problem", json={"message": ""})
+    assert msg not in user.get("/bookings/1").text
