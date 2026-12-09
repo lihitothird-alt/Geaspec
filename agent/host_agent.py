@@ -1066,6 +1066,8 @@ class InputBlocker:
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x0012
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
     LLKHF_INJECTED = 0x10
+    # ソフトで送られたキー (LLKHF_INJECTED と LLKHF_LOWER_IL_INJECTED)。非常停止には数えない
+    LLKHF_SOFTWARE = 0x12
 
     def __init__(self) -> None:
         self.thread: threading.Thread | None = None
@@ -1073,6 +1075,8 @@ class InputBlocker:
         self.ready = threading.Event()
         self.active = False
         self.combo = EmergencyCombo()
+        # 止める指示 (立っている間、フックは入力を捨てずに素通しにする)
+        self._stopping = threading.Event()
         # 非常停止のキーが押されたときに呼ぶ (フックの外の別スレッドで呼ぶ)
         self.on_emergency: Callable[[], None] | None = None
 
@@ -1081,14 +1085,17 @@ class InputBlocker:
         pressed = message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
         if message not in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN, self.WM_KEYUP, self.WM_SYSKEYUP):
             return
-        if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_INJECTED)) and self.on_emergency:
+        if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_SOFTWARE)) and self.on_emergency:
             log.warning("貸し手が非常停止のキー (%s) を押しました", EMERGENCY_KEYS_LABEL)
             threading.Thread(target=self.on_emergency, name="geaspec-emergency", daemon=True).start()
 
     def start(self) -> bool:
         """止め始める。止められたら True (Windows 以外や失敗したときは False)。"""
-        if sys.platform != "win32" or self.thread is not None:
+        if sys.platform != "win32":
+            return False
+        if self.thread is not None and self.thread.is_alive():
             return self.active
+        self._stopping.clear()
         self.ready.clear()
         self.thread = threading.Thread(target=self._run, name="geaspec-input-block", daemon=True)
         self.thread.start()
@@ -1096,14 +1103,31 @@ class InputBlocker:
         return self.active
 
     def stop(self) -> None:
+        """キーボードとマウスを必ず戻す。何度呼んでもよい・どのスレッドから呼んでもよい。
+
+        1. まず _stopping を立てる: フックはこの時点から入力を捨てずに素通しにする (解除が遅れても操作できる)
+        2. フックのスレッドに WM_QUIT を送る (届かなくても、スレッドは 0.2 秒ごとに _stopping を見て終わる)
+        """
+        self._stopping.set()
         thread = self.thread
         if thread is None:
             return
-        if self.thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self.thread_id, self.WM_QUIT, 0, 0)
+        for _ in range(10):
+            if not thread.is_alive():
+                break
+            if self.thread_id and ctypes.windll.user32.PostThreadMessageW(
+                    ctypes.c_ulong(self.thread_id), self.WM_QUIT, 0, 0):
+                break
+            time.sleep(0.05)
         thread.join(5)
+        if thread.is_alive():
+            log.error("キーボードとマウスのフックのスレッドが終わりません (フックは素通しにしてあります)")
         self.thread = None
         self.thread_id = 0
+
+    def passing_through(self) -> bool:
+        """いま入力を素通しにしているか (止める途中・止めたあと)。"""
+        return self._stopping.is_set()
 
     def _run(self) -> None:
         from ctypes import wintypes
@@ -1115,19 +1139,33 @@ class InputBlocker:
         user32.CallNextHookEx.restype = lresult
         user32.SetWindowsHookExW.argtypes = (ctypes.c_int, hook_proc, wintypes.HINSTANCE, wintypes.DWORD)
         user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        # 64 ビットの Windows では HHOOK が 32 ビットを超えることがある。型を決めないと解除で OverflowError になる
+        user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT)
+        user32.GetMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT)
+        user32.TranslateMessage.argtypes = (ctypes.c_void_p,)
+        user32.DispatchMessageW.argtypes = (ctypes.c_void_p,)
+        user32.DispatchMessageW.restype = lresult
+        user32.SetTimer.argtypes = (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = (wintypes.HWND, ctypes.c_size_t)
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        PM_NOREMOVE = 0
 
         class KBDLLHOOKSTRUCT(ctypes.Structure):
             _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
                         ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
+        stopping = self._stopping
+
         def swallow(code, wparam, lparam):
-            if code >= 0:
+            if code >= 0 and not stopping.is_set():
                 return 1  # この入力は捨てる
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
         def swallow_key(code, wparam, lparam):
-            if code >= 0:
+            if code >= 0 and not stopping.is_set():
                 try:
                     info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                     self.handle_key(int(wparam), int(info.vkCode), int(info.flags))
@@ -1138,28 +1176,52 @@ class InputBlocker:
 
         proc = hook_proc(swallow)  # 参照を持っておく (消えるとフックが落ちる)
         key_proc = hook_proc(swallow_key)
-        module = kernel32.GetModuleHandleW(None)
-        hooks = [user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, key_proc, module, 0),
-                 user32.SetWindowsHookExW(self.WH_MOUSE_LL, proc, module, 0)]
-        self.thread_id = kernel32.GetCurrentThreadId()
-        self.active = all(hooks)
-        if not self.active:
-            log.warning("キーボードとマウスを止められませんでした")
-        else:
-            log.info("利用中は、この PC のキーボードとマウスを止めます")
-        self.ready.set()
+        hooks: list[int] = []
+        timer = 0
+        msg = wintypes.MSG()
         try:
-            msg = wintypes.MSG()
-            while self.active and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            # フックを張る前に、このスレッドのメッセージの受け口を作る (作る前の WM_QUIT は届かずに消えるため)
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+            self.thread_id = kernel32.GetCurrentThreadId()
+            if stopping.is_set():
+                return  # 張る前に止める指示が来ていたら、張らない
+            module = kernel32.GetModuleHandleW(None)
+            for kind, p in ((self.WH_KEYBOARD_LL, key_proc), (self.WH_MOUSE_LL, proc)):
+                hook = user32.SetWindowsHookExW(kind, p, module, 0)
+                if hook:
+                    hooks.append(hook)
+            self.active = len(hooks) == 2 and not stopping.is_set()
+            if not self.active:
+                log.warning("キーボードとマウスを止められませんでした")
+                return
+            log.info("利用中は、この PC のキーボードとマウスを止めます")
+            # WM_QUIT が届かなくても、0.2 秒ごとに目を覚まして _stopping を見る
+            timer = user32.SetTimer(None, 0, 200, None)
+            self.ready.set()
+            while not stopping.is_set():
+                if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
+                    break
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:  # noqa: BLE001 - 何があっても下でフックを外す
+            log.exception("キーボードとマウスのフックでエラー")
         finally:
+            stopping.set()  # 解除までのあいだも素通し
+            if timer:
+                try:
+                    user32.KillTimer(None, timer)
+                except Exception:  # noqa: BLE001
+                    pass
             for hook in hooks:
-                if hook:
-                    user32.UnhookWindowsHookEx(hook)
+                try:  # 1 本目で失敗しても 2 本目は外す
+                    if not user32.UnhookWindowsHookEx(hook):
+                        log.error("フックを外せませんでした (%d)", kernel32.GetLastError())
+                except Exception:  # noqa: BLE001
+                    log.exception("フックを外せませんでした")
             if self.active:
                 log.info("キーボードとマウスを元に戻しました")
             self.active = False
+            self.ready.set()
             del proc, key_proc
 
 
@@ -1809,9 +1871,14 @@ class HostAgent:
             try:
                 self._cleanup_steps()
             finally:
-                # 片づけの途中で失敗しても、キーボードとマウスは戻し、覆いは必ず消す
-                self.input_blocker.stop()
-                self.cover.close()
+                # 片づけの途中で失敗しても、キーボードとマウスとタスクマネージャーは戻し、覆いは必ず消す
+                for step in (self.input_blocker.stop,
+                             lambda: set_task_manager_locked(False, self.cfg.dry_run),
+                             self.cover.close):
+                    try:
+                        step()
+                    except Exception:  # noqa: BLE001 - 1 つ失敗しても残りは必ず行う
+                        log.exception("終了処理の後始末に失敗")
 
     def _cleanup_steps(self) -> None:
         """終了処理の中身 (cleanup_session から 1 回だけ呼ぶ)。"""
@@ -2365,9 +2432,11 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         agent.session_id = f"booking-{booking_id}"
         agent.end_reason = "server_cleanup"
         agent.before_wipe = lambda: deliver_screenshots(agent, client, booking_id)
-        agent.cleanup_session()
+        try:
+            agent.cleanup_session()
+        finally:
+            STATUS.state, STATUS.booking_id = "idle", None  # 報告の前に幕を消す
         client.finished(booking_id, agent.build_report())
-        STATUS.state, STATUS.booking_id = "idle", None
         return False
 
     if action != "start":
@@ -2410,8 +2479,9 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         interrupted = run_session(agent, on_started=lambda: client.started(booking_id))
     finally:
         done.set()
+        # 片づけが終わったらすぐ幕を消す (予約サイトへの報告は通信が悪いと時間がかかるので、その前に)
+        STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
     client.finished(booking_id, agent.build_report())
-    STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
     if agent.emergency:
         # 非常停止のあとは、同じ予約をすぐ始め直さないよう、受付をやめる (貸し手アプリで始め直す)
         log.warning("非常停止したので、予約の受付をやめます")

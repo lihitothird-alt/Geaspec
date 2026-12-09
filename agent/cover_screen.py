@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import logging
+import os
 import sys
 import threading
 
@@ -23,6 +25,8 @@ log = logging.getLogger(__name__)
 
 COVER_TEXT = "Geaspec：VRChat を準備しています…"
 CLASS_NAME = "GeaspecCoverScreen"
+# 画面のスレッドごとに別のクラス名を使う (同じ名前を使い回すと、前の予約の消えた関数を Windows が呼んで落ちる)
+_class_ids = itertools.count(1)
 
 # Win32
 WM_DESTROY = 0x0002
@@ -166,6 +170,9 @@ class CoverScreen:
         user32.DestroyWindow.argtypes = (wintypes.HWND,)
         user32.SetCursor.argtypes = (wintypes.HANDLE,)
         user32.RegisterClassW.argtypes = (ctypes.c_void_p,)
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = (wintypes.LPCWSTR, wintypes.HINSTANCE)
+        user32.IsWindow.argtypes = (wintypes.HWND,)
         user32.GetMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT)
         user32.TranslateMessage.argtypes = (ctypes.c_void_p,)
         user32.DispatchMessageW.argtypes = (ctypes.c_void_p,)
@@ -275,23 +282,33 @@ class CoverScreen:
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-        self._wndproc_ref = wndproc_type(wndproc)
+        wndproc_ref = self._wndproc_ref = wndproc_type(wndproc)  # クラスを消すまで参照を持つ
         hinst = kernel32.GetModuleHandleW(None)
+        class_name = f"{CLASS_NAME}-{os.getpid()}-{next(_class_ids)}"
         wc = WNDCLASSW()
-        wc.lpfnWndProc = self._wndproc_ref
+        wc.lpfnWndProc = wndproc_ref
         wc.hInstance = hinst
         wc.hbrBackground = black
-        wc.lpszClassName = CLASS_NAME
-        user32.RegisterClassW(ctypes.byref(wc))  # 2 回目以降は失敗するが、登録済みなので使える
-        hwnd = user32.CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLASS_NAME, "Geaspec", WS_POPUP,
-            0, 0, 1, 1, None, None, hinst, None,
-        )
-        if not hwnd:
-            raise OSError(f"CreateWindowExW に失敗しました ({kernel32.GetLastError()})")
-        self._hwnd = hwnd
-        self._thread_ready.set()
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+        wc.lpszClassName = class_name
+        if not user32.RegisterClassW(ctypes.byref(wc)):
+            raise OSError(f"RegisterClassW に失敗しました ({kernel32.GetLastError()})")
+        hwnd = 0
+        try:
+            hwnd = user32.CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, "Geaspec", WS_POPUP,
+                0, 0, 1, 1, None, None, hinst, None,
+            )
+            if not hwnd:
+                raise OSError(f"CreateWindowExW に失敗しました ({kernel32.GetLastError()})")
+            self._hwnd = hwnd
+            self._thread_ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self._hwnd = 0
+            if hwnd and user32.IsWindow(hwnd):
+                user32.DestroyWindow(hwnd)
+            user32.UnregisterClassW(class_name, hinst)
+            del wndproc_ref
