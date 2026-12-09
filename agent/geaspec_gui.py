@@ -436,7 +436,7 @@ class AgentController:
         else:
             items.append((label, "ok", ""))
         # VRChat の購入 (VRChat+・クレジット) の確認は Steam オーバーレイに出る。止めておくと購入を完了できない
-        if steam_ok and vrchat_ok:
+        if steam_ok and vrchat_ok and overlay_on is not None:
             items.append(("VRChat の Steam オーバーレイを止めている", "ng" if overlay_on else "ok",
                           "VRChat の「プロパティ」で「Steam オーバーレイ」をオフ" if overlay_on else ""))
         # 貸し出し用の標準ユーザーの確認は、試作のあいだは外している (始めやすくするため)

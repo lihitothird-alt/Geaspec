@@ -21,14 +21,20 @@ class CloseProcessesTest(unittest.TestCase):
         self.procs = []
         self.alive_after_wait = set()
         self.killed = []
+        self.kill_timeouts = []
         self.closed = []
         for p in (
             mock.patch.object(h.psutil, "process_iter", side_effect=lambda *_a, **_k: list(self.procs)),
             mock.patch.object(h.psutil, "wait_procs", side_effect=self._wait),
-            mock.patch.object(h, "kill_processes", side_effect=lambda names, *_a: self.killed.extend(names) or []),
+            mock.patch.object(h, "kill_processes", side_effect=self._kill),
         ):
             p.start()
             self.addCleanup(p.stop)
+
+    def _kill(self, names, timeout, *_a):
+        self.killed.extend(names)
+        self.kill_timeouts.append(timeout)
+        return []
 
     def _wait(self, procs, timeout=None):
         self.wait_timeout = timeout
@@ -56,9 +62,10 @@ class CloseProcessesTest(unittest.TestCase):
         self.procs = [FakeProc(1, "vrmonitor.exe"), FakeProc(2, "vrserver.exe")]
         self.alive_after_wait = {"vrserver.exe"}
         errors, forced = h.close_processes(h.STEAMVR_PROCESSES, 20, signal_names=(h.STEAMVR_MONITOR,),
-                                           closer=self._closer)
+                                           closer=self._closer, kill_timeout=7)
         self.assertEqual(forced, ["vrserver.exe"])
         self.assertEqual(self.killed, ["vrserver.exe"])
+        self.assertEqual(self.kill_timeouts, [7])
 
     def test_closer_failure_still_ends_with_force(self):
         self.procs = [FakeProc(5, "VirtualDesktop.Streamer.exe")]
@@ -67,9 +74,12 @@ class CloseProcessesTest(unittest.TestCase):
         def broken(_pids):
             raise OSError("no window")
 
-        _, forced = h.close_processes(h.VD_PROCESSES, 10, closer=broken)
+        with self.assertLogs(h.log, level="WARNING") as cm:
+            _, forced = h.close_processes(h.VD_PROCESSES, 20, closer=broken)
         self.assertEqual(forced, ["VirtualDesktop.Streamer.exe"])
         self.assertLessEqual(self.wait_timeout, 1.0)  # 合図を送れていないので長くは待たない
+        self.assertTrue(any("1 秒待っても" in line for line in cm.output), cm.output)
+        self.assertEqual(self.kill_timeouts, [10.0])  # graceful_close_sec(20) ではなく既定の kill_timeout(10)
 
     def test_dry_run_touches_nothing(self):
         self.procs = [FakeProc(1, "vrmonitor.exe")]
@@ -97,12 +107,12 @@ class TerminateAllTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def _close(self, names, timeout, dry_run=False, signal_names=None, **_k):
-        self.calls.append(("close", tuple(names), tuple(signal_names or ()), timeout))
+    def _close(self, names, timeout, dry_run=False, signal_names=None, kill_timeout=10.0, **_k):
+        self.calls.append(("close", tuple(names), tuple(signal_names or ()), timeout, kill_timeout))
         return [], self.forced.get(tuple(names), [])
 
     def _agent(self):
-        cfg = h.AgentConfig(10, graceful_close_sec=15)
+        cfg = h.AgentConfig(10, graceful_close_sec=15, kill_timeout_sec=8)
         return h.HostAgent(cfg, home=Path(self.tmp.name))
 
     def test_vrchat_forced_then_steamvr_and_streamer_closed_gracefully(self):
@@ -110,8 +120,8 @@ class TerminateAllTest(unittest.TestCase):
         agent._terminate_all()
         self.assertEqual(self.calls, [
             ("kill", h.VRCHAT_PROCESSES),
-            ("close", h.STEAMVR_PROCESSES, (h.STEAMVR_MONITOR,), 15),
-            ("close", h.VD_PROCESSES, (), 15),
+            ("close", h.STEAMVR_PROCESSES, (h.STEAMVR_MONITOR,), 15, 8),
+            ("close", h.VD_PROCESSES, (), 15, 8),
         ])
         self.assertEqual(agent.warnings, [])
 

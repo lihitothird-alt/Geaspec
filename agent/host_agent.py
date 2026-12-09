@@ -108,13 +108,20 @@ VRCHAT_EMAIL_LOGIN_PATTERNS = (
 )
 # VRChat のショップ (VRChat+・クレジット・マーケット) で購入しようとしたと分かるログの行 (正規表現・大文字小文字は見ない)。
 # PC (Steam) 版の購入は Steam のマイクロトランザクション (Steam ウォレット) で、ログインしている Steam アカウントに請求される。
-# まだ実機のログで確かめていない候補。設定ファイルの shop_patterns で差し替えられる
+# 起動時や通常利用時の読み込み・同期ログ (purchased / purchases / history / status 等) を誤検知しないよう、
+# 末尾の \b と決済開始・認可の語に絞る。設定ファイルの shop_patterns で差し替え・shop_block: false で無効化できる
+_SHOP_START = (
+    r"(?:start|started|starting|begin|beginning|init|initiate|initiated|initiating"
+    r"|request|requested|requesting|confirm|confirmed|confirming)"
+)
 DEFAULT_SHOP_PATTERNS = (
-    r"MicroTxn",
-    r"\bInitTxn\b",
-    r"\bSteam\b.{0,40}\b(purchase|purchasing|checkout|transaction)",
-    r"\b(purchase|purchasing|checkout)\b.{0,40}\b(VRC\+|VRChat\+|credits?|subscription)",
-    r"\[(Store|Economy|Marketplace|Wallet)\].{0,80}\b(purchase|purchasing|checkout|buy|transaction)",
+    r"\b(?:InitTxn|FinalizeTxn|MicroTxnAuthorizationResponse)\b",
+    rf"\bSteam\b.{{0,40}}\b(?:purchase|purchasing|checkout|transaction)\b.{{0,30}}\b(?:{_SHOP_START}|authoriz\w*)\b",
+    rf"\b{_SHOP_START}\b.{{0,20}}\bSteam\b.{{0,30}}\b(?:purchase|purchasing|checkout|transaction)\b",
+    rf"\b{_SHOP_START}\b.{{0,25}}\b(?:purchase|purchasing|checkout)\b.{{0,40}}\b(?:VRC\+|VRChat\+|credits?\b|subscription\b)",
+    rf"\[(?:Store|Economy|Marketplace|Wallet)\]\s+(?:{_SHOP_START}\s+)?(?:purchase|purchasing|checkout|buy)\b"
+    r"(?!\s+(?:history|status|list|sync|info|count|record|button|ui)\b)",
+    rf"\[(?:Store|Economy|Marketplace|Wallet)\]\s+{_SHOP_START}\s+transaction\b",
 )
 SHOP_MESSAGE = "ショップは使えません"
 SHOP_PROBLEM = ("VRChat のショップで購入しようとしたので、VRChat を閉じて起動し直しました。"
@@ -485,7 +492,8 @@ def _find_processes(names: Iterable[str]) -> list[psutil.Process]:
 
 def close_processes(names: Iterable[str], timeout: float, dry_run: bool = False,
                     signal_names: Iterable[str] | None = None,
-                    closer: Callable[[Iterable[int]], int] = post_close_to_windows) -> tuple[list[str], list[str]]:
+                    closer: Callable[[Iterable[int]], int] = post_close_to_windows,
+                    kill_timeout: float = 10.0) -> tuple[list[str], list[str]]:
     """名前が一致するプロセスを、まず正規の方法で閉じ、timeout 秒待っても終わらないものだけ力ずくで終わらせる。
 
     signal_names: 閉じる合図を送る相手 (省略時は names 全部)。SteamVR は vrmonitor に送れば、ほかも自分で終わる。
@@ -508,13 +516,14 @@ def close_processes(names: Iterable[str], timeout: float, dry_run: bool = False,
         log.warning("閉じる合図を送れませんでした (%s): %s", label, exc)
         sent = 0
     log.info("プロセスを閉じます (正規の終了・ウィンドウ %d 個に合図): %s", sent, label)
-    _, alive = psutil.wait_procs(targets, timeout=timeout if sent else min(timeout, 1.0))
+    wait_sec = timeout if sent else min(timeout, 1.0)
+    _, alive = psutil.wait_procs(targets, timeout=wait_sec)
     if not alive:
         log.info("自分で終わりました: %s", label)
         return [], []
     forced = sorted({p.info.get("name") or "?" for p in alive})
-    log.warning("%.0f 秒待っても終わらないため、力ずくで終了します: %s", timeout, ", ".join(forced))
-    errors = kill_processes(forced, timeout, dry_run)
+    log.warning("%.0f 秒待っても終わらないため、力ずくで終了します: %s", wait_sec, ", ".join(forced))
+    errors = kill_processes(forced, kill_timeout, dry_run)
     return errors, forced
 
 
@@ -1154,6 +1163,16 @@ def parse_vdf(text: str) -> dict:
     return root
 
 
+def _vdf_dict(node: object, *keys: str) -> dict:
+    """VDF の辞書を入れ子でたどる。途中で dict でなければ空の dict を返す。"""
+    cur = node
+    for key in keys:
+        if not isinstance(cur, dict):
+            return {}
+        cur = cur.get(key)
+    return cur if isinstance(cur, dict) else {}
+
+
 def steam_localconfig_path(root: Path | None) -> Path | None:
     """いまログインしている Steam アカウントの localconfig.vdf (userdata/<アカウント ID>/config)。"""
     if root is None:
@@ -1162,8 +1181,9 @@ def steam_localconfig_path(root: Path | None) -> Path | None:
         users = parse_vdf((root / "config" / "loginusers.vdf").read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
-    accounts = [(sid, info) for sid, info in users.get("users", {}).items() if isinstance(info, dict)]
-    recent = [sid for sid, info in accounts if info.get("mostrecent") == "1"] or         ([accounts[0][0]] if len(accounts) == 1 else [])
+    accounts = [(sid, info) for sid, info in _vdf_dict(users, "users").items() if isinstance(info, dict)]
+    recent = [sid for sid, info in accounts if info.get("mostrecent") == "1"] or \
+        ([accounts[0][0]] if len(accounts) == 1 else [])
     if not recent or not recent[0].isdigit():
         return None
     account_id = int(recent[0]) - STEAM_ID64_BASE
@@ -1184,15 +1204,16 @@ def vrchat_steam_overlay_enabled(root: Path | None, app_id: int = VRCHAT_APP_ID)
     if path is None:
         return None
     try:
-        conf = parse_vdf(path.read_text(encoding="utf-8", errors="replace")).get("userlocalconfigstore", {})
+        parsed = parse_vdf(path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return None
+    conf = parsed.get("userlocalconfigstore")
     if not isinstance(conf, dict):
         return None
-    if str(conf.get("system", {}).get("enablegameoverlay", "1")) == "0":
+    if str(_vdf_dict(conf, "system").get("enablegameoverlay", "1")) == "0":
         return False
-    for section in (conf.get("apps"), conf.get("software", {}).get("valve", {}).get("steam", {}).get("apps")):
-        app = section.get(str(app_id)) if isinstance(section, dict) else None
+    for section in (_vdf_dict(conf, "apps"), _vdf_dict(conf, "software", "valve", "steam", "apps")):
+        app = section.get(str(app_id))
         if isinstance(app, dict) and str(app.get("overlayappenable", "1")) == "0":
             return False
     return True
@@ -1472,14 +1493,14 @@ def read_log_from(path: Path, offset: int) -> tuple[str, int]:
     return _VRCHAT_RICH_TEXT_TAG.sub("", chunk.decode("utf-8", errors="replace")), offset + len(chunk)
 
 
-def compile_login_patterns(patterns: Iterable[str]) -> list[re.Pattern]:
+def compile_login_patterns(patterns: Iterable[str], label: str = "Steam ログイン") -> list[re.Pattern]:
     """正規表現の一覧をまとめる。書き間違えたものは使わずにログに残す。"""
     compiled = []
     for text in patterns:
         try:
             compiled.append(re.compile(str(text), re.IGNORECASE))
         except re.error as exc:
-            log.warning("Steam ログインの判定に使えない正規表現です (%s): %s", exc, text)
+            log.warning("%s の判定に使えない正規表現です (%s): %s", label, exc, text)
     return compiled
 
 
@@ -1487,19 +1508,19 @@ def vrchat_login_kind(text: str, steam_patterns: Iterable[re.Pattern],
                       email_patterns: Iterable[re.Pattern] | None = None) -> tuple[str, str] | None:
     """ログの中身から、VRChat へのログインのしかたを見分ける。("steam" か "email", その行)。分からなければ None。
 
-    行ごとに見て、最後に出たログインを答える (Steam で入って閉じられ、同じログに続けて書かれることはないが念のため)。
-    Steam の判定を先に見る (同じ行にメールの判定もあれば、Steam として扱う)。
+    同じチャンク内に Steam での認証の行が 1 つでもあれば、あとから hasEmail: True 等が出ても
+    "steam" を優先する (メール紐付け済みの Steam アカウントでのログインを見逃さないため)。
     """
     steam_patterns = list(steam_patterns)
     email_patterns = list(email_patterns if email_patterns is not None
-                          else compile_login_patterns(VRCHAT_EMAIL_LOGIN_PATTERNS))
-    found = None
+                          else compile_login_patterns(VRCHAT_EMAIL_LOGIN_PATTERNS, "メールログイン"))
+    email = None
     for line in text.splitlines():
         if any(p.search(line) for p in steam_patterns):
-            found = ("steam", line.strip())
-        elif any(p.search(line) for p in email_patterns):
-            found = ("email", line.strip())
-    return found
+            return ("steam", line.strip())
+        if any(p.search(line) for p in email_patterns):
+            email = ("email", line.strip())
+    return email
 
 
 def find_shop_line(text: str, patterns: Iterable[re.Pattern]) -> str | None:
@@ -1670,12 +1691,15 @@ class HostAgent:
         # VR の中のタイマー (お知らせを出すのにも使う)
         self._vr_timer = None
         # Steam ログインの見張り: 判定の正規表現・続けて見つけた回数・止めているか
-        self._steam_patterns = compile_login_patterns(cfg.steam_login_patterns or DEFAULT_STEAM_LOGIN_PATTERNS)
+        self._steam_patterns = compile_login_patterns(
+            cfg.steam_login_patterns or DEFAULT_STEAM_LOGIN_PATTERNS, "Steam ログイン")
         self._steam = {"count": 0, "hold": False, "handled": set(), "pos": {}}
-        self._shop_patterns = compile_login_patterns(cfg.shop_patterns or DEFAULT_SHOP_PATTERNS)
+        self._shop_patterns = compile_login_patterns(
+            cfg.shop_patterns or DEFAULT_SHOP_PATTERNS, "ショップ購入")
         self._shop = {"count": 0, "hold": False}
         # 起動の問題か (VRChat が動けば消す)。ほかのアプリを閉じた知らせは消さない
         self._problem_is_launch = False
+        self._problem_kind = ""
         # 借り手が予約ページの「VRChat を起動」を押した (サーバー経由で届く)
         self.launch_requested = threading.Event()
         self._vr = {"seen": False, "ok": False, "gone_at": None, "retries": 0, "headset_seen": False,
@@ -1872,15 +1896,17 @@ class HostAgent:
     def _vrchat_log_dir(self) -> Path | None:
         return self.cfg.vrchat_log_dir or vrchat_data_dir()
 
-    def _report_problem(self, message: str, launch: bool = True) -> None:
+    def _report_problem(self, message: str, launch: bool = True, kind: str = "") -> None:
         """起動の問題を記録し、予約サイト (予約ページと管理画面) に知らせる。空文字は「直った」。
 
         launch=False は、ほかのアプリを閉じたなどの知らせ (VRChat が動いても消さない)。
+        kind="steam" / "shop" は再開やメールログイン成功で消せる警告。
         """
         if message == self.problem:
             return
         self.problem = message
         self._problem_is_launch = bool(message) and launch
+        self._problem_kind = kind if message else ""
         if message and message not in self.warnings:
             self.warnings.append(message)
         if self.on_problem:
@@ -2009,6 +2035,8 @@ class HostAgent:
             st["retries"] = 0
             self._steam.update(count=0, hold=False)
             self._shop.update(count=0, hold=False)
+            if self._problem_kind in ("steam", "shop"):
+                self._report_problem("")
             log.info("借り手が予約ページで「VRChat を起動」を押しました")
         headset = self._headset_connected()
         if headset and not st["headset_seen"]:
@@ -2125,9 +2153,9 @@ class HostAgent:
             self._report_problem(
                 f"VRChat のショップで購入しようとしたことが {sh['count']} 回続いたので、VRChat を止めました。"
                 "貸し出し中はショップは使えません。続けるときは予約ページの「VRChat を起動」を押してください",
-                launch=False)
+                launch=False, kind="shop")
             return True
-        self._report_problem(SHOP_PROBLEM, launch=False)
+        self._report_problem(SHOP_PROBLEM, launch=False, kind="shop")
         self._relaunch_vr()
         return True
 
@@ -2145,10 +2173,10 @@ class HostAgent:
         if kind is None:
             return False
         if kind[0] == "email":
-            if sl["count"] or self.problem == STEAM_LOGIN_PROBLEM:
+            if sl["count"] or self._problem_kind in ("steam", "shop"):
                 log.info("借り手がメールアドレス (VRChat アカウント) でログインしました")
                 sl["count"] = 0
-                if self.problem == STEAM_LOGIN_PROBLEM:
+                if self._problem_kind in ("steam", "shop"):
                     self._report_problem("")
             return False
         sl["handled"].add(name)
@@ -2164,9 +2192,9 @@ class HostAgent:
             self._report_problem(
                 f"VRChat に Steam でのログインが {sl['count']} 回続いたので、VRChat を止めました。"
                 "メールアドレス（VRChat アカウント）でログインできるように、予約ページの「VRChat を起動」を押してください",
-                launch=False)
+                launch=False, kind="steam")
             return True
-        self._report_problem(STEAM_LOGIN_PROBLEM, launch=False)
+        self._report_problem(STEAM_LOGIN_PROBLEM, launch=False, kind="steam")
         self._relaunch_vr()
         return True
 
@@ -2175,7 +2203,13 @@ class HostAgent:
         data = self.cfg.vrchat_log_dir or vrchat_data_dir()
         problems = []
         if data:
-            problems += wipe_directory(data, dry_run=self.cfg.dry_run)
+            synced = cloud_sync_root_of(data)
+            if synced:
+                msg = f"クラウド同期フォルダ ({synced}) の中なので削除しませんでした: {data}"
+                log.warning(msg)
+                problems.append(msg)
+            else:
+                problems += wipe_directory(data, dry_run=self.cfg.dry_run)
         problems += delete_registry_tree(VRCHAT_REGISTRY_KEY, self.cfg.dry_run)
         for problem in problems:
             if problem not in self.warnings:
@@ -2338,7 +2372,8 @@ class HostAgent:
         self.errors += kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
         self._close_steamvr()
         streamer = STREAMERS[self.cfg.streamer]
-        errors, forced = close_processes(streamer["processes"], self.cfg.graceful_close_sec, self.cfg.dry_run)
+        errors, forced = close_processes(streamer["processes"], self.cfg.graceful_close_sec, self.cfg.dry_run,
+                                         kill_timeout=self.cfg.kill_timeout_sec)
         self.errors += errors
         if forced:
             self.warnings.append(f"{streamer['label']} が自分で終わらなかったので、力ずくで終了しました")
@@ -2350,7 +2385,7 @@ class HostAgent:
         記録に残す (次の準備・VRChat の起動の前に recover_vd_steamvr_driver で必ず戻す)。
         """
         errors, forced = close_processes(STEAMVR_PROCESSES, self.cfg.graceful_close_sec, self.cfg.dry_run,
-                                         signal_names=(STEAMVR_MONITOR,))
+                                         signal_names=(STEAMVR_MONITOR,), kill_timeout=self.cfg.kill_timeout_sec)
         self.errors += errors
         if forced:
             msg = "SteamVR が自分で終わらなかったので、力ずくで終了しました（次の準備で VD のドライバを戻します）"
@@ -3091,10 +3126,12 @@ CONFIG_KEYS = {
     # 先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数
     "launch_first_wait_sec": (int, float),
     # VRChat に Steam でログインしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
+    "steam_login_block": bool,
     "steam_login_patterns": list,
     # Steam でのログインが続いたら、この回数で VRChat を起動し直すのをやめて知らせる
     "steam_login_retry_max": int,
     # VRChat のショップで購入しようとしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
+    "shop_block": bool,
     "shop_patterns": list,
 }
 
@@ -3401,8 +3438,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.config_path = config_path
     if args.launch_first is None:
         args.launch_first = list(file.get("launch_first", []))
+    args.steam_login_block = bool(file.get("steam_login_block", True))
     args.steam_login_patterns = [str(p) for p in file.get("steam_login_patterns", []) if str(p).strip()]
     args.steam_login_retry_max = max(1, int(file.get("steam_login_retry_max", 3)))
+    args.shop_block = bool(file.get("shop_block", True))
     args.shop_patterns = [str(p) for p in file.get("shop_patterns", []) if str(p).strip()]
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
@@ -3425,8 +3464,10 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         launch_delay_sec=args.launch_delay,
         launch_first=list(getattr(args, "launch_first", None) or []),
         launch_first_wait_sec=getattr(args, "launch_first_wait", 15.0),
+        steam_login_block=bool(getattr(args, "steam_login_block", True)),
         steam_login_patterns=list(getattr(args, "steam_login_patterns", None) or []),
         steam_login_retry_max=getattr(args, "steam_login_retry_max", 3),
+        shop_block=bool(getattr(args, "shop_block", True)),
         shop_patterns=list(getattr(args, "shop_patterns", None) or []),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,

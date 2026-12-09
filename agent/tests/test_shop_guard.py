@@ -26,6 +26,17 @@ NOT_SHOP = [
     "2026.12.09 20:10:00 Log        -  Steamworks initialized",
     "2026.12.09 20:10:00 Log        -  [Behaviour] Joining wrld_xxx (Avatar Shop World)",
     "2026.12.09 20:10:00 Log        -  [AvatarPedestal] Switching to avatar avtr_xxx",
+    "2026.12.09 20:10:00 Log        -  [Economy] Loaded 0 purchased products",
+    "2026.12.09 20:10:00 Log        -  [Store] Syncing purchases for user",
+    "2026.12.09 20:10:00 Log        -  [Marketplace] Fetching purchase history",
+    "2026.12.09 20:10:00 Log        -  [Behaviour] Syncing Steam purchases on startup",
+    "2026.12.09 20:10:00 Log        -  Checking purchase status for VRChat+ subscription",
+    "2026.12.09 20:10:00 Log        -  [Steam] Registered MicroTxn callback handler",
+    "2026.12.09 20:10:00 Log        -  [Steam] Callback<MicroTxnAuthorizationResponse_t>.Create",
+    "2026.12.09 20:10:00 Log        -  [Economy] Purchase history loaded (0 items)",
+    "2026.12.09 20:10:00 Log        -  [Store] Buyer info synced",
+    "2026.12.09 20:10:00 Log        -  [Wallet] Loaded transaction history",
+    "2026.12.09 20:10:00 Log        -  [Store] Checking purchase status",
 ]
 
 
@@ -69,12 +80,29 @@ class ShopFlowTest(SteamLoginFlowTest):
         agent.launch_requested.set()
         agent._check_vrchat()
         self.assertEqual(len(self.opened), 4)
+        self.assertEqual(self.problems[-1], "")  # 再開でショップ警告が消える
+
+    def test_shop_warning_clears_after_email_login(self):
+        agent = self._agent()
+        self._log(SHOP_LINES[0])
+        agent._check_vrchat()
+        self.assertEqual(self.problems[-1], h.SHOP_PROBLEM)
+        self._log("2026.12.09 20:11:00 Log        -  User Authenticated: Borrower (usr_y). hasEmail: True; tos: 12")
+        agent._check_vrchat()
+        self.assertEqual(self.problems[-1], "")
 
     def test_shop_block_can_be_turned_off(self):
         agent = self._agent(shop_block=False)
         self._log(SHOP_LINES[0])
         agent._check_vrchat()
         self.assertEqual(len(self.opened), 1)
+
+    def test_bad_shop_regex_logs_shop_label(self):
+        with self.assertLogs(h.log, level="WARNING") as cm:
+            patterns = h.compile_login_patterns([r"([bad"], "ショップ購入")
+        self.assertEqual(patterns, [])
+        self.assertIn("ショップ購入", cm.output[0])
+        self.assertNotIn("Steam ログイン", cm.output[0])
 
 
 class OverlaySettingTest(unittest.TestCase):
@@ -122,12 +150,28 @@ class OverlaySettingTest(unittest.TestCase):
         self.assertEqual(data["a"]["path"], "C:\\Games\\x")
         self.assertEqual(data["a"]["q"], 'say \\"hi\\"')
 
+    def test_broken_vdf_does_not_crash(self):
+        # users や system / Software 等が文字列になっていても落ちない
+        root = Path(tempfile.mkdtemp())
+        (root / "config").mkdir()
+        (root / "config" / "loginusers.vdf").write_text('"users" "broken"\n', encoding="utf-8")
+        self.assertIsNone(h.steam_localconfig_path(root))
+        self.assertIsNone(h.vrchat_steam_overlay_enabled(root))
+
+        root2 = self._steam('"UserLocalConfigStore"\n{\n\t"system" "bad"\n\t"Software" "bad"\n\t"apps" "bad"\n}\n')
+        self.assertTrue(h.vrchat_steam_overlay_enabled(root2))
+
+        root3 = self._steam('"UserLocalConfigStore" "bad"\n')
+        self.assertIsNone(h.vrchat_steam_overlay_enabled(root3))
+
     def test_config_file_patterns(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.json"
-            path.write_text('{"shop_patterns": ["OrderStarted"]}', encoding="utf-8")
+            path.write_text('{"shop_patterns": ["OrderStarted"], "shop_block": false}', encoding="utf-8")
             cfg = h.config_from_args(h.parse_args(["--config", str(path), "--cleanup-only"]))
         self.assertEqual(cfg.shop_patterns, ["OrderStarted"])
+        self.assertFalse(cfg.shop_block)
+        self.assertTrue(cfg.steam_login_block)
 
 
 if __name__ == "__main__":

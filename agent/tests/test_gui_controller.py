@@ -299,6 +299,21 @@ class ReadinessTest(unittest.TestCase):
         login.write_text('"users"\n{\n "76561198000000001"\n {\n  "AccountName" "main_account"\n  "MostRecent" "1"\n }\n}\n')
         self.assertEqual(state(200), ("ng", "いまは main_account でログインしています"))
 
+    def test_overlay_checklist_handles_true_false_and_none(self):
+        c = self.controller()
+        steam = self.steam(with_vrchat=True)
+        label = "VRChat の Steam オーバーレイを止めている"
+
+        def items_for(overlay_value, now):
+            with mock.patch.object(h, "steam_root", return_value=steam), \
+                    mock.patch.object(h, "is_admin_account", return_value=False), \
+                    mock.patch.object(h, "vrchat_steam_overlay_enabled", return_value=overlay_value):
+                return {lab: (st, tip) for lab, st, tip in c.readiness(now=now)}
+
+        self.assertEqual(items_for(True, 0)[label][0], "ng")
+        self.assertEqual(items_for(False, 100)[label], ("ok", ""))
+        self.assertNotIn(label, items_for(None, 200))  # 判定できないときは ok にしない
+
     def test_home_summary_says_one_thing_at_a_time(self):
         c = self.controller()
         ready = [("Steam", "ok", ""), ("VRChat", "ok", "")]

@@ -51,9 +51,15 @@ class LoginKindTest(unittest.TestCase):
         for line in NOT_A_LOGIN:
             self.assertIsNone(h.vrchat_login_kind(line, STEAM), line)
 
-    def test_last_login_wins(self):
-        text = "\n".join([STEAM_LINES[0], EMAIL_LINES[0]])
-        self.assertEqual(h.vrchat_login_kind(text, STEAM)[0], "email")
+    def test_steam_wins_over_email_in_same_chunk(self):
+        # メール紐付け済み Steam アカウントのように、同じチャンクで Steam 認証の後に hasEmail: True が来ても steam を優先
+        for lines in (
+            [STEAM_LINES[0], EMAIL_LINES[0]],
+            [STEAM_LINES[3], EMAIL_LINES[0]],
+            [EMAIL_LINES[0], STEAM_LINES[0]],
+        ):
+            text = "\n".join(lines)
+            self.assertEqual(h.vrchat_login_kind(text, STEAM)[0], "steam", text)
 
     def test_patterns_can_be_replaced_and_bad_ones_are_skipped(self):
         patterns = h.compile_login_patterns([r"Logged in via platform steam", r"([bad"])
@@ -164,6 +170,15 @@ class SteamLoginFlowTest(unittest.TestCase):
         agent.launch_requested.set()  # 借り手が予約ページの「VRChat を起動」を押した
         agent._check_vrchat()
         self.assertEqual(len(self.opened), 4)
+        self.assertEqual(self.problems[-1], "")  # 再開で 3 回停止の警告が消える
+
+    def test_forget_vrchat_login_skips_cloud_sync_folder(self):
+        agent = self._agent()
+        self._log(STEAM_LINES[0])
+        with mock.patch.object(h, "cloud_sync_root_of", return_value="OneDrive"):
+            agent._check_vrchat()
+        self.assertTrue((self.logs / "Cookies").exists())
+        self.assertTrue(any("クラウド同期フォルダ" in w for w in agent.warnings))
 
     def test_can_be_turned_off(self):
         agent = self._agent(steam_login_block=False)
@@ -183,11 +198,16 @@ class ConfigTest(unittest.TestCase):
     def test_patterns_from_the_config_file(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.json"
-            path.write_text('{"steam_login_patterns": ["foo steam"], "steam_login_retry_max": 5}', encoding="utf-8")
+            path.write_text(
+                '{"steam_login_patterns": ["foo steam"], "steam_login_retry_max": 5, "steam_login_block": false}',
+                encoding="utf-8",
+            )
             args = h.parse_args(["--config", str(path), "--cleanup-only"])
             cfg = h.config_from_args(args)
         self.assertEqual(cfg.steam_login_patterns, ["foo steam"])
         self.assertEqual(cfg.steam_login_retry_max, 5)
+        self.assertFalse(cfg.steam_login_block)
+        self.assertTrue(cfg.shop_block)
 
 
 class VrTimerMessageTest(unittest.TestCase):
