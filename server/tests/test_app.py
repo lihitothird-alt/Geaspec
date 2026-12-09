@@ -203,11 +203,20 @@ def test_full_session_flow(setup, now):
     # 埋まった枠は一覧から消える
     assert '/confirm"' not in user.get("/slots").text  # 予約できる枠のボタンがない
 
-    # 開始 2 分前より前は何もしない。次の予約だけ知らせる (Agent が「あと何分で開始」を出す)
+    # 開始 2 分前より前は何もしない。次の予約だけ知らせる (Agent が「あと何分で開始」と Meta ユーザー名を出す)
     assert agent.get("/api/agent/poll").json() == {
         "action": "none",
-        "next": {"booking_id": 1, "starts_at": "2026-10-10T04:00:00Z", "ends_at": "2026-10-10T04:55:00Z",
-                 "starts_in_seconds": 3600},
+        "next": {
+            "booking_id": 1,
+            "starts_at": "2026-10-10T04:00:00Z",
+            "ends_at": "2026-10-10T04:55:00Z",
+            "starts_in_seconds": 3600,
+            "borrower_meta_username": "q_user",
+            "vd_ready": False,
+            "vd_ready_at": None,
+            "upcoming_meta_usernames": ["q_user"],
+            "vd_max_usernames": 4,
+        },
     }
     assert "あと 1時間0分 で開始します" in booking_page
 
@@ -1944,12 +1953,79 @@ def test_vr_entrance_links_testers_to_slots_when_there_are_slots(setup, now):
 def test_meta_username_then_back_to_the_chosen_slot(tmp_path, now):
     """枠を選んでから Meta のユーザー名を入れた人は、その枠の確認画面に戻る。よそのページへは戻さない。"""
     app, _ = make_app(tmp_path)
+    admin_setup(TestClient(app))
     c = TestClient(app)
     signup(c, "new@example.com", meta=None)
+    # 確認画面を開くと、そのまま予約ページ内で Meta ユーザー名の入力を求められる
     r = c.get("/slots/1/confirm", follow_redirects=False)
-    assert r.headers["location"] == "/account?next=/slots/1/confirm"
+    assert r.status_code == 200
+    assert 'name="meta_username"' in r.text and 'name="next" value="/slots/1/confirm"' in r.text
     assert 'name="next" value="/slots/1/confirm"' in c.get("/account?next=/slots/1/confirm").text
     r = c.post("/account", data={"meta_username": "new.quest", "next": "/slots/1/confirm"}, follow_redirects=False)
     assert r.headers["location"] == "/slots/1/confirm"
     r = c.post("/account", data={"meta_username": "new.quest", "next": "https://evil.example"}, follow_redirects=False)
     assert r.headers["location"] == "/slots"
+
+
+def test_launch_problem_from_the_pc_shows_on_booking_and_admin_pages(tmp_path, now):
+    """貸し手 PC のアプリが VRChat を起動できなかったら、予約ページと管理画面に分かる言葉で出す。"""
+    app, _ = make_app(tmp_path)
+    admin = TestClient(app)
+    token = admin_setup(admin)
+    user = TestClient(app)
+    signup(user, "user@example.com")
+    agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+    assert "PC からのお知らせ" not in user.get("/bookings/1").text
+
+    r = agent.post("/api/agent/bookings/1/problem", json={"message": "VR モードで VRChat を起動できませんでした"})
+    assert r.status_code == 200
+    page = user.get("/bookings/1").text
+    assert "PC からのお知らせ：VR モードで VRChat を起動できませんでした" in page and "自動でやり直しています" in page
+    admin.post("/login", data={"email": "admin@example.com", "password": "password123"})
+    admin_page = admin.get("/admin/bookings/1").text
+    assert "起動の問題" in admin_page and "VR モードで VRChat を起動できませんでした" in admin_page
+    assert "PC のアプリから: VR モードで VRChat を起動できませんでした" in db(app).get(Booking, 1).note
+
+    # 直ったら消える
+    agent.post("/api/agent/bookings/1/problem", json={"message": ""})
+    assert "PC からのお知らせ" not in user.get("/bookings/1").text
+    assert "解消しました" in db(app).get(Booking, 1).note
+    assert agent.post("/api/agent/bookings/1/problem", json={"message": 3}).status_code == 400
+    assert TestClient(app).post("/api/agent/bookings/1/problem", json={"message": "x"}).status_code == 401
+
+    # 終了の報告に問題が残っていれば、終わったあとも出す
+    agent.post("/api/agent/bookings/1/finished",
+               json={"clean": True, "end_reason": "duration_elapsed", "problem": "SteamVR を起動できませんでした"})
+    b = db(app).get(Booking, 1)
+    assert b.launch_problem == "SteamVR を起動できませんでした"
+    assert "SteamVR を起動できませんでした" in user.get("/bookings/1").text
+
+
+def test_borrower_can_ask_the_pc_to_launch_vrchat(setup, now):
+    """Quest をつないでも VRChat が映らないとき、借り手が予約ページの「VRChat を起動」を押す。PC のアプリが API で気づく。"""
+    app, _, user, agent = setup
+    user.post("/slots/1/book")
+    assert agent.get("/api/agent/bookings/1").json()["launch_request"] == ""
+    # 始まる前は押せない
+    user.post("/bookings/1/launch-vrchat")
+    assert db(app).get(Booking, 1).launch_requested_at is None
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.get("/api/agent/poll")
+    agent.post("/api/agent/bookings/1/started")
+    page = user.get("/bookings/1").text
+    assert 'action="/bookings/1/launch-vrchat"' in page and "VRChat を起動" in page
+    r = user.post("/bookings/1/launch-vrchat", follow_redirects=True)
+    assert "VR モードで起動します" in r.text
+    first = agent.get("/api/agent/bookings/1").json()["launch_request"]
+    assert first.startswith("2026-10-10T04:00")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 5)
+    user.post("/bookings/1/launch-vrchat")
+    assert agent.get("/api/agent/bookings/1").json()["launch_request"] != first
+    # ほかの人は押せない
+    other = TestClient(app)
+    signup(other, "other@example.com")
+    assert other.post("/bookings/1/launch-vrchat").status_code == 404

@@ -358,7 +358,8 @@ def test_staging_banner_noindex_and_notification_guards(tmp_path):
     with TestClient(staging_app) as client:
         r = client.get("/")
         assert r.status_code == 200
-        assert 'class="staging-bar"' in r.text
+        assert 'class="staging-bar"' not in r.text
+        assert 'class="staging-badge"' in r.text
         assert "テスト環境" in r.text
         assert "<title>[テスト環境] " in r.text
         assert r.headers.get("X-Robots-Tag") == "noindex, nofollow"
@@ -376,6 +377,7 @@ def test_staging_banner_noindex_and_notification_guards(tmp_path):
     with TestClient(prod_app) as client:
         r = client.get("/")
         assert 'class="staging-bar"' not in r.text
+        assert 'class="staging-badge"' not in r.text
         assert "<title>[テスト環境]" not in r.text
 
 

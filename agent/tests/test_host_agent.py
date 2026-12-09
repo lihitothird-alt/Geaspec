@@ -8,6 +8,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from dataclasses import replace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -207,13 +208,375 @@ class HostAgentFlowTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 3)
         self.assertEqual(agent.end_reason, "test")
 
+    # --- VRChat を起動する流れ (Quest がつながる → VR モードの VRChat → ログで確かめる) ---
+
+    HMD_NOT_FOUND = "[OpenVR] Could not initialize OpenVR. Error code: Init_HmdNotFound\n"
+    BAD_INSTALL = "Could not initialize OpenVR. Error code: VendorSpecific_OculusRuntimeBadInstall\n"
+    VR_OK = ("StartVRSDK: OpenVRLoader\n"
+             "[SteamVR] Initialized. Connected to oculus(oculus_virtualdesktop) : Meta Quest 3\n")
+
+    def _flow(self, **kwargs):
+        """running: いま動いているプロセス名 (書き換えて使う)。opened: 開いた steam:// の記録。"""
+        logs = self.root / "vrchat_logs"
+        logs.mkdir(exist_ok=True)
+        kwargs.setdefault("steamvr_settle_sec", 0)
+        agent = self._agent(launch_delay_sec=0, vrchat_log_dir=logs, **kwargs)
+        running, opened = set(), []
+
+        def fake_open(target):
+            opened.append(target)
+            running.add("VRChat.exe")
+
+        def fake_kill(names, *_args):
+            running.difference_update(names)
+            return []
+
+        patches = [
+            mock.patch.object(host_agent, "_open_target", side_effect=fake_open),
+            mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))),
+            mock.patch.object(host_agent, "kill_processes", side_effect=fake_kill),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return agent, running, opened, logs
+
+    def _write_log(self, logs, text, name="output_log_2026-12-08_17-34-00.txt"):
+        (logs / name).write_text(text, encoding="utf-8")
+
+    def test_steamvr_and_vrchat_are_not_started_before_the_quest_connects(self):
+        exe = self.root / "streamer.exe"
+        exe.write_text("")
+        agent, running, opened, _ = self._flow(streamer_path=exe)
+        with mock.patch.object(host_agent, "set_task_manager_locked", return_value=[]), \
+                mock.patch.object(host_agent.subprocess, "Popen"):
+            agent.start_session()
+        agent._check_vrchat()
+        self.assertEqual(opened, [])  # SteamVR を別に起動しない・Quest がつながる前は VRChat も起動しない
+        self.assertFalse(hasattr(host_agent, "STEAMVR_TARGET"))
+        running.add("VirtualDesktop.Server.exe")  # 借り手の Quest が Virtual Desktop でつながった
+        agent._check_vrchat()
+        self.assertEqual(opened, ["steam://launch/438100/vr"])
+
+    def test_vr_result_is_read_from_the_vrchat_log(self):
+        logs = self.root / "l"
+        logs.mkdir()
+        since = time.time()
+        self.assertIsNone(host_agent.vrchat_vr_result(logs, since))
+        self._write_log(logs, self.HMD_NOT_FOUND)
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
+        self._write_log(logs, self.BAD_INSTALL)
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
+        self._write_log(logs, self.VR_OK)
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "ok")
+        # 実機の VRChat ログは Unity の <b>...</b> タグ付きで出力される
+        self._write_log(
+            logs,
+            "2026.12.08 18:45:55 Debug - <b>[SteamVR]</b> Initialized. Connected to oculus(oculus_virtualdesktop) : Meta Quest 3\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "ok")
+        self._write_log(
+            logs,
+            "2026.12.08 18:44:52 Error - <b>[OpenVR]</b> Could not initialize OpenVR. Error code: VendorSpecific_OculusRuntimeBadInstall\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
+        self._write_log(
+            logs,
+            "2026.12.08 18:44:52 Warning - <b>[SteamVR]</b> Initialization failed.\n",
+        )
+        self.assertEqual(host_agent.vrchat_vr_result(logs, since), "fail")
+        # 前の起動のログ (起動より前に書かれたもの) では判断しない
+        self.assertIsNone(host_agent.vrchat_vr_result(logs, time.time() + 60))
+        self.assertIsNone(host_agent.vrchat_vr_result(None, since))
+
+    def test_desktop_vrchat_is_restarted_in_vr_after_steamvr_sees_the_quest(self):
+        agent, running, opened, logs = self._flow(steamvr_settle_sec=0.3)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.BAD_INSTALL)  # SteamVR の準備中に起動した → デスクトップのウィンドウ
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 1)  # SteamVR がまだ動いていないので待つ
+        running.add("vrserver.exe")
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 1)  # SteamVR がヘッドセットを認識するまで少し待つ
+        time.sleep(0.35)
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 2)  # 閉じて VR モードで起動し直した
+        self._write_log(logs, self.VR_OK, name="output_log_2026-12-08_17-35-00.txt")
+        agent._check_vrchat()
+        self.assertTrue(agent._vr["ok"])
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 2)
+
+    def test_repeated_vr_failures_stop_after_the_limit_and_are_reported(self):
+        agent, running, opened, logs = self._flow(vr_retry_max=2)
+        problems = []
+        agent.on_problem = problems.append
+        running.update({"VirtualDesktop.Server.exe", "vrserver.exe"})
+        agent._check_vrchat()
+        for n in range(5):
+            self._write_log(logs, self.HMD_NOT_FOUND, name=f"output_log_{n}.txt")  # 起動するたびに新しいログ
+            agent._vr["next_try"] = 0
+            agent._check_vrchat()
+        self.assertEqual(len(opened), 3)  # 最初の 1 回 + やり直し 2 回
+        self.assertEqual(len(problems), 1)
+        self.assertIn("VR モードで VRChat を起動できませんでした", problems[0])
+        self.assertIn("VRChat を起動", problems[0])
+        # 借り手が「VRChat を起動」を押すと、もう一度やり直す
+        agent.launch_requested.set()
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 4)
+
+    def test_problem_is_cleared_when_vrchat_runs_in_vr(self):
+        agent, running, opened, logs = self._flow()
+        problems = []
+        agent.on_problem = problems.append
+        agent._report_problem("VR モードで VRChat を起動できませんでした")
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.VR_OK)
+        agent._check_vrchat()
+        self.assertEqual(problems, ["VR モードで VRChat を起動できませんでした", ""])
+
+    def test_closed_vrchat_is_started_again_in_vr_within_seconds(self):
+        agent, running, opened, logs = self._flow(vrchat_restart_after_sec=0)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.VR_OK)
+        agent._check_vrchat()
+        running.discard("VRChat.exe")  # 借り手が VRChat を閉じた
+        agent._check_vrchat()  # 閉じたことに気づく
+        agent._check_vrchat()
+        self.assertEqual(opened, ["steam://launch/438100/vr"] * 2)
+        self.assertFalse(agent._vr["ok"])  # 起動し直した分も、ログで VR になったか確かめる
+
+    def test_log_left_by_the_closed_vrchat_is_not_read_for_the_new_launch(self):
+        """閉じた直後の VRChat が前のログに書き足しても、新しい起動の結果としては読まない。"""
+        agent, running, opened, logs = self._flow()
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.VR_OK, name="output_log_old.txt")
+        agent._check_vrchat()
+        self.assertTrue(agent._vr["ok"])
+        running.discard("VRChat.exe")
+        agent.cfg.vrchat_restart_after_sec = 0
+        agent._check_vrchat()
+        agent._check_vrchat()  # 起動し直した
+        self.assertEqual(len(opened), 2)
+        self._write_log(logs, self.VR_OK + "OnApplicationQuit", name="output_log_old.txt")  # 前のログに書き足された
+        agent._check_vrchat()
+        self.assertFalse(agent._vr["ok"])  # 前のログでは「VR で動いた」としない
+        self._write_log(logs, self.VR_OK, name="output_log_new.txt")
+        agent._check_vrchat()
+        self.assertTrue(agent._vr["ok"])
+
+    def test_waiting_for_steamvr_after_a_vr_failure_has_a_limit(self):
+        agent, running, opened, logs = self._flow(vr_fail_wait_sec=0.2)
+        problems = []
+        agent.on_problem = problems.append
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.HMD_NOT_FOUND)
+        agent._check_vrchat()  # vrserver が動かない → 待ち始める
+        self.assertEqual(len(opened), 1)
+        time.sleep(0.25)
+        agent._check_vrchat()  # 待ちすぎ → 知らせて起動し直す
+        self.assertEqual(len(opened), 2)
+        self.assertIn("SteamVR が立ち上がらない", problems[0])
+
+    def test_launch_button_works_during_the_restart_wait(self):
+        agent, running, opened, _ = self._flow(vrchat_restart_after_sec=60)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        agent._check_vrchat()
+        running.discard("VRChat.exe")
+        agent._check_vrchat()  # 閉じたことに気づく (起動し直すのは 60 秒後)
+        self.assertEqual(len(opened), 1)
+        agent.launch_requested.set()
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 2)
+
+    def test_closed_vrchat_waits_while_the_quest_is_disconnected(self):
+        agent, running, opened, _ = self._flow(vrchat_restart_after_sec=0)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        agent._check_vrchat()  # VRChat が動いているのを見る
+        running.clear()  # Quest が切れて、VRChat も閉じた
+        agent._check_vrchat()
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 1)
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self.assertEqual(len(opened), 2)
+
+    def test_launch_button_starts_vrchat_when_the_connection_cannot_be_detected(self):
+        agent, running, opened, _ = self._flow()
+        agent._check_vrchat()
+        self.assertEqual(opened, [])
+        agent.launch_requested.set()  # 予約ページの「VRChat を起動」
+        agent._check_vrchat()
+        self.assertEqual(opened, ["steam://launch/438100/vr"])
+        self.assertFalse(agent.launch_requested.is_set())
+
     def test_vrchat_is_started_again_when_the_borrower_closes_it(self):
         agent = self._agent(duration_min=0.1, vrchat_check_sec=0.1, vrchat_restart_after_sec=0.3)
-        running = iter([True, True] + [False] * 1000)
-        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: next(running)), \
+        running = {"VRChat.exe"}
+        threading.Timer(1.5, running.clear).start()
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
                 mock.patch.object(agent, "_launch_vrchat") as launch:
             agent.wait_for_session()
-        launch.assert_called_once()  # 1 秒ごとに確認。起動し直したあとは 1 分あけるので、6 秒の間に 1 回だけ
+        launch.assert_called_once()  # 起動し直したあとは 1 分あけるので、6 秒の間に 1 回だけ
+
+    def test_vrchat_that_never_starts_is_reported_and_tried_again(self):
+        agent, running, opened, _ = self._flow(vrchat_start_timeout_sec=0)
+        problems = []
+        agent.on_problem = problems.append
+        running.add("VirtualDesktop.Server.exe")
+        agent._vrchat_launched_at = time.monotonic() - 1  # 起動したのに VRChat が動いていない
+        agent._check_vrchat()
+        self.assertEqual(problems, ["VR モードで VRChat を起動できませんでした"])
+        self.assertEqual(opened, ["steam://launch/438100/vr"])
+
+    def test_launch_first_runs_and_waits(self):
+        alvr = self.root / "ALVR Dashboard.exe"
+        alvr.write_text("")
+        running = set()
+        agent = self._agent(launch_first=[str(alvr)], launch_first_wait_sec=0)
+
+        def popen(cmd, cwd=None):
+            running.add(Path(cmd[0]).name)
+
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(host_agent.subprocess, "Popen", side_effect=popen) as p:
+            agent.prepare_session()
+            agent._launch_first()  # もう動いていれば、二重には起動しない
+        p.assert_called_once()
+        self.assertIn("ALVR Dashboard.exe", running)
+
+    def test_missing_launch_first_is_reported(self):
+        agent = self._agent(launch_first=[str(self.root / "missing" / "ALVR Dashboard.exe")])
+        problems = []
+        agent.on_problem = problems.append
+        agent.prepare_session()
+        self.assertEqual(problems, ["先に起動するもの（ALVR Dashboard.exe）が見つかりませんでした"])
+
+    def test_slow_restart_does_not_launch_vrchat_twice(self):
+        """起動に時間がかかっても、起動し直したあとから数えるので二重に起動しない。"""
+        running = {"VRChat.exe"}
+        agent = self._agent(duration_min=0.12, vrchat_check_sec=0.1, vrchat_restart_after_sec=0.1)
+        threading.Timer(1.5, running.clear).start()
+        calls = []
+
+        def slow_start_vr():
+            calls.append(time.monotonic())
+            time.sleep(3)
+
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(agent, "_start_vr", side_effect=slow_start_vr):
+            agent.wait_for_session()
+        self.assertEqual(len(calls), 1)
+
+    def test_vrchat_is_not_started_after_the_session_ends(self):
+        agent, running, opened, _ = self._flow()
+        agent._deadline = time.monotonic() - 1
+        agent._start_vr()
+        self.assertEqual(opened, [])
+
+    # --- 分離: VRChat・SteamVR・ALVR・Virtual Desktop 以外は閉じる ---
+
+    def test_apps_started_from_steam_or_steamvr_are_found(self):
+        steam = self.root / "Steam"
+        lib = self.root / "Lib"
+        common = lib / "steamapps" / "common"
+        procs = [
+            {"pid": 1, "ppid": 0, "create_time": 101, "name": "steam.exe", "exe": str(steam / "steam.exe")},
+            {"pid": 2, "ppid": 1, "create_time": 102, "name": "steamwebhelper.exe", "exe": str(steam / "bin" / "cef" / "steamwebhelper.exe")},
+            {"pid": 3, "ppid": 1, "create_time": 103, "name": "VRChat.exe", "exe": str(common / "VRChat" / "VRChat.exe")},
+            {"pid": 4, "ppid": 1, "create_time": 104, "name": "chrome.exe", "exe": r"C:\Program Files\Google\Chrome\chrome.exe"},
+            {"pid": 5, "ppid": 6, "create_time": 200, "name": "Game.exe", "exe": r"D:\Games\Game.exe"},
+            {"pid": 6, "ppid": 0, "create_time": 106, "name": "vrdashboard.exe", "exe": str(common / "SteamVR" / "bin" / "vrdashboard.exe")},
+            {"pid": 7, "ppid": 1, "create_time": 107, "name": "VirtualDesktop.Server.exe", "exe": r"C:\Program Files\VD\VirtualDesktop.Server.exe"},
+            {"pid": 8, "ppid": 1, "create_time": 108, "name": "ALVR Dashboard.exe", "exe": r"C:\ALVR\ALVR Dashboard.exe"},
+            {"pid": 9, "ppid": 0, "create_time": 109, "name": "notepad.exe", "exe": r"C:\Tools\notepad.exe"},  # 貸し手が自分で開いたもの
+            {"pid": 10, "ppid": 1, "create_time": 110, "name": "BeatSaber.exe", "exe": str(common / "Beat Saber" / "BeatSaber.exe")},
+        ]
+        found = host_agent.unexpected_apps([steam, lib], steam, [], procs)
+        self.assertEqual(sorted(found), [(4, "chrome.exe"), (5, "Game.exe"), (10, "BeatSaber.exe")])
+
+    def test_unrelated_apps_are_never_closed(self):
+        """プロセス番号の使い回しで、Discord・ブラウザ・Orca などを誤って閉じない。"""
+        steam = self.root / "Steam"
+        procs = [
+            # 1 番は、Discord より後にできて番号を使い回した steam.exe (Discord の親ではない)
+            {"pid": 1, "ppid": 0, "name": "steam.exe", "exe": str(steam / "steam.exe"), "create_time": 500},
+            {"pid": 2, "ppid": 1, "name": "Discord.exe", "exe": "C:/Apps/Discord.exe", "create_time": 100},
+            # このアプリ自身・Python (テスト環境のサーバー)・Orca は、親が steam.exe でも閉じない
+            {"pid": os.getpid(), "ppid": 1, "name": "x.exe", "exe": "C:/Apps/x.exe", "create_time": 600},
+            {"pid": 3, "ppid": 1, "name": "python.exe", "exe": "C:/Py/python.exe", "create_time": 600},
+            {"pid": 4, "ppid": 1, "name": "Orca.exe", "exe": "C:/Apps/Orca.exe", "create_time": 600},
+            # 貸し出しが始まる前からあったもの
+            {"pid": 5, "ppid": 1, "name": "chrome.exe", "exe": "C:/Apps/chrome.exe", "create_time": 550},
+            {"pid": 6, "ppid": 1, "name": "Game.exe", "exe": "D:/Game.exe", "create_time": 700},
+            {"pid": 7, "ppid": 1, "name": "nocreate.exe", "exe": "D:/n.exe"},  # 作られた時刻が分からない
+        ]
+        found = host_agent.unexpected_apps([steam], steam, [], procs, started_after=580)
+        self.assertEqual(found, [(6, "Game.exe")])
+
+    def test_closed_apps_are_reported_and_stay_reported(self):
+        agent, running, opened, logs = self._flow()
+        problems = []
+        agent.on_problem = problems.append
+        with mock.patch.object(host_agent, "steam_root", return_value=self.root), \
+                mock.patch.object(host_agent, "other_steam_games", return_value=[]), \
+                mock.patch.object(host_agent, "unexpected_apps", return_value=[(99, "chrome.exe")]), \
+                mock.patch.object(host_agent.psutil, "Process"), \
+                mock.patch.object(agent.steamvr_lock, "is_applied", return_value=True):
+            agent._close_other_games()
+        self.assertEqual(problems, ["VRChat 以外のゲームやアプリ（chrome.exe）が起動されたので閉じました"])
+        running.add("VirtualDesktop.Server.exe")
+        agent._check_vrchat()
+        self._write_log(logs, self.VR_OK)
+        agent._check_vrchat()
+        self.assertEqual(len(problems), 1)  # VRChat が VR で動いても、閉じた知らせは消さない
+
+    def test_launch_path_rules(self):
+        err = host_agent.launch_path_error
+        exe = self.root / "ALVR Dashboard.exe"
+        exe.write_text("")
+        self.assertIsNone(err(str(exe)))
+        self.assertIsNone(err(f'"{exe}"'))
+        self.assertIn("空", err('""'))
+        self.assertIn("ネットワーク", err(r"\\server\share\b.exe"))
+        self.assertIn("ネットワーク", err("//server/share/a.exe"))
+        self.assertIn("絶対パス", err("a.exe"))
+        self.assertIn("絶対パス", err(r"C:a.exe"))
+        self.assertIn(".exe", err(str(self.root / "a.bat"), check_exists=False))
+        self.assertIn("見つかりません", err(str(self.root / "none.exe")))
+        self.assertIsNone(err(str(self.root / "none.exe"), check_exists=False))
+
+    def test_unsafe_launch_first_is_not_started(self):
+        agent = self._agent(launch_first=['""', r"\\server\share\ALVR Dashboard.exe"])
+        problems = []
+        agent.on_problem = problems.append
+        with mock.patch.object(host_agent.subprocess, "Popen") as popen:
+            agent.prepare_session()
+        popen.assert_not_called()
+        self.assertEqual(len(problems), 1)  # 空のものは黙って飛ばし、ネットワークの場所だけ知らせる
+        self.assertIn("ネットワーク", problems[0])
+
+    def test_stopped_virtual_desktop_streamer_is_started_again(self):
+        exe = self.root / "VirtualDesktop.Streamer.exe"
+        exe.write_text("")
+        running = {"VirtualDesktop.Streamer.exe"}
+        agent = self._agent(duration_min=0.08, vrchat_check_sec=0.1, streamer_path=exe)
+        threading.Timer(1.5, lambda: running.clear()).start()  # 確認は 1 秒ごと
+        with mock.patch.object(host_agent, "is_process_running", side_effect=lambda names: bool(running & set(names))), \
+                mock.patch.object(host_agent.subprocess, "Popen") as popen, \
+                self.assertLogs(host_agent.log, level="WARNING") as logs:
+            agent.wait_for_session()
+        popen.assert_called_once()  # 起動し直したあとは 1 分あける
+        self.assertTrue(any("Virtual Desktop が止まっていたので起動し直しました" in line for line in logs.output))
+        self.assertIn("Virtual Desktop が止まっていたので起動し直しました", agent.warnings)
 
     def test_task_manager_is_locked_only_during_the_session(self):
         exe = self.root / "streamer.exe"
@@ -255,6 +618,11 @@ class FakeClient:
     def booking_status(self, booking_id):
         return self.statuses.get(booking_id, "active")
 
+    def booking_info(self, booking_id):
+        return {"status": self.booking_status(booking_id), "launch_request": self.launch_requests.get(booking_id, "")}
+
+    launch_requests: dict = {}
+
     def started(self, booking_id):
         self.started_ids.append(booking_id)
 
@@ -271,6 +639,10 @@ class FakeClient:
         self.uploads = getattr(self, "uploads", [])
         self.uploads.append((booking_id, data, count))
         return self.upload_ok
+
+    def report_problem(self, booking_id, message):
+        self.problems = getattr(self, "problems", [])
+        self.problems.append((booking_id, message))
 
 
 class ServerModeTest(unittest.TestCase):
@@ -312,6 +684,16 @@ class ServerModeTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
         host_agent.subprocess.Popen.assert_called_once()
 
+    def test_start_failure_is_reported_to_the_booking_page(self):
+        client = FakeClient([])
+        cfg = replace(self.cfg, streamer_path=self.root / "missing.exe")
+        host_agent.run_server_job({"action": "start", "booking_id": 9, "remaining_seconds": 60}, cfg, client,
+                                  self.root / "agent")
+        self.assertEqual(len(client.problems), 1)
+        self.assertEqual(client.problems[0][0], 9)
+        self.assertIn("貸し出しを始められませんでした", client.problems[0][1])
+        self.assertEqual(client.reports[9]["problem"], client.problems[0][1])
+
     def test_cancellation_on_server_stops_session(self):
         client = FakeClient([], statuses={8: "cancelled"})
         job = {"action": "start", "booking_id": 8, "remaining_seconds": 600}
@@ -319,6 +701,24 @@ class ServerModeTest(unittest.TestCase):
         host_agent.run_server_job(job, self.cfg, client, self.root / "agent", watch_interval=0.1)
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(client.reports[8]["end_reason"], "server_cancelled")
+
+    def test_launch_button_on_the_booking_page_reaches_the_agent(self):
+        client = FakeClient([])
+        client.launch_requests = {}
+        agent = HostAgent(self.cfg, self.root / "agent")
+        done = threading.Event()
+        watcher = threading.Thread(target=host_agent._watch_cancellation, args=(agent, client, 5, done, 0.05))
+        watcher.start()
+        time.sleep(0.2)
+        self.assertFalse(agent.launch_requested.is_set())
+        client.launch_requests = {5: "2026-12-08T11:00:00"}  # 借り手が「VRChat を起動」を押した
+        time.sleep(0.2)
+        self.assertTrue(agent.launch_requested.is_set())
+        agent.launch_requested.clear()
+        time.sleep(0.2)
+        self.assertFalse(agent.launch_requested.is_set())  # 同じ押し方では二度起動しない
+        done.set()
+        watcher.join()
 
     def test_cleanup_job_wipes_and_reports(self):
         client = FakeClient([])
@@ -402,12 +802,28 @@ class ConfigFileTest(unittest.TestCase):
         self.assertEqual(host_agent.builtin_server(), "https://geaspec.com")
 
     def test_vrchat_is_launched_by_its_real_steam_id(self):
-        self.assertEqual(host_agent.DEFAULT_VRCHAT_TARGET, "steam://rungameid/438100")
-        # 0.5.5 までの誤った番号が設定ファイルに残っていても直す
-        self.write('{"vrchat_target": "steam://rungameid/438110"}')
-        self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "steam://rungameid/438100"})
+        # VR モードで起動する (rungameid だとデスクトップのまま起動することがある)
+        self.assertEqual(host_agent.DEFAULT_VRCHAT_TARGET, "steam://launch/438100/vr")
+        # 0.5.5 までの誤った番号や、0.7.56 までの既定値が設定ファイルに残っていても直す
+        for old in ("steam://rungameid/438110", "steam://rungameid/438100"):
+            self.write('{"vrchat_target": "%s"}' % old)
+            self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "steam://launch/438100/vr"})
         self.write('{"vrchat_target": "C:/Games/VRChat/VRChat.exe"}')
         self.assertEqual(host_agent.load_config_file(self.path), {"vrchat_target": "C:/Games/VRChat/VRChat.exe"})
+
+    def test_launch_first_is_read_from_the_config_file(self):
+        alvr = r"C:\\Program Files\\ALVR\\ALVR Dashboard.exe"
+        self.write('{"launch_first": ["%s", "", 3], "launch_first_wait_sec": 20}' % alvr)
+        config = host_agent.load_config_file(self.path)
+        self.assertEqual(config["launch_first"], [r"C:\Program Files\ALVR\ALVR Dashboard.exe"])
+        cfg = host_agent.config_from_args(host_agent.parse_args(["--config", str(self.path), "--cleanup-only"]))
+        self.assertEqual(cfg.launch_first, [r"C:\Program Files\ALVR\ALVR Dashboard.exe"])
+        self.assertEqual(cfg.launch_first_wait_sec, 20)
+        self.write('{"launch_first": ["relative.exe", "\\\\server\\a.exe", "C:\\x\\run.bat"]}')
+        with mock.patch("sys.stderr"):
+            self.assertNotIn("launch_first", host_agent.load_config_file(self.path))
+        self.write('{"launch_first": []}')
+        self.assertNotIn("launch_first", host_agent.load_config_file(self.path))
 
     def test_setup_wizard_validates_and_saves(self):
         answers = iter([
@@ -720,3 +1136,35 @@ class VpnIsOptionalTest(unittest.TestCase):
         with mock.patch.object(host_agent, "is_interface_up", return_value=False):
             self.assertTrue(agent.check_vpn())
         self.assertTrue(any("Tailscale" in w for w in agent.warnings))
+
+
+class VdAuthorizationPolicyTest(unittest.TestCase):
+    """Virtual Desktop の設定ファイルやレジストリを書き換えないことを確認する。"""
+
+    def test_authorize_borrower_only_logs_and_checks_vd_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready_agent = HostAgent(
+                AgentConfig(1, dry_run=True, borrower_meta_username="alice_vr", vd_ready=True),
+                Path(tmp),
+            )
+            ready_agent._authorize_borrower()
+            self.assertEqual(ready_agent.warnings, [])
+
+            unready_agent = HostAgent(
+                AgentConfig(1, dry_run=True, borrower_meta_username="bob_vr", vd_ready=False),
+                Path(tmp),
+            )
+            unready_agent._authorize_borrower()
+            self.assertTrue(any("bob_vr" in w for w in unready_agent.warnings))
+
+    def test_server_client_mark_vd_ready_posts_expected_endpoint(self):
+        client = host_agent.ServerClient("https://example.test", "pcvr_secret")
+        with mock.patch.object(client, "_request", return_value={"ok": True, "vd_ready": True}) as req:
+            resp = client.mark_vd_ready(12, ready=True)
+        self.assertEqual(resp, {"ok": True, "vd_ready": True})
+        req.assert_called_once_with(
+            "POST",
+            "/api/agent/bookings/12/vd-ready",
+            {"ready": True},
+            error_body=True,
+        )

@@ -174,13 +174,31 @@ class Booking(Base):
     clean: Mapped[bool | None] = mapped_column(default=None)
     report_json: Mapped[str] = mapped_column(Text, default="")
     note: Mapped[str] = mapped_column(Text, default="")
+    # 貸し手 PC のアプリから届いた起動の問題 (例: 「VR モードで VRChat を起動できませんでした」)。直ったら空
+    launch_problem: Mapped[str] = mapped_column(String(255), default="")
+    # 借り手が予約ページで「VRChat を起動」を押した時刻 (PC のアプリが見て、VR モードで起動する)
+    launch_requested_at: Mapped[dt.datetime | None] = mapped_column(default=None)
     # 借り手のスクリーンショット (zip)。借り手本人だけがダウンロードでき、期限が来たら消す
     screenshots_file: Mapped[str] = mapped_column(String(255), default="")
     screenshots_count: Mapped[int] = mapped_column(default=0)
     screenshots_expires_at: Mapped[dt.datetime | None] = mapped_column(default=None)
+    # 予約時の借り手の Meta (Quest) ユーザー名。Virtual Desktop Streamer の設定に使う
+    meta_username: Mapped[str] = mapped_column(String(64), default="")
+    # 貸し手が Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わって「準備済み」にした時刻
+    vd_ready_at: Mapped[dt.datetime | None] = mapped_column(default=None)
 
     slot: Mapped[Slot] = relationship(back_populates="bookings")
     user: Mapped[User] = relationship()
+
+    @property
+    def borrower_meta_username(self) -> str:
+        """この予約の借り手の Meta ユーザー名（古い予約ではユーザー設定にフォールバック）。"""
+        return self.meta_username or (self.user.meta_username if self.user else "")
+
+    @property
+    def vd_ready(self) -> bool:
+        """貸し手が Virtual Desktop Streamer にユーザー名を貼り終わっているか。"""
+        return self.vd_ready_at is not None
 
     @property
     def status_label(self) -> str:

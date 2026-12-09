@@ -127,6 +127,19 @@ class VrTimer:
         self.thread: threading.Thread | None = None
         self.shown: set[int] = set()
         self._flip = 0
+        # Agent から頼まれたお知らせ (文字, 出し始めてからの秒数)。表示のスレッドが拾う
+        self._message: tuple[str, float] | None = None
+        self._lock = threading.Lock()
+
+    def show_message(self, text: str, seconds: float = 30.0) -> None:
+        """目の前にお知らせを seconds 秒出す (例: 「メールアドレスでログインしてください」)。どのスレッドからでもよい。"""
+        with self._lock:
+            self._message = (text, seconds)
+
+    def take_message(self) -> tuple[str, float] | None:
+        with self._lock:
+            message, self._message = self._message, None
+        return message
 
     def remaining(self) -> float:
         return self.deadline - self.clock()
@@ -209,8 +222,13 @@ class VrTimer:
                 overlay.setOverlayFromFile(watch, self._image("watch", text, WATCH_SIZE, accent=remaining < 60))
                 overlay.showOverlay(watch)
                 last_text = text
-            mark = due_notice(remaining, self.shown)
-            if mark:
+            message = self.take_message()
+            mark = None if message else due_notice(remaining, self.shown)
+            if message:
+                overlay.setOverlayFromFile(notice, self._image("notice", message[0], NOTICE_SIZE, accent=True))
+                overlay.showOverlay(notice)
+                notice_until = self.clock() + message[1]
+            elif mark:
                 overlay.setOverlayFromFile(notice, self._image("notice", notice_text(mark), NOTICE_SIZE, accent=True))
                 overlay.showOverlay(notice)
                 notice_until = self.clock() + NOTICE_SECONDS

@@ -2,8 +2,11 @@
 
 セッションの流れ:
     1. check_vpn        VPNインターフェースが上がっているか確認 (任意)
-    2. prepare_session  VRChat / SteamVR / ストリーマーを終了し、VRChatの痕跡を全削除
-    3. start_session    ストリーマー (Virtual Desktop / ALVR) を起動し、数秒後に VRChat を起動
+    2. prepare_session  VRChat / SteamVR / ストリーマーを終了し、VRChatの痕跡を全削除。
+                        設定の「先に起動するもの」(内蔵 GPU の PC の ALVR Dashboard など) を起動して待つ
+    3. start_session    SteamVR のメニューを止め、ストリーマー (Virtual Desktop / ALVR) を起動。
+                        VRChat は待機の中で、借り手の Quest がつながってから VR モードで起動する
+                        (SteamVR は VRChat が立ち上げる。VR になったかは VRChat のログで確かめる)
     4. wait_for_session 指定時間の経過 / Ctrl+C / コンソールを閉じる操作 を待つ
     5. cleanup_session  再びプロセスを終了し、VRChatの痕跡を全削除
     6. セッションレポート(JSON)を保存し、StorageBackend へアップロード
@@ -51,13 +54,16 @@ from typing import Callable, Iterable, Protocol
 
 import psutil
 
+from cover_screen import COVER_TEXT, CoverScreen
+
 if sys.platform == "win32":
     import winreg
 else:  # テスト・dry-run 用に Windows 以外でも import できるようにする
     winreg = None  # type: ignore[assignment]
 
 AGENT_NAME = "GeaspecAgent"
-AGENT_VERSION = "0.7.56"
+AGENT_VERSION = "0.7.57"
+VD_MAX_USERNAMES = 4
 log = logging.getLogger(AGENT_NAME)
 
 # ---------------------------------------------------------------------------
@@ -65,9 +71,81 @@ log = logging.getLogger(AGENT_NAME)
 # ---------------------------------------------------------------------------
 
 # VRChat の Steam アプリ番号は 438100 (https://store.steampowered.com/app/438100/)
-DEFAULT_VRCHAT_TARGET = "steam://rungameid/438100"
+# 「/vr」を付けて、VR モードで起動する (rungameid だと、デスクトップのまま起動することがある)
+DEFAULT_VRCHAT_TARGET = "steam://launch/438100/vr"
 # 0.5.5 までの既定値 (番号の誤り)。Steam が「ライセンスがありません」と出すので、読み込み時に直す
 WRONG_VRCHAT_TARGET = "steam://rungameid/438110"
+# 0.7.56 までの既定値 (デスクトップでも起動する形)。読み込み時に VR モードの形に直す
+OLD_VRCHAT_TARGETS = (WRONG_VRCHAT_TARGET, "steam://rungameid/438100")
+# SteamVR は Agent からは起動しない。VR モードの VRChat が立ち上げる
+# (SteamVR だけが先に動いていると、借り手が SteamVR のライブラリからほかのゲームを起動できてしまう)
+STEAMVR_READY_PROCESSES = ("vrserver.exe",)
+# Quest がストリーマーにつながると動き出すプロセス (つながる前に VRChat を起動すると VR にならない)
+HEADSET_PROCESSES = {
+    "vd": ("VirtualDesktop.Server.exe",),
+    # ALVR は Quest がつながると SteamVR (vrserver) を起動する
+    "alvr": ("vrserver.exe",),
+}
+# VRChat のログ (output_log_*.txt) で、VR で起動できたかを見分ける
+# 実機の VRChat ログは Unity のリッチテキストタグ付き (<b>[SteamVR]</b> Initialized 等) で出るためタグを除いて判定する
+VRCHAT_VR_OK = "[SteamVR] Initialized"
+VRCHAT_VR_FAILED = "Could not initialize OpenVR"
+VRCHAT_VR_INIT_FAILED = "[SteamVR] Initialization failed"
+_VRCHAT_RICH_TEXT_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+# VRChat に「Steam でログイン」(= 貸し手の Steam アカウント) で入ったと分かる、ログの行 (正規表現・大文字小文字は見ない)。
+# まだ実機のログで確かめていない候補 (2026-12-09 Gemini の調査)。設定ファイルの steam_login_patterns で差し替えられる。
+# 誤って正しいメールのログインを閉じないよう、Steam での認証そのものを示す行だけにする
+# (「Trying to login with steam」のような、試しただけの行は入れない)
+DEFAULT_STEAM_LOGIN_PATTERNS = (
+    r"Authenticated via steam\b",
+    r"Third Party Login:\s*steam\b",
+    r"Requesting Post auth/steam\b",
+    r"User Authenticated:.*\bhasEmail:\s*False\b",
+)
+# メール (VRChat アカウント) で入ったと分かる行。見つかったら Steam ログインの知らせを消す
+VRCHAT_EMAIL_LOGIN_PATTERNS = (
+    r"Authenticated via vrchat\b",
+    r"User Authenticated:.*\bhasEmail:\s*True\b",
+)
+# VRChat のショップ (VRChat+・クレジット・マーケット) で購入しようとしたと分かるログの行 (正規表現・大文字小文字は見ない)。
+# PC (Steam) 版の購入は Steam のマイクロトランザクション (Steam ウォレット) で、ログインしている Steam アカウントに請求される。
+# 起動時や通常利用時の読み込み・同期・初期化ログ (purchased / purchases / history / status / manager 等)
+# を誤検知しないよう、末尾の \b と決済の開始・確認・認可の語に絞る。
+# 設定ファイルの shop_patterns で差し替え・shop_block: false で無効化できる
+_SHOP_START = (
+    r"(?:start|started|starting|begin|beginning|initiate|initiated|initiating"
+    r"|confirm|confirmed|confirming)"
+)
+_SHOP_NON_TXN = (
+    r"(?!\s+(?:history|status|state|list|sync|info|details?|data|count|records?|"
+    r"entitlements?|receipts?|manager|service|system|controller|client|handler|"
+    r"cache|provider|module|config|settings?|button|ui|panel|page|view|tab|screen|menu)\b)"
+)
+DEFAULT_SHOP_PATTERNS = (
+    r"\b(?:InitTxn|FinalizeTxn|MicroTxnAuthorizationResponse)\b",
+    rf"\bSteam\b.{{0,40}}\b(?:purchase|purchasing|checkout|transaction)\b{_SHOP_NON_TXN}.{{0,30}}\b(?:{_SHOP_START}|authoriz\w*)\b",
+    rf"\b{_SHOP_START}\b.{{0,20}}\bSteam\b.{{0,30}}\b(?:purchase|purchasing|checkout|transaction)\b{_SHOP_NON_TXN}",
+    rf"\b{_SHOP_START}\b.{{0,25}}\b(?:purchase|purchasing|checkout)\b{_SHOP_NON_TXN}.{{0,40}}\b(?:VRC\+|VRChat\+|credits?\b|subscription\b)",
+    rf"\[(?:Store|Economy|Marketplace|Wallet)\]\s+{_SHOP_START}\s+(?:purchase|purchasing|checkout|buy|transaction)\b{_SHOP_NON_TXN}",
+    rf"\[(?:Store|Economy|Marketplace|Wallet)\]\s+(?:purchase|purchasing|checkout|buy|transaction)\b{_SHOP_NON_TXN}.{{0,30}}\b(?:{_SHOP_START}|authoriz\w*)\b",
+)
+SHOP_MESSAGE = "ショップは使えません"
+SHOP_PROBLEM = ("VRChat のショップで購入しようとしたので、VRChat を閉じて起動し直しました。"
+                "貸し出し中はショップ（VRChat+・クレジット・マーケット）は使えません")
+STEAM_LOGIN_MESSAGE = "メールアドレス（VRChat アカウント）でログインしてください"
+STEAM_LOGIN_PROBLEM = ("VRChat に Steam でログインしようとしたので、VRChat を起動し直しました。"
+                       "Steam ではなく、メールアドレス（VRChat アカウント）でログインしてください")
+# 貸し出し中に動いてよいアプリ (これ以外を Steam や SteamVR から起動したら、すぐに閉じる)
+ALLOWED_APP_NAMES = {
+    "vrchat.exe", "start_protected_game.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
+    "unitycrashhandler64.exe", "conhost.exe", "werfault.exe",
+}
+ALLOWED_APP_PREFIXES = ("virtualdesktop.", "alvr")
+# このプロセスから起動されたものを見張る (Steam のライブラリ・SteamVR のメニューから起動したゲームやアプリ)
+LAUNCHER_PARENTS = {
+    "steam.exe", "vrmonitor.exe", "vrserver.exe", "vrdashboard.exe", "vrstartup.exe",
+    "vrwebhelper.exe", "vrcompositor.exe",
+}
 # 予約サイトの引っ越し (前のアドレス → 新しいアドレス)。前の版で保存したアドレスは、新しい方につなぐ
 MOVED_SERVERS = {"https://lg.tail0f59a0.ts.net": "https://geaspec.com"}
 DEFAULT_ALVR_PATH = r"C:\Program Files\ALVR\ALVR Launcher.exe"
@@ -108,6 +186,10 @@ FOLDERID_PICTURES = "{33E28130-4E1E-4676-835A-98395C3BC3BB}"
 
 # 残り時間をアナウンスするタイミング (秒)
 ANNOUNCE_AT = (30 * 60, 10 * 60, 5 * 60, 60)
+# 終わりの片づけの間、覆いの画面の真ん中に出す文字
+COVER_TEXT_CLEANUP = "Geaspec：貸し出しを終えています…"
+# VRChat が VR で動いている間 (借り手が VD でデスクトップに切り替えたときに見える)
+COVER_TEXT_LENDING = "Geaspec：貸し出し中です（VRChat はヘッドセットに表示されています）"
 
 
 @dataclass
@@ -118,15 +200,50 @@ class AgentConfig:
     streamer_path: Path = Path(DEFAULT_VD_PATH)
     # サーバーモードで渡される借り手の Meta ユーザー名 (Virtual Desktop の接続許可用)
     borrower_meta_username: str | None = None
+    # 貸し手が Virtual Desktop Streamer に貼り終わって「準備済み」にしたか
+    vd_ready: bool = False
     # 利用中は、この PC のキーボードとマウスを止める (VR の操作には影響しない)
     block_input: bool = True
+    # 貸し出しの準備から VRChat が VR で立ち上がるまで (と片づけの間)、デスクトップを黒い覆いで隠す
+    cover_screen: bool = True
     launch_delay_sec: float = 2.0
+    # 貸し出しの前に起動しておくもの (実行ファイルのパス)。内蔵 GPU だけの PC では
+    # ALVR Dashboard を先に起動しないと、SteamVR が GPU を認識しない
+    launch_first: list[str] = field(default_factory=list)
+    # 先に起動したものが立ち上がってから、次 (SteamVR) に進むまで待つ秒数
+    launch_first_wait_sec: float = 15.0
+    # Quest がつながったと見なすプロセス (空ならストリーマーごとの既定 HEADSET_PROCESSES)
+    headset_processes: list[str] = field(default_factory=list)
+    # VR で起動できなかったときに、VRChat を閉じて起動し直す回数の上限
+    vr_retry_max: int = 3
+    # VRChat に「Steam でログイン」(貸し手の Steam アカウント) で入ったら、閉じてログイン情報を消し、起動し直す
+    steam_login_block: bool = True
+    # Steam でのログインと見なすログの行 (正規表現)。空なら DEFAULT_STEAM_LOGIN_PATTERNS
+    steam_login_patterns: list[str] = field(default_factory=list)
+    # 続けて Steam でログインされたら、この回数で起動し直すのをやめて知らせる (予約ページの「VRChat を起動」で再開)
+    steam_login_retry_max: int = 3
+    # VRChat のショップで購入しようとしたら、VRChat を閉じて起動し直す (貸し手の Steam アカウントに請求させない)
+    shop_block: bool = True
+    # 購入と見なすログの行 (正規表現)。空なら DEFAULT_SHOP_PATTERNS
+    shop_patterns: list[str] = field(default_factory=list)
+    # SteamVR (vrserver) が動き出してから、Quest を認識したと見なすまでの秒数
+    steamvr_settle_sec: float = 10.0
+    # VR にならなかったあと、SteamVR が Quest を認識するのを待つ最長の秒数 (過ぎたら知らせて起動し直す)
+    vr_fail_wait_sec: float = 120.0
+    # VRChat のログのフォルダ (None なら LocalLow\VRChat\VRChat)。テストで差し替える
+    vrchat_log_dir: Path | None = None
+    # VRChat を起動してから、この秒数のうちに VRChat.exe が動かなければ、起動できなかったとみなす
+    vrchat_start_timeout_sec: float = 180.0
+    # 利用中にストリーマー (Virtual Desktop Streamer) が止まったら起動し直す
+    streamer_watch: bool = True
     # 借り手が VRChat を閉じたら、この秒数のあとにもう一度起動する (VRChat の外に出られないようにする)
-    vrchat_restart_after_sec: float = 10.0
+    vrchat_restart_after_sec: float = 3.0
     vrchat_check_sec: float = 5.0
     # VR の中 (左手首) に残り時間を出す
     vr_timer: bool = True
     kill_timeout_sec: float = 10.0
+    # SteamVR・ストリーマーを正規の方法で閉じてから、自分で終わるのを待つ最長の秒数 (過ぎたら力ずく)
+    graceful_close_sec: float = 20.0
     vpn_interface: str | None = None
     # Geaspec AI の試作: この PC の AI (Ollama) を貸すか (貸す人が設定で選ぶ。最初は貸さない)
     ai_share: bool = False
@@ -332,6 +449,90 @@ def kill_processes(
             errors.append(msg)
             log.error(msg)
     return errors
+
+
+WM_CLOSE = 0x0010
+# SteamVR を閉じる合図を送る先 (SteamVR の画面。閉じると vrserver・vrcompositor なども自分で終わる)
+STEAMVR_MONITOR = "vrmonitor.exe"
+
+
+def post_close_to_windows(pids: Iterable[int]) -> int:
+    """pids のプロセスの、いちばん上のウィンドウに「閉じて」(WM_CLOSE) を送る。送った数を返す。
+
+    右上の × を押したのと同じで、アプリが自分で後片づけをして終わる (力ずくの TerminateProcess ではない)。
+    Windows 以外・ウィンドウのないプロセスでは何もしない。
+    """
+    if sys.platform != "win32":
+        return 0
+    from ctypes import wintypes
+
+    wanted = set(pids)
+    if not wanted:
+        return 0
+    user32 = ctypes.windll.user32
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    sent = [0]
+
+    def on_window(hwnd, _lparam):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in wanted and user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+            sent[0] += 1
+        return True
+
+    user32.EnumWindows(enum_proc(on_window), 0)
+    return sent[0]
+
+
+def _find_processes(names: Iterable[str]) -> list[psutil.Process]:
+    wanted = {n.lower() for n in names}
+    found = []
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if (proc.info.get("name") or "").lower() in wanted:
+                found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return found
+
+
+def close_processes(names: Iterable[str], timeout: float, dry_run: bool = False,
+                    signal_names: Iterable[str] | None = None,
+                    closer: Callable[[Iterable[int]], int] = post_close_to_windows,
+                    kill_timeout: float = 10.0) -> tuple[list[str], list[str]]:
+    """名前が一致するプロセスを、まず正規の方法で閉じ、timeout 秒待っても終わらないものだけ力ずくで終わらせる。
+
+    signal_names: 閉じる合図を送る相手 (省略時は names 全部)。SteamVR は vrmonitor に送れば、ほかも自分で終わる。
+    返り値: (失敗の内容, 力ずくで終わらせたプロセス名)。
+    """
+    names = tuple(names)
+    targets = _find_processes(names)
+    if not targets:
+        return [], []
+    if dry_run:
+        for proc in targets:
+            log.info("[dry-run] 閉じる対象: %s (pid=%s)", proc.info.get("name"), proc.pid)
+        return [], []
+    signal = {n.lower() for n in (signal_names or names)}
+    pids = [p.pid for p in targets if (p.info.get("name") or "").lower() in signal]
+    label = ", ".join(sorted({p.info.get("name") or "?" for p in targets}))
+    try:
+        sent = closer(pids)
+    except Exception as exc:  # noqa: BLE001 - 合図を送れなくても、最後は力ずくで終わらせる
+        log.warning("閉じる合図を送れませんでした (%s): %s", label, exc)
+        sent = 0
+    log.info("プロセスを閉じます (正規の終了・ウィンドウ %d 個に合図): %s", sent, label)
+    wait_sec = timeout if sent else min(timeout, 1.0)
+    _, alive = psutil.wait_procs(targets, timeout=wait_sec)
+    if not alive:
+        log.info("自分で終わりました: %s", label)
+        return [], []
+    forced = sorted({p.info.get("name") or "?" for p in alive})
+    log.warning("%.0f 秒待っても終わらないため、力ずくで終了します: %s", wait_sec, ", ".join(forced))
+    errors = kill_processes(forced, kill_timeout, dry_run)
+    return errors, forced
 
 
 def is_safe_wipe_target(path: Path) -> bool:
@@ -673,6 +874,78 @@ class SteamVRLock:
         return []
 
 
+def _is_vd_driver_section(section_name: object) -> bool:
+    """steamvr.vrsettings の Virtual Desktop 用 OpenVR ドライバのセクション名か。"""
+    if not isinstance(section_name, str):
+        return False
+    low = section_name.lower()
+    return low.startswith("driver_") and "virtualdesktop" in low
+
+
+def _is_truthy_flag(value: object) -> bool:
+    return value is True or (not isinstance(value, bool) and value == 1)
+
+
+def _is_falsy_flag(value: object) -> bool:
+    return value is False or (not isinstance(value, bool) and value == 0)
+
+
+def recover_vd_steamvr_driver(root_finder: Callable[[], Path | None] = steam_root) -> list[str]:
+    """SteamVR のセーフモード等で無効化された Virtual Desktop ドライバを有効状態に戻す。
+
+    PC 再起動や SteamVR クラッシュのあとに SteamVR がセーフモードへ入ると、
+    steamvr.vrsettings の driver_VirtualDesktop が blocked_by_safe_mode: true や
+    enable: false になり、Quest がつながっても SteamVR が HMD を認識できなくなる。
+    steamvr.vrsettings がない場合や壊れている場合もクラッシュさせず安全に扱う。
+    SteamVRLock (steamvr_backup.json) が管理する設定キーには触れない。
+    """
+    root = root_finder()
+    if root is None:
+        return []
+    path = steamvr_settings_path(root)
+    if not path.exists():
+        return []
+    try:
+        data = _read_json_file(path)
+    except (OSError, ValueError) as exc:
+        msg = f"SteamVR の設定を読めなかったため、Virtual Desktop ドライバの有効化を確認できませんでした: {exc}"
+        log.warning(msg)
+        return [msg]
+
+    changes: list[str] = []
+    for section_name, section in data.items():
+        if not _is_vd_driver_section(section_name) or not isinstance(section, dict):
+            continue
+        if _is_truthy_flag(section.get("blocked_by_safe_mode")):
+            section["blocked_by_safe_mode"] = False
+            changes.append(f"{section_name}.blocked_by_safe_mode=false")
+        if "enable" in section and _is_falsy_flag(section.get("enable")):
+            section["enable"] = True
+            changes.append(f"{section_name}.enable=true")
+
+    steamvr_sec = data.get("steamvr")
+    if isinstance(steamvr_sec, dict) and _is_truthy_flag(steamvr_sec.get("enableSafeMode")):
+        steamvr_sec["enableSafeMode"] = False
+        changes.append("steamvr.enableSafeMode=false")
+
+    if not changes:
+        return []
+
+    try:
+        _write_json_file(path, data)
+    except OSError as exc:
+        msg = f"Virtual Desktop ドライバの有効化を SteamVR の設定に書けませんでした: {exc}"
+        log.warning(msg)
+        return [msg]
+
+    log.warning(
+        "SteamVR のセーフモード等で無効になっていた Virtual Desktop ドライバを復旧しました (%s): %s",
+        ", ".join(changes),
+        path,
+    )
+    return []
+
+
 # 貸し出し中の音: ヘッドセットに送るのは VRChat の音だけにする。
 # Virtual Desktop は、この PC で鳴っている音をまとめてヘッドセットに送るので、ほかのアプリの音も聞こえてしまう。
 # また、VD の接続が切れると VRChat の音が PC のスピーカーに戻り、貸し手の部屋で鳴ってしまう。
@@ -870,6 +1143,90 @@ def steam_logged_in_account(root: Path | None) -> str | None:
     return accounts[0][1] if len(accounts) == 1 else None
 
 
+_VDF_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+STEAM_ID64_BASE = 76561197960265728
+
+
+def parse_vdf(text: str) -> dict:
+    """Steam の設定ファイル (VDF のテキスト形式) を、入れ子の dict にする (読むだけ。キーは小文字)。"""
+    root: dict = {}
+    stack = [root]
+    key = None
+    for quoted, brace in (m.groups() for m in _VDF_TOKEN.finditer(text)):
+        if brace == "{":
+            child: dict = {}
+            if key is not None:
+                stack[-1][key.lower()] = child
+            stack.append(child)
+            key = None
+        elif brace == "}":
+            if len(stack) > 1:
+                stack.pop()
+            key = None
+        elif key is None:
+            key = quoted
+        else:
+            stack[-1][key.lower()] = quoted
+            key = None
+    return root
+
+
+def _vdf_dict(node: object, *keys: str) -> dict:
+    """VDF の辞書を入れ子でたどる。途中で dict でなければ空の dict を返す。"""
+    cur = node
+    for key in keys:
+        if not isinstance(cur, dict):
+            return {}
+        cur = cur.get(key)
+    return cur if isinstance(cur, dict) else {}
+
+
+def steam_localconfig_path(root: Path | None) -> Path | None:
+    """いまログインしている Steam アカウントの localconfig.vdf (userdata/<アカウント ID>/config)。"""
+    if root is None:
+        return None
+    try:
+        users = parse_vdf((root / "config" / "loginusers.vdf").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    accounts = [(sid, info) for sid, info in _vdf_dict(users, "users").items() if isinstance(info, dict)]
+    recent = [sid for sid, info in accounts if info.get("mostrecent") == "1"] or \
+        ([accounts[0][0]] if len(accounts) == 1 else [])
+    if not recent or not recent[0].isdigit():
+        return None
+    account_id = int(recent[0]) - STEAM_ID64_BASE
+    return root / "userdata" / str(account_id) / "config" / "localconfig.vdf"
+
+
+def vrchat_steam_overlay_enabled(root: Path | None, app_id: int = VRCHAT_APP_ID) -> bool | None:
+    """VRChat で Steam オーバーレイが使えるか (読むだけで、変えない)。わからなければ None。
+
+    PC 版 VRChat の購入 (VRChat+・クレジット) は Steam のマイクロトランザクションで、購入の確認は Steam オーバーレイに出る
+    (Steamworks のドキュメント「Steam will automatically activate the Steam overlay and present a dialog ...
+    a button to confirm or authorize the transaction」)。VRChat の FAQ も、購入の画面が出ないときは
+    「Steam の設定と VRChat のプロパティの両方で Steam オーバーレイを有効に」と案内している。
+    Steam は動いている間この設定をメモリに持ち、終わるときに書き戻すので、Agent からは書き換えない
+    (書き換えても効かず、貸し手の Steam の設定を壊すおそれがある)。貸し手が Steam の画面で止める。
+    """
+    path = steam_localconfig_path(root)
+    if path is None:
+        return None
+    try:
+        parsed = parse_vdf(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    conf = parsed.get("userlocalconfigstore")
+    if not isinstance(conf, dict):
+        return None
+    if str(_vdf_dict(conf, "system").get("enablegameoverlay", "1")) == "0":
+        return False
+    for section in (_vdf_dict(conf, "apps"), _vdf_dict(conf, "software", "valve", "steam", "apps")):
+        app = section.get(str(app_id))
+        if isinstance(app, dict) and str(app.get("overlayappenable", "1")) == "0":
+            return False
+    return True
+
+
 def is_admin_account() -> bool | None:
     """このユーザーが管理者のグループに入っているか (わからなければ None)。
 
@@ -886,6 +1243,39 @@ def is_admin_account() -> bool | None:
     return "S-1-5-32-544" in out if out else None
 
 
+# 貸し手が PC の前で、貸し出しを非常停止するキーの組み合わせ (本物のキーボードで押したときだけ効く)
+EMERGENCY_KEYS_LABEL = "Ctrl + Alt + Shift + F12"
+VK_SHIFT_KEYS = (0x10, 0xA0, 0xA1)
+VK_CONTROL_KEYS = (0x11, 0xA2, 0xA3)
+VK_ALT_KEYS = (0x12, 0xA4, 0xA5)
+VK_F12 = 0x7B
+
+
+class EmergencyCombo:
+    """非常停止のキーの組み合わせ (Ctrl + Alt + Shift + F12) を見分ける。
+
+    Virtual Desktop などがソフトで送ったキー (injected) は数えない。借り手がコントローラーで
+    同じキーを送っても止まらず、PC の前の貸し手の本物のキーボードだけで止められる。
+    フックでキーを捨てると Windows のキーの状態が変わらないので、押されているキーは自分で覚える。
+    """
+
+    def __init__(self) -> None:
+        self.down: set[int] = set()
+
+    def feed(self, vk: int, pressed: bool, injected: bool) -> bool:
+        """キーの上げ下げを 1 つ渡す。組み合わせがそろって F12 が押された瞬間だけ True。"""
+        if injected:
+            return False
+        if not pressed:
+            self.down.discard(vk)
+            return False
+        repeat = vk in self.down
+        self.down.add(vk)
+        if vk != VK_F12 or repeat:
+            return False
+        return all(self.down & set(group) for group in (VK_SHIFT_KEYS, VK_CONTROL_KEYS, VK_ALT_KEYS))
+
+
 class InputBlocker:
     """利用中は、この PC のキーボードとマウスの操作を受け付けない。
 
@@ -893,20 +1283,45 @@ class InputBlocker:
     借り手が Virtual Desktop でパソコンの画面を開いて操作しようとしても届かない。VR のコントローラーは
     SteamVR を通るので、遊ぶのには影響しない。Ctrl+Alt+Del だけは Windows の決まりで止められない
     (貸し手が PC の前でどうしても止めたいときは、そこからサインアウトできる)。
+    Win キー・Alt+Tab・Ctrl+Esc・タスクバーのクリックも、ここで捨てるので効かない。
+
+    非常停止: 貸し手が本物のキーボードで Ctrl + Alt + Shift + F12 を押すと on_emergency を呼ぶ
+    (貸し出しを止めて片づけ、覆いの画面を消し、キーボードとマウスを戻す)。
     """
 
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT = 13, 14, 0x0012
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
+    LLKHF_INJECTED = 0x10
+    # ソフトで送られたキー (LLKHF_INJECTED と LLKHF_LOWER_IL_INJECTED)。非常停止には数えない
+    LLKHF_SOFTWARE = 0x12
 
     def __init__(self) -> None:
         self.thread: threading.Thread | None = None
         self.thread_id = 0
         self.ready = threading.Event()
         self.active = False
+        self.combo = EmergencyCombo()
+        # 止める指示 (立っている間、フックは入力を捨てずに素通しにする)
+        self._stopping = threading.Event()
+        # 非常停止のキーが押されたときに呼ぶ (フックの外の別スレッドで呼ぶ)
+        self.on_emergency: Callable[[], None] | None = None
+
+    def handle_key(self, message: int, vk: int, flags: int) -> None:
+        """キーボードのフックから呼ぶ。非常停止の組み合わせなら on_emergency を別スレッドで呼ぶ。"""
+        pressed = message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
+        if message not in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN, self.WM_KEYUP, self.WM_SYSKEYUP):
+            return
+        if self.combo.feed(vk, pressed, bool(flags & self.LLKHF_SOFTWARE)) and self.on_emergency:
+            log.warning("貸し手が非常停止のキー (%s) を押しました", EMERGENCY_KEYS_LABEL)
+            threading.Thread(target=self.on_emergency, name="geaspec-emergency", daemon=True).start()
 
     def start(self) -> bool:
         """止め始める。止められたら True (Windows 以外や失敗したときは False)。"""
-        if sys.platform != "win32" or self.thread is not None:
+        if sys.platform != "win32":
+            return False
+        if self.thread is not None and self.thread.is_alive():
             return self.active
+        self._stopping.clear()
         self.ready.clear()
         self.thread = threading.Thread(target=self._run, name="geaspec-input-block", daemon=True)
         self.thread.start()
@@ -914,14 +1329,31 @@ class InputBlocker:
         return self.active
 
     def stop(self) -> None:
+        """キーボードとマウスを必ず戻す。何度呼んでもよい・どのスレッドから呼んでもよい。
+
+        1. まず _stopping を立てる: フックはこの時点から入力を捨てずに素通しにする (解除が遅れても操作できる)
+        2. フックのスレッドに WM_QUIT を送る (届かなくても、スレッドは 0.2 秒ごとに _stopping を見て終わる)
+        """
+        self._stopping.set()
         thread = self.thread
         if thread is None:
             return
-        if self.thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self.thread_id, self.WM_QUIT, 0, 0)
+        for _ in range(10):
+            if not thread.is_alive():
+                break
+            if self.thread_id and ctypes.windll.user32.PostThreadMessageW(
+                    ctypes.c_ulong(self.thread_id), self.WM_QUIT, 0, 0):
+                break
+            time.sleep(0.05)
         thread.join(5)
+        if thread.is_alive():
+            log.error("キーボードとマウスのフックのスレッドが終わりません (フックは素通しにしてあります)")
         self.thread = None
         self.thread_id = 0
+
+    def passing_through(self) -> bool:
+        """いま入力を素通しにしているか (止める途中・止めたあと)。"""
+        return self._stopping.is_set()
 
     def _run(self) -> None:
         from ctypes import wintypes
@@ -933,36 +1365,286 @@ class InputBlocker:
         user32.CallNextHookEx.restype = lresult
         user32.SetWindowsHookExW.argtypes = (ctypes.c_int, hook_proc, wintypes.HINSTANCE, wintypes.DWORD)
         user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        # 64 ビットの Windows では HHOOK が 32 ビットを超えることがある。型を決めないと解除で OverflowError になる
+        user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT)
+        user32.GetMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT)
+        user32.TranslateMessage.argtypes = (ctypes.c_void_p,)
+        user32.DispatchMessageW.argtypes = (ctypes.c_void_p,)
+        user32.DispatchMessageW.restype = lresult
+        user32.SetTimer.argtypes = (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = (wintypes.HWND, ctypes.c_size_t)
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        PM_NOREMOVE = 0
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+        stopping = self._stopping
 
         def swallow(code, wparam, lparam):
-            if code >= 0:
+            if code >= 0 and not stopping.is_set():
                 return 1  # この入力は捨てる
             return user32.CallNextHookEx(None, code, wparam, lparam)
 
+        def swallow_key(code, wparam, lparam):
+            if code >= 0 and not stopping.is_set():
+                try:
+                    info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    self.handle_key(int(wparam), int(info.vkCode), int(info.flags))
+                except Exception:  # noqa: BLE001 - 見分けられなくても入力は捨てる
+                    pass
+                return 1
+            return user32.CallNextHookEx(None, code, wparam, lparam)
+
         proc = hook_proc(swallow)  # 参照を持っておく (消えるとフックが落ちる)
-        module = kernel32.GetModuleHandleW(None)
-        hooks = [user32.SetWindowsHookExW(kind, proc, module, 0) for kind in (self.WH_KEYBOARD_LL, self.WH_MOUSE_LL)]
-        self.thread_id = kernel32.GetCurrentThreadId()
-        self.active = all(hooks)
-        if not self.active:
-            log.warning("キーボードとマウスを止められませんでした")
-        else:
-            log.info("利用中は、この PC のキーボードとマウスを止めます")
-        self.ready.set()
+        key_proc = hook_proc(swallow_key)
+        hooks: list[int] = []
+        timer = 0
+        msg = wintypes.MSG()
         try:
-            msg = wintypes.MSG()
-            while self.active and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            # フックを張る前に、このスレッドのメッセージの受け口を作る (作る前の WM_QUIT は届かずに消えるため)
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+            self.thread_id = kernel32.GetCurrentThreadId()
+            if stopping.is_set():
+                return  # 張る前に止める指示が来ていたら、張らない
+            module = kernel32.GetModuleHandleW(None)
+            for kind, p in ((self.WH_KEYBOARD_LL, key_proc), (self.WH_MOUSE_LL, proc)):
+                hook = user32.SetWindowsHookExW(kind, p, module, 0)
+                if hook:
+                    hooks.append(hook)
+            self.active = len(hooks) == 2 and not stopping.is_set()
+            if not self.active:
+                log.warning("キーボードとマウスを止められませんでした")
+                return
+            log.info("利用中は、この PC のキーボードとマウスを止めます")
+            # WM_QUIT が届かなくても、0.2 秒ごとに目を覚まして _stopping を見る
+            timer = user32.SetTimer(None, 0, 200, None)
+            self.ready.set()
+            while not stopping.is_set():
+                if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
+                    break
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:  # noqa: BLE001 - 何があっても下でフックを外す
+            log.exception("キーボードとマウスのフックでエラー")
         finally:
+            stopping.set()  # 解除までのあいだも素通し
+            if timer:
+                try:
+                    user32.KillTimer(None, timer)
+                except Exception:  # noqa: BLE001
+                    pass
             for hook in hooks:
-                if hook:
-                    user32.UnhookWindowsHookEx(hook)
+                try:  # 1 本目で失敗しても 2 本目は外す
+                    if not user32.UnhookWindowsHookEx(hook):
+                        log.error("フックを外せませんでした (%d)", kernel32.GetLastError())
+                except Exception:  # noqa: BLE001
+                    log.exception("フックを外せませんでした")
             if self.active:
                 log.info("キーボードとマウスを元に戻しました")
             self.active = False
-            del proc
+            self.ready.set()
+            del proc, key_proc
+
+
+def vrchat_log_names(log_dir: Path | None) -> set[str]:
+    """いまある VRChat のログの名前。起動する前に覚えておき、新しくできたログだけを読む。"""
+    if not log_dir or not log_dir.is_dir():
+        return set()
+    try:
+        return {p.name for p in log_dir.glob("output_log_*.txt")}
+    except OSError:
+        return set()
+
+
+def _newest_new_log_path(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> Path | None:
+    """起動したあとにできた、いちばん新しい VRChat のログ。なければ None。"""
+    if not log_dir or not log_dir.is_dir():
+        return None
+    old = set(before)
+    try:
+        logs = [p for p in log_dir.glob("output_log_*.txt")
+                if p.name not in old and p.stat().st_mtime >= since - 2]
+        return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
+    except OSError:
+        return None
+
+
+def _newest_new_log(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> tuple[str, str] | None:
+    """起動したあとにできた、いちばん新しい VRChat のログ (名前, 中身・Unity の色タグは外す)。なければ None。"""
+    newest = _newest_new_log_path(log_dir, since, before)
+    if newest is None:
+        return None
+    try:
+        text = newest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return newest.name, _VRCHAT_RICH_TEXT_TAG.sub("", text)
+
+
+def read_log_from(path: Path, offset: int) -> tuple[str, int]:
+    """ログの offset バイト目から後ろを読む (書きかけの最後の行は次に回す)。(中身, 次の offset)。"""
+    try:
+        with path.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return "", offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return "", offset
+    chunk = data[:end + 1]
+    return _VRCHAT_RICH_TEXT_TAG.sub("", chunk.decode("utf-8", errors="replace")), offset + len(chunk)
+
+
+def compile_login_patterns(patterns: Iterable[str], label: str = "Steam ログイン") -> list[re.Pattern]:
+    """正規表現の一覧をまとめる。書き間違えたものは使わずにログに残す。"""
+    compiled = []
+    for text in patterns:
+        try:
+            compiled.append(re.compile(str(text), re.IGNORECASE))
+        except re.error as exc:
+            log.warning("%s の判定に使えない正規表現です (%s): %s", label, exc, text)
+    return compiled
+
+
+def vrchat_login_kind(text: str, steam_patterns: Iterable[re.Pattern],
+                      email_patterns: Iterable[re.Pattern] | None = None) -> tuple[str, str] | None:
+    """ログの中身から、VRChat へのログインのしかたを見分ける。("steam" か "email", その行)。分からなければ None。
+
+    同じチャンク内に Steam での認証の行が 1 つでもあれば、あとから hasEmail: True 等が出ても
+    "steam" を優先する (メール紐付け済みの Steam アカウントでのログインを見逃さないため)。
+    """
+    steam_patterns = list(steam_patterns)
+    email_patterns = list(email_patterns if email_patterns is not None
+                          else compile_login_patterns(VRCHAT_EMAIL_LOGIN_PATTERNS, "メールログイン"))
+    email = None
+    for line in text.splitlines():
+        if any(p.search(line) for p in steam_patterns):
+            return ("steam", line.strip())
+        if any(p.search(line) for p in email_patterns):
+            email = ("email", line.strip())
+    return email
+
+
+def find_shop_line(text: str, patterns: Iterable[re.Pattern]) -> str | None:
+    """ログの中身に、ショップで購入しようとした行があれば、その行を返す。"""
+    patterns = list(patterns)
+    for line in text.splitlines():
+        if any(p.search(line) for p in patterns):
+            return line.strip()
+    return None
+
+
+def vrchat_vr_result(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> str | None:
+    """VRChat のログ (output_log_*.txt の最新) で、VR で起動できたか。
+
+    "ok" (「[SteamVR] Initialized」), "fail" (「Could not initialize OpenVR」), まだ分からなければ None。
+    before (起動する前からあったログの名前) と、since (time.time()) より前に書かれたログは見ない。
+    閉じた直後の VRChat が前のログに書き足しても、前の起動のログで判断しないため。
+    """
+    found = _newest_new_log(log_dir, since, before)
+    if found is None:
+        return None
+    plain = found[1]
+    if VRCHAT_VR_OK in plain:
+        return "ok"
+    if VRCHAT_VR_FAILED in plain or VRCHAT_VR_INIT_FAILED in plain:
+        return "fail"
+    return None
+
+
+# 何があっても閉じないもの (このアプリ自身・テスト環境のサーバーなどの Python・Orca)
+NEVER_CLOSE_NAMES = {"python.exe", "pythonw.exe", "orca.exe", "explorer.exe"}
+
+
+def unexpected_apps(libraries: list[Path], steam_dir: Path | None, extra_allowed: Iterable[str] = (),
+                    processes=None, started_after: float = 0.0) -> list[tuple[int, str]]:
+    """Steam や SteamVR から起動された、貸し出し中に動いてよいもの以外のアプリ [(プロセス番号, 名前)]。
+
+    Steam のライブラリのゲームは other_steam_games で見る。ここではライブラリの外のアプリ
+    (Steam に足したほかのゲーム・SteamVR のメニューから開いたアプリなど) を見る。
+    Steam 本体・SteamVR・Windows のフォルダの中のもの、VRChat・ALVR・Virtual Desktop は閉じない。
+    """
+    def under(path: str, folders: list[str]) -> bool:
+        return any(path.startswith(f) for f in folders)
+
+    commons = [os.path.normcase(str(lib / "steamapps" / "common")) + os.sep for lib in libraries]
+    allowed_games = [c + d + os.sep for c in commons for d in ALLOWED_STEAM_APP_DIRS]
+    system = [os.path.normcase(os.environ["SystemRoot"]) + os.sep] if os.environ.get("SystemRoot") else []
+    steam = [os.path.normcase(str(steam_dir)) + os.sep] if steam_dir else []
+    extra = {Path(clean_launch_path(p)).name.lower() for p in extra_allowed if clean_launch_path(p)}
+    if processes is None:
+        procs = list(psutil.process_iter(["pid", "ppid", "name", "exe", "create_time"]))
+        processes = [getattr(p, "info", {}) for p in procs]
+    by_pid = {int(i.get("pid") or 0): i for i in processes}
+    me = {os.getpid(), os.getppid()}
+    found = []
+    for info in processes:
+        name = str(info.get("name") or "")
+        low = name.lower()
+        pid = int(info.get("pid") or 0)
+        parent = by_pid.get(int(info.get("ppid") or 0))
+        if not parent or str(parent.get("name") or "").lower() not in LAUNCHER_PARENTS:
+            continue
+        # Windows はプロセス番号を使い回す。親が子より後にできていれば、親子ではない (関係ないアプリを閉じない)
+        created, parent_created = info.get("create_time"), parent.get("create_time")
+        if created is None or parent_created is None or parent_created > created:
+            continue
+        # 貸し出しが始まる前からあるもの・このアプリ自身・Python・Orca は閉じない
+        if created < started_after or pid in me or low in NEVER_CLOSE_NAMES or low.startswith("orca"):
+            continue
+        if low in ALLOWED_APP_NAMES or low in LAUNCHER_PARENTS or low in extra or low.startswith(ALLOWED_APP_PREFIXES):
+            continue
+        exe = os.path.normcase(str(info.get("exe") or ""))
+        if not exe:
+            continue
+        # Windows のもの・VRChat と SteamVR・Steam 本体 (ライブラリのゲームは除く) は閉じない
+        if under(exe, system) or under(exe, allowed_games) or (under(exe, steam) and not under(exe, commons)):
+            continue
+        found.append((int(info.get("pid") or 0), name))
+    return found
+
+
+def clean_launch_path(value: object) -> str:
+    """「先に起動するもの」の 1 つ分。前後の空白と " を取る (エクスプローラーの「パスのコピー」は " 付き)。"""
+    return str(value or "").strip().strip('"').strip()
+
+
+def launch_path_error(value: str, check_exists: bool = True) -> str | None:
+    """「先に起動するもの」に使えるパスか。使えなければ理由 (画面に出せる文章)、使えれば None。
+
+    貸し出し中に借り手のものではない実行ファイルを起動するので、この PC の中の .exe の絶対パスだけにする
+    (ネットワークの場所・相対パス・バッチファイルは使わない)。
+    """
+    from pathlib import PureWindowsPath
+
+    text = clean_launch_path(value)
+    if not text:
+        return "パスが空です"
+    if text.startswith(("\\\\", "//")):
+        return "ネットワークの場所（\\\\ で始まるパス）は使えません"
+    win = PureWindowsPath(text)
+    if not (win.drive and win.root):
+        return "C:\\ などから始まる絶対パスを入れてください"
+    if win.suffix.lower() != ".exe":
+        return ".exe のファイルを指定してください"
+    if check_exists and not Path(text).is_file():
+        return "ファイルが見つかりません"
+    return None
+
+
+def _open_target(target: str) -> None:
+    """steam:// の URL はそのまま開き、それ以外は実行ファイルとして起動する。"""
+    if "://" in target:
+        os.startfile(target)  # type: ignore[attr-defined]
+    else:
+        exe = Path(target)
+        subprocess.Popen([str(exe)], cwd=str(exe.parent))
 
 
 def is_process_running(names: Iterable[str]) -> bool:
@@ -1000,7 +1682,36 @@ class HostAgent:
         self.input_blocker = InputBlocker()
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
+        # 借り手に貸し手のデスクトップが見えないようにする覆い (Windows の本番だけ、本物の画面を出す)
+        self.cover = CoverScreen(enabled=cfg.cover_screen and self._guards_steam())
+        self.input_blocker.on_emergency = self.emergency_stop
         self._closed_games: set[str] = set()
+        # 貸し手が非常停止のキーを押した
+        self.emergency = False
+        # 起動の問題 (「VR モードで VRChat を起動できませんでした」など) を予約サイトに知らせる。
+        # 空文字で呼ぶと「直った」の意味。サーバーモードのときだけ設定される
+        self.on_problem: Callable[[str], None] | None = None
+        self.problem = ""
+        self._deadline: float | None = None
+        self._vrchat_launched_at: float | None = None
+        self._vrchat_launched_wall: float = 0.0
+        self._vrchat_logs_before: set[str] = set()
+        # VR の中のタイマー (お知らせを出すのにも使う)
+        self._vr_timer = None
+        # Steam ログインの見張り: 判定の正規表現・続けて見つけた回数・止めているか
+        self._steam_patterns = compile_login_patterns(
+            cfg.steam_login_patterns or DEFAULT_STEAM_LOGIN_PATTERNS, "Steam ログイン")
+        self._steam = {"count": 0, "hold": False, "handled": set(), "pos": {}}
+        self._shop_patterns = compile_login_patterns(
+            cfg.shop_patterns or DEFAULT_SHOP_PATTERNS, "ショップ購入")
+        self._shop = {"count": 0, "hold": False}
+        # 起動の問題か (VRChat が動けば消す)。ほかのアプリを閉じた知らせは消さない
+        self._problem_is_launch = False
+        self._problem_kind = ""
+        # 借り手が予約ページの「VRChat を起動」を押した (サーバー経由で届く)
+        self.launch_requested = threading.Event()
+        self._vr = {"seen": False, "ok": False, "gone_at": None, "retries": 0, "headset_seen": False,
+                    "waiting_logged": False, "next_try": 0.0, "fail_since": 0.0}
         if not cfg.wipe_targets:
             cfg.wipe_targets = default_wipe_targets(cfg.keep_screenshots)
 
@@ -1025,6 +1736,8 @@ class HostAgent:
 
     def prepare_session(self) -> None:
         log.info("=== 前処理を開始します ===")
+        # VD Streamer を起動する前から覆っておく (借り手が接続した直後に見えるのは覆いだけ)
+        self.cover.show("貸し出しの準備", COVER_TEXT)
         previous = self._read_state()
         if previous.get("status") == "running":
             log.warning(
@@ -1036,8 +1749,11 @@ class HostAgent:
         if self._guards_steam():
             self.warnings += self.steamvr_lock.restore()
             self.warnings += self.audio_guard.restore()
+        self._recover_vd_steamvr_driver()
         self._wipe_all()
         self._write_state("prepared")
+        # 内蔵 GPU の PC では、SteamVR より先に ALVR Dashboard などを起動しておく
+        self._launch_first()
         log.info("=== 前処理が完了しました ===")
 
     # --- 3. 起動 ---------------------------------------------------------
@@ -1048,12 +1764,26 @@ class HostAgent:
         # SteamVR が動き出す前に、VR の中のメニュー (Steam のストアやライブラリに行ける) を止める。
         # 止められないまま貸すと、借りた人が貸し手の Steam を触れてしまうので、貸し出しを始めない
         if self._guards_steam():
-            kill_processes(STEAMVR_PROCESSES, self.cfg.kill_timeout_sec, False)
+            self._close_steamvr()
+            self._recover_vd_steamvr_driver()
             problems = self.steamvr_lock.apply()
             if problems:
                 raise AgentError(problems[0] + "。安全のため、貸し出しを始めませんでした")
             # PC のスピーカーとマイクを消音し、VRChat 以外のアプリの音を止める
             self.warnings += self.audio_guard.apply()
+            # VRChat の購入の確認は Steam オーバーレイに出る。止まっていなければ知らせる (設定は貸し手が変える)
+            if vrchat_steam_overlay_enabled(self.steamvr_lock.root_finder()):
+                msg = ("VRChat の Steam オーバーレイが有効です。ショップの購入を止めるため、Steam の VRChat の"
+                       "「プロパティ」→「一般」の「Steam オーバーレイを有効にする」をオフにしてください")
+                log.warning(msg)
+                self.warnings.append(msg)
+        # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
+        self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
+        # パソコンの画面を開いても、キーボードとマウスで操作できないようにする (覆いの画面も閉じられない)。
+        # 借り手がつなげるようになる (VD Streamer の起動) より前に止めておく
+        if self.cfg.block_input and not self.cfg.dry_run and not self.input_blocker.start() and sys.platform == "win32":
+            self.warnings.append("キーボードとマウスを止められませんでした")
+        self.cover.show("VD Streamer の起動の前", COVER_TEXT)
         label = STREAMERS[self.cfg.streamer]["label"]
         exe = self.cfg.streamer_path
         if self.cfg.dry_run:
@@ -1069,38 +1799,162 @@ class HostAgent:
 
         time.sleep(self.cfg.launch_delay_sec)
 
-        self._launch_vrchat()
-        # 借り手が VD でパソコンの画面を開いても、タスクマネージャーから他のアプリを触れないようにする
-        self.warnings += set_task_manager_locked(True, self.cfg.dry_run)
-        # パソコンの画面を開いても、キーボードとマウスで操作できないようにする
-        if self.cfg.block_input and not self.cfg.dry_run and not self.input_blocker.start() and sys.platform == "win32":
-            self.warnings.append("キーボードとマウスを止められませんでした")
+        # VRChat は、借り手の Quest がつながってから起動する (待機の中で見張る)。
+        # つながる前に起動すると SteamVR のエラーで VR にならない (2026-12-07 の真っ暗の原因)
+        log.info("借り手の Quest がつながるのを待っています (つながったら VR モードで VRChat を起動します)")
 
         self.started_at = dt.datetime.now()
         self._write_state("running")
 
     def _launch_vrchat(self) -> None:
         target = self.cfg.vrchat_target
+        self._vrchat_launched_at = time.monotonic()
+        self._vrchat_launched_wall = time.time()
         if self.cfg.dry_run:
             log.info("[dry-run] VRChat を起動: %s", target)
             return
         try:
-            if "://" in target:
-                os.startfile(target)  # type: ignore[attr-defined]
-            else:
-                exe = Path(target)
-                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            _open_target(target)
             log.info("VRChat を起動しました: %s", target)
         except (OSError, AttributeError) as exc:
-            raise AgentError(f"VRChat の起動に失敗: {exc}") from exc
+            self._report_problem("VR モードで VRChat を起動できませんでした")
+            raise AgentError(f"VR モードで VRChat を起動できませんでした: {exc}") from exc
+
+    # --- 起動の順番 (先に起動するもの → Quest がつながる → VR モードの VRChat) --
+
+    def _wait_for_process(self, names: Iterable[str], timeout: float) -> bool:
+        """names のどれかが動き出すまで待つ。停止要求や利用の終わりが来たら、そこでやめる。"""
+        names = tuple(names)
+        end = time.monotonic() + timeout
+        if self._deadline is not None:
+            end = min(end, self._deadline)
+        while True:
+            if is_process_running(names):
+                return True
+            if time.monotonic() >= end or self.stop_event.wait(1.0):
+                return False
+
+    def _launch_first(self) -> None:
+        """設定の「先に起動するもの」(ALVR Dashboard など) を順に起動し、立ち上がるのを待つ。"""
+        for entry in self.cfg.launch_first:
+            if self.stop_event.is_set():
+                return
+            text = clean_launch_path(entry)
+            if not text:
+                continue
+            exe = Path(text)
+            if self.cfg.dry_run:
+                log.info("[dry-run] 先に起動: %s", exe)
+                continue
+            error = launch_path_error(text, check_exists=False)
+            if error:
+                self._report_problem(f"先に起動するもの（{exe.name}）が使えません: {error}")
+                log.error("先に起動するものが使えません (%s): %s", error, text)
+                continue
+            if is_process_running([exe.name]):
+                log.info("先に起動するもの (%s) は、もう動いています", exe.name)
+                continue
+            if not exe.is_file():
+                self._report_problem(f"先に起動するもの（{exe.name}）が見つかりませんでした")
+                log.error("先に起動するものが見つかりません: %s", exe)
+                continue
+            try:
+                subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            except OSError as exc:
+                self._report_problem(f"先に起動するもの（{exe.name}）を起動できませんでした")
+                log.error("先に起動するもの (%s) の起動に失敗: %s", exe, exc)
+                continue
+            log.info("先に起動しました: %s", exe)
+            if not self._wait_for_process([exe.name], 30):
+                log.warning("%s が動き出したことを確かめられませんでした。先に進みます", exe.name)
+            # ALVR Dashboard が GPU を認識させるまで、少し待つ
+            if self.cfg.launch_first_wait_sec > 0:
+                log.info("%d 秒待ってから次に進みます", int(self.cfg.launch_first_wait_sec))
+                self.stop_event.wait(self.cfg.launch_first_wait_sec)
+
+    def _start_vr(self) -> None:
+        """VR モードの VRChat を起動する。SteamVR は VRChat が立ち上げる (Agent からは起動しない)。"""
+        if self.stop_event.is_set() or (self._deadline is not None and time.monotonic() >= self._deadline):
+            return  # 終わりの時間・停止要求のあとは VRChat を起動しない
+        if self._guards_steam() and not is_process_running(STEAMVR_PROCESSES):
+            self._recover_vd_steamvr_driver()
+        self._vrchat_logs_before = vrchat_log_names(self._vrchat_log_dir())
+        self._vrchat_launched_at = time.monotonic()
+        self._vrchat_launched_wall = time.time()
+        self._launch_vrchat()
+
+    def _headset_connected(self) -> bool:
+        """借り手の Quest がストリーマーにつながっているか (つながると動き出すプロセスで見る)。"""
+        names = self.cfg.headset_processes or HEADSET_PROCESSES.get(self.cfg.streamer, ())
+        return bool(names) and is_process_running(names)
+
+    def _steamvr_ready(self) -> bool:
+        """SteamVR が動き出してから、ヘッドセットを認識するまでの時間 (steamvr_settle_sec) がたったか。
+
+        openvr で直接たずねると、同じアプリの VR の中のタイマーの接続を切ってしまうので、時間で見る。
+        """
+        st = self._vr
+        if not is_process_running(STEAMVR_READY_PROCESSES):
+            st["steamvr_since"] = None
+            return False
+        if st.get("steamvr_since") is None:
+            st["steamvr_since"] = time.monotonic()
+        return time.monotonic() - st["steamvr_since"] >= self.cfg.steamvr_settle_sec
+
+    def _vrchat_log_dir(self) -> Path | None:
+        return self.cfg.vrchat_log_dir or vrchat_data_dir()
+
+    def _report_problem(self, message: str, launch: bool = True, kind: str = "") -> None:
+        """起動の問題を記録し、予約サイト (予約ページと管理画面) に知らせる。空文字は「直った」。
+
+        launch=False は、ほかのアプリを閉じたなどの知らせ (VRChat が動いても消さない)。
+        kind="steam" / "shop" は再開やメールログイン成功で消せる警告。
+        """
+        if message == self.problem:
+            return
+        self.problem = message
+        self._problem_is_launch = bool(message) and launch
+        self._problem_kind = kind if message else ""
+        if message and message not in self.warnings:
+            self.warnings.append(message)
+        if self.on_problem:
+            try:
+                self.on_problem(message)
+            except Exception as exc:  # noqa: BLE001 - 知らせられなくても利用は続ける
+                log.warning("起動の問題を予約サイトに知らせられませんでした: %s", exc)
+
+    def _watch_streamer(self, state: dict) -> None:
+        """利用中にストリーマー (Virtual Desktop Streamer) が止まったら起動し直す。"""
+        streamer = STREAMERS[self.cfg.streamer]
+        now = time.monotonic()
+        if is_process_running(streamer["processes"]):
+            state["seen"] = True
+            return
+        if not state.get("seen") or now < state.get("next_try", 0.0):
+            return
+        state["next_try"] = now + 60  # 起動に時間がかかっても二重に起動しない
+        exe = self.cfg.streamer_path
+        msg = f"{streamer['label']} が止まっていたので起動し直しました"
+        try:
+            if not exe.is_file():
+                raise OSError(f"見つかりません: {exe}")
+            subprocess.Popen([str(exe)], cwd=str(exe.parent))
+        except OSError as exc:
+            msg = f"{streamer['label']} が止まっていて、起動し直せませんでした"
+            log.error("%s: %s", msg, exc)
+        else:
+            log.warning("%s: %s", msg, exe)
+        if msg not in self.warnings:
+            self.warnings.append(msg)
 
     # --- 4. 待機 ---------------------------------------------------------
 
     def wait_for_session(self) -> None:
         duration_sec = (self.cfg.duration_min or 0) * 60
         deadline = time.monotonic() + duration_sec
+        self._deadline = deadline
         log.info("セッション時間: %.1f 分 (Ctrl+C で途中終了)", duration_sec / 60)
-        timer = self._start_vr_timer(deadline)
+        timer = self._vr_timer = self._start_vr_timer(deadline)
         try:
             self._wait_loop(deadline, duration_sec)
         finally:
@@ -1123,8 +1977,7 @@ class HostAgent:
         last_health_check = 0.0
         last_vrchat_check = 0.0
         vpn_was_up = True
-        vrchat_seen = False
-        vrchat_gone_at: float | None = None
+        streamer_state: dict = {}
 
         while True:
             remaining = deadline - time.monotonic()
@@ -1160,20 +2013,247 @@ class HostAgent:
                     for problem in self.audio_guard.apply():
                         if problem not in self.warnings:
                             self.warnings.append(problem)
-                if is_process_running(VRCHAT_PROCESSES[:1]):
-                    vrchat_seen, vrchat_gone_at = True, None
-                elif vrchat_seen:
-                    if vrchat_gone_at is None:
-                        vrchat_gone_at = now
-                        log.info("VRChat が閉じられました。%d 秒後にもう一度起動します", int(self.cfg.vrchat_restart_after_sec))
-                    elif now - vrchat_gone_at >= self.cfg.vrchat_restart_after_sec:
-                        # 起動に時間がかかっても二重に起動しないよう、次に確かめるまで 1 分あける
-                        vrchat_gone_at = now + 60
-                        try:
-                            self._launch_vrchat()
-                        except AgentError as exc:
-                            log.error("%s", exc)
-                            self.warnings.append(str(exc))
+                if self.cfg.streamer_watch:
+                    self._watch_streamer(streamer_state)
+                self._check_vrchat()
+            # 覆いは貸し出し中ずっと出し、真ん中の文字だけ変える (閉じられたら 1 秒のうちに「準備しています」)
+            self._update_cover()
+
+    def _update_cover(self) -> None:
+        """覆いの画面は貸し出し中ずっと出す (VD のメニューで「デスクトップ」に切り替えても、見えるのは覆いだけ)。
+
+        VRChat が VR で動いている (ログで確かめた) 間は「貸し出し中」、それ以外は「準備しています」と出す。
+        VR の表示はヘッドセットに出るので、覆いは VRChat の VR を邪魔しない。
+        """
+        vr_up = self._vr["ok"] and is_process_running(VRCHAT_PROCESSES[:1])
+        self.cover.show("貸し出し中", COVER_TEXT_LENDING if vr_up else COVER_TEXT)
+
+    def _check_vrchat(self) -> None:
+        """VRChat を見張る (待機の中で数秒ごと)。
+
+        - Quest がつながったら (または借り手が予約ページの「VRChat を起動」を押したら)、VR モードで起動する
+        - VRChat のログで VR になったか確かめ、なっていなければ SteamVR がヘッドセットを認識するのを待って起動し直す
+        - 閉じられたら、数秒で VR モードで起動し直す (SteamVR の空の画面にいる時間をなくす)
+        """
+        st = self._vr
+        now = time.monotonic()
+        requested = self.launch_requested.is_set()
+        if requested:
+            self.launch_requested.clear()
+            st["retries"] = 0
+            self._steam.update(count=0, hold=False)
+            self._shop.update(count=0, hold=False)
+            if self._problem_kind in ("steam", "shop"):
+                self._report_problem("")
+            log.info("借り手が予約ページで「VRChat を起動」を押しました")
+        headset = self._headset_connected()
+        if headset and not st["headset_seen"]:
+            st["headset_seen"] = True
+            log.info("借り手の Quest がつながりました")
+        # つながったか見分けられない PC でも、一度 VRChat が動いていれば、起動し直してよい
+        may_launch = headset or requested or (st["seen"] and not st["headset_seen"])
+
+        if is_process_running(VRCHAT_PROCESSES[:1]):
+            st["seen"], st["gone_at"] = True, None
+            if self._check_vrchat_log_events():
+                return
+            if requested and not st["ok"]:
+                self._restart_vrchat("借り手の操作で、VRChat を VR モードで起動し直します")
+                return
+            if st["ok"] or not self._vrchat_launched_wall:
+                return  # VR で動いている・Agent が起動したものではない (前のログでは判断しない)
+            result = vrchat_vr_result(self._vrchat_log_dir(), self._vrchat_launched_wall, self._vrchat_logs_before)
+            if result == "ok":
+                st["ok"], st["retries"] = True, 0
+                log.info("VRChat が VR で起動しました (VRChat のログ: %s)", VRCHAT_VR_OK)
+                self.cover.show("VRChat が VR で立ち上がりました", COVER_TEXT_LENDING)
+                if self._problem_is_launch:
+                    self._report_problem("")
+            elif result == "fail":
+                # SteamVR がヘッドセットを認識してから起動し直す (準備中に起動しても、また VR にならない)
+                quest_ok = headset or not st["headset_seen"]  # つながったか見分けられない PC では SteamVR だけで見る
+                if not (self._steamvr_ready() and quest_ok):
+                    if not st["waiting_logged"]:
+                        st["waiting_logged"] = True
+                        st["fail_since"] = now
+                        log.warning("VRChat が VR になりませんでした。SteamVR が Quest を認識するのを待ってから起動し直します")
+                    if now - st["fail_since"] < self.cfg.vr_fail_wait_sec:
+                        return
+                    # SteamVR が立ち上がらないまま時間が過ぎた。知らせて、起動し直しを試す (回数の上限あり)
+                    self._report_problem("SteamVR が立ち上がらないため、VR モードで VRChat を起動できていません（Quest がつながっているか確かめてください）")
+                    st["next_try"] = 0.0
+                if now < st["next_try"]:
+                    return
+                if st["retries"] >= self.cfg.vr_retry_max:
+                    self._report_problem("VR モードで VRChat を起動できませんでした（Quest がつながっているか確かめて、予約ページの「VRChat を起動」を押してください）")
+                    return
+                st["retries"] += 1
+                self._restart_vrchat(f"VRChat が VR になっていないので、閉じて VR モードで起動し直します ({st['retries']}/{self.cfg.vr_retry_max} 回目)")
+            return
+
+        st["ok"] = False
+        if (self._steam["hold"] or self._shop["hold"]) and not requested:
+            return  # Steam でのログインが続いたので、借り手が「VRChat を起動」を押すまで起動しない
+        if st["seen"]:
+            if st["gone_at"] is None and not requested:
+                st["gone_at"] = now
+                log.info("VRChat が閉じられました。%d 秒後に VR モードで起動し直します", int(self.cfg.vrchat_restart_after_sec))
+            elif requested or (now >= st["gone_at"] + self.cfg.vrchat_restart_after_sec and may_launch):
+                # 借り手がボタンを押したら、待ち時間の途中でもすぐに起動する
+                self._relaunch_vr()
+                # 起動に時間がかかっても二重に起動しないよう、起動し直したあとから 1 分あける
+                st["gone_at"] = time.monotonic() + 60
+            return
+        if self._vrchat_launched_at is None:
+            # まだ一度も起動していない: Quest がつながるのを待つ
+            if may_launch:
+                self._relaunch_vr()
+            return
+        if requested:
+            self._relaunch_vr()
+        elif now - self._vrchat_launched_at >= self.cfg.vrchat_start_timeout_sec:
+            # 起動したのに VRChat が動かないまま時間が過ぎた。知らせて、もう一度起動する
+            log.error("%d 秒待っても VRChat が起動しませんでした。もう一度起動します", int(self.cfg.vrchat_start_timeout_sec))
+            self._report_problem("VR モードで VRChat を起動できませんでした")
+            if may_launch:
+                self._relaunch_vr()
+            else:
+                self._vrchat_launched_at = time.monotonic()  # 次に確かめるのは、また同じ時間のあと
+
+    def _check_vrchat_log_events(self) -> bool:
+        """VRChat のログの新しい行を読み、ショップでの購入・Steam でのログインを見つけたら対応する。閉じたら True。"""
+        if not self._vrchat_launched_wall:
+            return False
+        if not (self.cfg.shop_block and self._shop_patterns) and \
+                not (self.cfg.steam_login_block and self._steam_patterns) and \
+                self._problem_kind not in ("steam", "shop"):
+            return False
+        sl = self._steam
+        path = _newest_new_log_path(self._vrchat_log_dir(), self._vrchat_launched_wall, self._vrchat_logs_before)
+        if path is None or path.name in sl["handled"]:
+            return False
+        name = path.name
+        # 前に読んだところから後ろだけを読む (ログは数 MB になることがある)
+        text, sl["pos"][name] = read_log_from(path, sl["pos"].get(name, 0))
+        if not text:
+            return False
+        # 請求が起きるほうを先に見る
+        if self._check_shop(name, text):
+            return True
+        return self._check_steam_login(name, text)
+
+    def _check_shop(self, name: str, text: str) -> bool:
+        """ショップで購入しようとした行があれば、VRChat を閉じて知らせ、起動し直す (続いたら止める)。"""
+        if not self.cfg.shop_block or not self._shop_patterns:
+            return False
+        line = find_shop_line(text, self._shop_patterns)
+        if line is None:
+            return False
+        sh = self._shop
+        self._steam["handled"].add(name)
+        sh["count"] += 1
+        log.warning("VRChat のショップで購入しようとしました (ログ: %s)。VRChat を閉じます (%d/%d 回目)",
+                    line[:200], sh["count"], self.cfg.steam_login_retry_max)
+        kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._vr.update(seen=False, ok=False, gone_at=None, waiting_logged=False, next_try=time.monotonic() + 30)
+        self._show_vr_message(SHOP_MESSAGE)
+        if sh["count"] >= self.cfg.steam_login_retry_max:
+            sh["hold"] = True
+            self._report_problem(
+                f"VRChat のショップで購入しようとしたことが {sh['count']} 回続いたので、VRChat を止めました。"
+                "貸し出し中はショップは使えません。続けるときは予約ページの「VRChat を起動」を押してください",
+                launch=False, kind="shop")
+            return True
+        self._report_problem(SHOP_PROBLEM, launch=False, kind="shop")
+        self._relaunch_vr()
+        return True
+
+    def _check_steam_login(self, name: str, text: str) -> bool:
+        """VRChat のログで、Steam (貸し手の Steam アカウント) でログインしたと分かったら、閉じて起動し直す。
+
+        閉じたら True。ログイン情報 (LocalLow\\VRChat\\VRChat・HKCU\\Software\\VRChat\\VRChat) を消すので、
+        起動し直した VRChat はログインの画面から始まる。続けて steam_login_retry_max 回になったら、
+        起動し直すのをやめて予約ページに知らせる (借り手が「VRChat を起動」を押すと再開)。
+        """
+        sl = self._steam
+        block_steam = bool(self.cfg.steam_login_block and self._steam_patterns)
+        # steam_login_block が無効でも、メールログイン後にショップ等の警告を消せるよう email ログは確認する
+        if not block_steam and self._problem_kind not in ("steam", "shop"):
+            return False
+        kind = vrchat_login_kind(text, self._steam_patterns if block_steam else ())
+        if kind is None:
+            return False
+        if kind[0] == "email":
+            if sl["count"] or self._problem_kind in ("steam", "shop"):
+                log.info("借り手がメールアドレス (VRChat アカウント) でログインしました")
+                sl["count"] = 0
+                if self._problem_kind in ("steam", "shop"):
+                    self._report_problem("")
+            return False
+        if not block_steam:
+            return False
+        sl["handled"].add(name)
+        sl["count"] += 1
+        log.warning("VRChat に Steam でログインしました (ログ: %s)。VRChat を閉じて、ログイン情報を消します (%d/%d 回目)",
+                    kind[1][:200], sl["count"], self.cfg.steam_login_retry_max)
+        kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._forget_vrchat_login()
+        self._vr.update(seen=False, ok=False, gone_at=None, waiting_logged=False, next_try=time.monotonic() + 30)
+        self._show_vr_message(STEAM_LOGIN_MESSAGE)
+        if sl["count"] >= self.cfg.steam_login_retry_max:
+            sl["hold"] = True
+            self._report_problem(
+                f"VRChat に Steam でのログインが {sl['count']} 回続いたので、VRChat を止めました。"
+                "メールアドレス（VRChat アカウント）でログインできるように、予約ページの「VRChat を起動」を押してください",
+                launch=False, kind="steam")
+            return True
+        self._report_problem(STEAM_LOGIN_PROBLEM, launch=False, kind="steam")
+        self._relaunch_vr()
+        return True
+
+    def _forget_vrchat_login(self) -> None:
+        """VRChat のログイン情報を消す (VRChat を閉じたあと)。写真 (Pictures\\VRChat) は消さない。"""
+        data = self.cfg.vrchat_log_dir or vrchat_data_dir()
+        problems = []
+        if data:
+            synced = cloud_sync_root_of(data)
+            if synced:
+                msg = f"クラウド同期フォルダ ({synced}) の中なので削除しませんでした: {data}"
+                log.warning(msg)
+                problems.append(msg)
+            else:
+                problems += wipe_directory(data, dry_run=self.cfg.dry_run)
+        problems += delete_registry_tree(VRCHAT_REGISTRY_KEY, self.cfg.dry_run)
+        for problem in problems:
+            if problem not in self.warnings:
+                self.warnings.append(problem)
+
+    def _show_vr_message(self, text: str, seconds: float = 30.0) -> None:
+        """VR の中 (目の前) にお知らせを出す。タイマーが動いていなければ何もしない。"""
+        timer = self._vr_timer
+        if timer is None:
+            return
+        try:
+            timer.show_message(text, seconds)
+        except Exception as exc:  # noqa: BLE001 - 出せなくても予約ページには知らせている
+            log.warning("VR の中にお知らせを出せませんでした: %s", exc)
+
+    def _restart_vrchat(self, reason: str) -> None:
+        log.warning("%s", reason)
+        self.cover.show("VRChat を起動し直します", COVER_TEXT)
+        kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._vr.update(seen=False, ok=False, gone_at=None, waiting_logged=False,
+                        next_try=time.monotonic() + 30)
+        self._relaunch_vr()
+
+    def _relaunch_vr(self) -> None:
+        """VRChat を VR モードで起動する (起動に失敗しても待機は続ける)。"""
+        try:
+            self._start_vr()
+        except AgentError as exc:
+            log.error("%s", exc)
+            if str(exc) not in self.warnings:
+                self.warnings.append(str(exc))
 
     # --- 5. 終了処理 -----------------------------------------------------
 
@@ -1181,21 +2261,38 @@ class HostAgent:
         """Steam を守る処理 (メニューを止める・ほかのゲームを閉じる) をするか。Windows の本番だけ。"""
         return sys.platform == "win32" and not self.cfg.dry_run
 
+    def _recover_vd_steamvr_driver(self) -> None:
+        """Virtual Desktop の利用時、SteamVR のセーフモード等で無効化されたドライバを有効に戻す。"""
+        if not self._guards_steam() or self.cfg.streamer != "vd":
+            return
+        for problem in recover_vd_steamvr_driver(self.steamvr_lock.root_finder):
+            if problem not in self.warnings:
+                self.warnings.append(problem)
+
     def _close_other_games(self) -> None:
-        """VRChat 以外の Steam のゲームが起動されたら、すぐに閉じて記録に残す。"""
+        """VRChat 以外のゲームやアプリが起動されたら、すぐに閉じて記録に残す (予約サイトにも知らせる)。
+
+        - Steam のライブラリのゲーム (VRChat と SteamVR のほか)
+        - Steam や SteamVR から起動された、VRChat・SteamVR・ALVR・Virtual Desktop 以外のアプリ
+        """
         root = steam_root()
         if root is None:
             return
-        for pid, name in other_steam_games(steam_library_dirs(root)):
+        libraries = steam_library_dirs(root)
+        started = self.started_at.timestamp() if self.started_at else time.time()
+        found = other_steam_games(libraries) + unexpected_apps(
+            libraries, root, self.cfg.launch_first, started_after=started)
+        for pid, name in dict(found).items():
             try:
                 psutil.Process(pid).kill()
             except (psutil.Error, ValueError):
                 pass
             if name not in self._closed_games:
                 self._closed_games.add(name)
-                msg = f"VRChat 以外のゲーム（{name}）が起動されたので閉じました"
+                msg = f"VRChat 以外のゲームやアプリ（{name}）が起動されたので閉じました"
                 log.warning(msg)
                 self.warnings.append(msg)
+                self._report_problem(msg, launch=False)
         if not self.steamvr_lock.is_applied():
             log.warning("SteamVR のメニューの設定が変えられていました。止め直します")
             self.warnings += self.steamvr_lock.apply()
@@ -1206,40 +2303,63 @@ class HostAgent:
             if self._cleaned_up:
                 return
             log.info("=== 終了処理を開始します ===")
-            self.input_blocker.stop()
-            self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
-            self._terminate_all()
-            # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
-            if self._guards_steam():
-                self.warnings += self.steamvr_lock.restore()
-                self.warnings += self.audio_guard.restore()
-            if self.before_wipe:
-                try:
-                    self.before_wipe()
-                except Exception as exc:  # noqa: BLE001 - 送信に失敗しても削除は必ず行う
-                    log.exception("削除前の処理に失敗")
-                    self.warnings.append(f"削除前の処理に失敗: {exc}")
-            self._wipe_all()
-            self.ended_at = dt.datetime.now()
-            self._write_state("completed" if not self.errors else "completed_with_errors")
-            self._save_report()
-            self._cleaned_up = True
-            if self.errors:
-                log.error("=== 終了処理が完了しました (エラー %d 件) ===", len(self.errors))
-            else:
-                log.info("=== 終了処理が完了しました。クリーンな状態です ===")
+            # VRChat を閉じる前に覆う (片づけが終わるまで、借り手にデスクトップを見せない)
+            self.cover.show("終わりの片づけ", COVER_TEXT_CLEANUP)
+            try:
+                self._cleanup_steps()
+            finally:
+                # 片づけの途中で失敗しても、キーボードとマウスとタスクマネージャーは戻し、覆いは必ず消す
+                for step in (self.input_blocker.stop,
+                             lambda: set_task_manager_locked(False, self.cfg.dry_run),
+                             self.cover.close):
+                    try:
+                        step()
+                    except Exception:  # noqa: BLE001 - 1 つ失敗しても残りは必ず行う
+                        log.exception("終了処理の後始末に失敗")
+
+    def _cleanup_steps(self) -> None:
+        """終了処理の中身 (cleanup_session から 1 回だけ呼ぶ)。"""
+        # VD Streamer を閉じてから、キーボードとマウスを戻す (借り手がつながっている間は止めたまま)
+        self._terminate_all()
+        self.input_blocker.stop()
+        self.warnings += set_task_manager_locked(False, self.cfg.dry_run)
+        # SteamVR を閉じてから、メニューの設定を元に戻す (動いている間に戻すと、閉じるときに上書きされる)
+        if self._guards_steam():
+            self.warnings += self.steamvr_lock.restore()
+            self.warnings += self.audio_guard.restore()
+        if self.before_wipe:
+            try:
+                self.before_wipe()
+            except Exception as exc:  # noqa: BLE001 - 送信に失敗しても削除は必ず行う
+                log.exception("削除前の処理に失敗")
+                self.warnings.append(f"削除前の処理に失敗: {exc}")
+        self._wipe_all()
+        self.ended_at = dt.datetime.now()
+        self._write_state("completed" if not self.errors else "completed_with_errors")
+        self._save_report()
+        self._cleaned_up = True
+        if self.errors:
+            log.error("=== 終了処理が完了しました (エラー %d 件) ===", len(self.errors))
+        else:
+            log.info("=== 終了処理が完了しました。クリーンな状態です ===")
 
     def _authorize_borrower(self) -> None:
-        """借り手の Meta ユーザー名だけが接続できるようにする。
+        """借り手の Meta ユーザー名の準備状況を確認して記録する。
 
-        TODO: Virtual Desktop Streamer が許可ユーザー名をどこに保存しているか
-        (設定ファイルかレジストリか) を実機で確認して実装する。
-        それまでは、運営が VD Streamer の画面で手動設定する。
+        Virtual Desktop Streamer の設定ファイルやレジストリは書き換えない
+        (規約とアップデートで壊れるリスクを避けるため)。
+        貸し手が Agent の画面からコピーして Streamer に貼り、✓ (準備済み) を押す運用。
         """
         name = self.cfg.borrower_meta_username
         if not name or self.cfg.streamer != "vd":
             return
-        msg = f"VD の接続許可ユーザーの自動設定は未実装です。手動で '{name}' を設定してください"
+        if self.cfg.vd_ready:
+            log.info("借り手の Meta ユーザー名 '%s' は Virtual Desktop Streamer 準備済みです", name)
+            return
+        msg = (
+            f"借り手の Meta ユーザー名 '{name}' の Streamer 準備が未確認です。"
+            "Virtual Desktop Streamer の「Oculus/Meta Username(s)」に貼ってください"
+        )
         log.warning(msg)
         self.warnings.append(msg)
 
@@ -1247,12 +2367,50 @@ class HostAgent:
         self.end_reason = reason
         self.stop_event.set()
 
+    def emergency_stop(self) -> None:
+        """貸し手の非常停止 (Ctrl + Alt + Shift + F12)。貸し出しを止めて片づける (覆いも消える)。
+
+        サーバーモードでは、予約の受付もやめる (同じ予約をすぐ再開しない)。貸し手アプリを起動し直すと待機に戻る。
+        """
+        self.emergency = True
+        msg = f"貸し手が非常停止しました（{EMERGENCY_KEYS_LABEL}）"
+        if msg not in self.warnings:
+            self.warnings.append(msg)
+        self.request_stop("lender_emergency_stop")
+
     # --- 内部処理 --------------------------------------------------------
 
     def _terminate_all(self) -> None:
-        streamer = STREAMERS[self.cfg.streamer]["processes"]
-        for group in (VRCHAT_PROCESSES, STEAMVR_PROCESSES, streamer):
-            self.errors += kill_processes(group, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        """VRChat → SteamVR → ストリーマーの順に閉じる。
+
+        VRChat は借り手のデータを残さないため、すぐに終わらせる。SteamVR とストリーマー (VD Streamer・ALVR) は
+        力ずくで終わらせると、SteamVR がセーフモードで VD のドライバを止めたり、VD が次につながらなくなったりするので、
+        まず正規の方法で閉じ (SteamVR は vrmonitor に「閉じて」を送る)、終わらないときだけ力ずくで終わらせる。
+        VirtualDesktop.Service (Windows のサービス) は止めない。
+        """
+        self.errors += kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._close_steamvr()
+        streamer = STREAMERS[self.cfg.streamer]
+        errors, forced = close_processes(streamer["processes"], self.cfg.graceful_close_sec, self.cfg.dry_run,
+                                         kill_timeout=self.cfg.kill_timeout_sec)
+        self.errors += errors
+        if forced:
+            self.warnings.append(f"{streamer['label']} が自分で終わらなかったので、力ずくで終了しました")
+
+    def _close_steamvr(self) -> None:
+        """SteamVR を正規の方法で閉じる (vrmonitor に合図 → vrserver・vrcompositor が自分で終わるのを待つ)。
+
+        力ずくで終わらせたときは、次に SteamVR が立ち上がるときにセーフモードで VD のドライバが止められることがあるので、
+        記録に残す (次の準備・VRChat の起動の前に recover_vd_steamvr_driver で必ず戻す)。
+        """
+        errors, forced = close_processes(STEAMVR_PROCESSES, self.cfg.graceful_close_sec, self.cfg.dry_run,
+                                         signal_names=(STEAMVR_MONITOR,), kill_timeout=self.cfg.kill_timeout_sec)
+        self.errors += errors
+        if forced:
+            msg = "SteamVR が自分で終わらなかったので、力ずくで終了しました（次の準備で VD のドライバを戻します）"
+            log.warning(msg)
+            if msg not in self.warnings:
+                self.warnings.append(msg)
 
     def _wipe_all(self) -> None:
         for target in self.cfg.wipe_targets:
@@ -1314,6 +2472,8 @@ class HostAgent:
             "clean": not self.errors,
             "errors": self.errors,
             "warnings": self.warnings,
+            # 起動の問題 (なければ空)。予約ページと管理画面に出す
+            "problem": self.problem,
             "dry_run": self.cfg.dry_run,
         }
 
@@ -1476,6 +2636,8 @@ def run_session(agent: HostAgent, on_started=None) -> bool:
         agent.end_reason = "start_failed"
         agent.errors.append(str(exc))
         log.error("%s", exc)
+        if not agent.problem:
+            agent._report_problem(f"貸し出しを始められませんでした（{exc}）"[:200])
     except Exception as exc:  # noqa: BLE001 - 想定外でも必ず cleanup する
         agent.end_reason = "unexpected_error"
         agent.errors.append(repr(exc))
@@ -1513,18 +2675,36 @@ class AgentStatus:
     # 利用の長さ (秒)。画面の残り時間のバーに使う
     session_total_seconds: float = 0.0
     last_poll_at: dt.datetime | None = None
-    # 次の予約 (この PC のローカル時刻)。画面に「あと何分で開始」を出す
+    # 次の予約 (この PC のローカル時刻)。画面に「あと何分で開始」と Meta ユーザー名を出す
     next_booking_id: int | None = None
     next_starts_at: dt.datetime | None = None
     next_ends_at: dt.datetime | None = None
+    next_meta_username: str = ""
+    next_vd_ready: bool = False
+    upcoming_meta_usernames: list[str] = field(default_factory=list)
     # ok / pending (運営の承認待ち) / paused (運営が受付を止めている)
     host_state: str = "ok"
-    # 新しい予約に気づいた回数。GUI はこれが増えたらウィンドウを前に出す
+    # 新しい予約に気づいた回数。GUI はこれが増えたらウィンドウを前に出し、通知を出す
     new_bookings: int = 0
     seen_booking_ids: set = field(default_factory=set)
 
 
 STATUS = AgentStatus()
+
+
+def open_streamer_window(streamer_path: Path) -> str | None:
+    """Virtual Desktop Streamer の設定画面を開く (設定ファイルやレジストリには一切触らない)。
+
+    起動済みであれば Streamer のウィンドウを前に出し、未起動なら起動する。
+    問題があれば画面に出せるやさしい日本語の理由を返し、成功すれば None。
+    """
+    if not streamer_path.is_file():
+        return "Virtual Desktop Streamer が見つかりません。先にこの PC に入れてください"
+    try:
+        subprocess.Popen([str(streamer_path)], cwd=str(streamer_path.parent))
+    except OSError as exc:
+        return f"Streamer を開けませんでした: {exc}"
+    return None
 
 
 def server_time_to_local(value: str) -> dt.datetime:
@@ -1541,9 +2721,12 @@ def local_to_server_time(value: dt.datetime) -> str:
 
 
 def update_next_booking(info: dict | None) -> None:
-    """ポーリングの結果から、次の予約の表示を更新する。"""
+    """ポーリングの結果から、次の予約の表示と Meta ユーザー名・準備状態を更新する。"""
     if not info:
         STATUS.next_booking_id = STATUS.next_starts_at = STATUS.next_ends_at = None
+        STATUS.next_meta_username = ""
+        STATUS.next_vd_ready = False
+        STATUS.upcoming_meta_usernames = []
         return
     try:
         booking_id = int(info["booking_id"])
@@ -1551,11 +2734,22 @@ def update_next_booking(info: dict | None) -> None:
         ends_at = server_time_to_local(str(info["ends_at"]))
     except (KeyError, TypeError, ValueError):
         return
+    meta = str(info.get("borrower_meta_username") or "").strip()
+    vd_ready = bool(info.get("vd_ready", False))
+    raw_upcoming = info.get("upcoming_meta_usernames")
+    if isinstance(raw_upcoming, list):
+        upcoming_metas = [str(item).strip() for item in raw_upcoming if str(item).strip()]
+    else:
+        upcoming_metas = [meta] if meta else []
+    STATUS.next_booking_id, STATUS.next_starts_at, STATUS.next_ends_at = booking_id, starts_at, ends_at
+    STATUS.next_meta_username = meta
+    STATUS.next_vd_ready = vd_ready
+    STATUS.upcoming_meta_usernames = upcoming_metas
     if booking_id not in STATUS.seen_booking_ids:
         STATUS.seen_booking_ids.add(booking_id)
-        log.info("予約が入っています: #%s %s〜%s", booking_id, f"{starts_at:%m/%d %H:%M}", f"{ends_at:%H:%M}")
+        meta_note = f" (Meta: {meta})" if meta else ""
+        log.info("予約が入っています: #%s %s〜%s%s", booking_id, f"{starts_at:%m/%d %H:%M}", f"{ends_at:%H:%M}", meta_note)
         STATUS.new_bookings += 1
-    STATUS.next_booking_id, STATUS.next_starts_at, STATUS.next_ends_at = booking_id, starts_at, ends_at
 
 
 CONNECTION_CODE_PREFIX = "geaspec1:"
@@ -1665,11 +2859,28 @@ class ServerClient:
         return self._request("PUT", "/api/agent/schedule", body, error_body=True)
 
     def booking_status(self, booking_id: int) -> str | None:
-        resp = self._request("GET", f"/api/agent/bookings/{booking_id}")
+        resp = self.booking_info(booking_id)
         return resp.get("status") if resp else None
+
+    def booking_info(self, booking_id: int) -> dict | None:
+        """予約の状態と、借り手が「VRChat を起動」を押した時刻 (launch_request)。"""
+        return self._request("GET", f"/api/agent/bookings/{booking_id}")
 
     def started(self, booking_id: int) -> None:
         self._request("POST", f"/api/agent/bookings/{booking_id}/started", {})
+
+    def report_problem(self, booking_id: int, message: str) -> None:
+        """起動の問題を予約サイトに知らせる (空文字は「直った」)。予約ページと管理画面に出る。"""
+        self._request("POST", f"/api/agent/bookings/{booking_id}/problem", {"message": message})
+
+    def mark_vd_ready(self, booking_id: int, ready: bool = True) -> dict | None:
+        """Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わったこと (準備済み) をサーバーへ返す。"""
+        return self._request(
+            "POST",
+            f"/api/agent/bookings/{booking_id}/vd-ready",
+            {"ready": bool(ready)},
+            error_body=True,
+        )
 
     def upload_screenshots(self, booking_id: int, data: bytes, count: int) -> bool:
         delay = 2.0
@@ -1698,13 +2909,21 @@ class ServerClient:
 
 
 def _watch_cancellation(agent: HostAgent, client: ServerClient, booking_id: int, done: threading.Event,
-                        interval: float = 30.0) -> None:
-    """セッション中に運営がキャンセルしたら止める。"""
+                        interval: float = 10.0) -> None:
+    """セッション中に運営がキャンセルしたら止める。借り手が予約ページで「VRChat を起動」を押したら起動させる。"""
+    last_request = ""
     while not done.wait(interval):
         try:
-            status = client.booking_status(booking_id)
+            info = client.booking_info(booking_id)
         except AuthError:
             return
+        if info is None:
+            continue
+        request = info.get("launch_request") or ""
+        if request and request != last_request:
+            last_request = request
+            agent.launch_requested.set()
+        status = info.get("status")
         if status is not None and status not in ("active", "confirmed"):
             log.warning("サーバー側で予約が '%s' になったため終了します", status)
             agent.request_stop("server_cancelled")
@@ -1712,7 +2931,7 @@ def _watch_cancellation(agent: HostAgent, client: ServerClient, booking_id: int,
 
 
 def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path,
-                   watch_interval: float = 30.0) -> bool:
+                   watch_interval: float = 10.0) -> bool:
     """サーバーの指示 1 件を処理する。Ctrl+C で中断された場合は True。"""
     action = job.get("action")
     booking_id = int(job.get("booking_id", 0))
@@ -1724,9 +2943,11 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         agent.session_id = f"booking-{booking_id}"
         agent.end_reason = "server_cleanup"
         agent.before_wipe = lambda: deliver_screenshots(agent, client, booking_id)
-        agent.cleanup_session()
+        try:
+            agent.cleanup_session()
+        finally:
+            STATUS.state, STATUS.booking_id = "idle", None  # 報告の前に幕を消す
         client.finished(booking_id, agent.build_report())
-        STATUS.state, STATUS.booking_id = "idle", None
         return False
 
     if action != "start":
@@ -1744,11 +2965,13 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         cfg,
         duration_min=remaining / 60,
         borrower_meta_username=job.get("borrower_meta_username") or None,
+        vd_ready=bool(job.get("vd_ready", False)),
         wipe_targets=list(cfg.wipe_targets),
     )
     agent = HostAgent(session_cfg, home)
     agent.session_id = f"booking-{booking_id}"
     agent.before_wipe = lambda: deliver_screenshots(agent, client, booking_id)
+    agent.on_problem = lambda message: client.report_problem(booking_id, message)
     if not agent.check_vpn():
         agent.end_reason = "vpn_down"
         agent.errors.append("VPN が無効なため開始できませんでした")
@@ -1768,8 +2991,13 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         interrupted = run_session(agent, on_started=lambda: client.started(booking_id))
     finally:
         done.set()
+        # 片づけが終わったらすぐ幕を消す (予約サイトへの報告は通信が悪いと時間がかかるので、その前に)
+        STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
     client.finished(booking_id, agent.build_report())
-    STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
+    if agent.emergency:
+        # 非常停止のあとは、同じ予約をすぐ始め直さないよう、受付をやめる (貸し手アプリで始め直す)
+        log.warning("非常停止したので、予約の受付をやめます")
+        return True
     return interrupted
 
 
@@ -1915,7 +3143,7 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
                 update_next_booking(None)
             if job and job.get("action") in ("start", "cleanup"):
                 if run_server_job(job, cfg, client, home):
-                    log.info("Ctrl+C によりサーバーモードを終了します")
+                    log.info("Ctrl+C または非常停止により、サーバーモードを終了します")
                     return 0
                 continue  # 終わったらすぐ次を確認する
             stop.wait(poll_interval)
@@ -1954,6 +3182,18 @@ CONFIG_KEYS = {
     # この PC の AI (Ollama) を Geaspec AI に貸すか、使うモデル名
     "ai_share": bool,
     "ai_model": str,
+    # 貸し出しの前に起動しておくもの (例: 内蔵 GPU の PC の ALVR Dashboard)。パスの一覧
+    "launch_first": list,
+    # 先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数
+    "launch_first_wait_sec": (int, float),
+    # VRChat に Steam でログインしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
+    "steam_login_block": bool,
+    "steam_login_patterns": list,
+    # Steam でのログインが続いたら、この回数で VRChat を起動し直すのをやめて知らせる
+    "steam_login_retry_max": int,
+    # VRChat のショップで購入しようとしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
+    "shop_block": bool,
+    "shop_patterns": list,
 }
 
 
@@ -1992,8 +3232,22 @@ def load_config_file(path: Path) -> dict:
         k: v for k, v in data.items()
         if k in CONFIG_KEYS and isinstance(v, CONFIG_KEYS[k]) and v != ""
     }
-    if config.get("vrchat_target") == WRONG_VRCHAT_TARGET:
+    if config.get("vrchat_target") in OLD_VRCHAT_TARGETS:
         config["vrchat_target"] = DEFAULT_VRCHAT_TARGET
+    if "launch_first" in config:
+        paths = []
+        for p in config["launch_first"]:
+            if not isinstance(p, str) or not clean_launch_path(p):
+                continue
+            error = launch_path_error(p, check_exists=False)
+            if error:
+                print(f"設定ファイルの launch_first を使いません ({error}): {p}", file=sys.stderr)
+                continue
+            paths.append(clean_launch_path(p))
+        if paths:
+            config["launch_first"] = paths
+        else:
+            config.pop("launch_first")
     server = str(config.get("server", "")).rstrip("/")
     if server in MOVED_SERVERS:
         config["server"] = MOVED_SERVERS[server]
@@ -2230,11 +3484,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="セッションレポートのコピー先 (クラウド同期フォルダ等) [env: PCVR_REPORT_DIR]",
     )
     parser.add_argument("--launch-delay", type=float, default=2.0, help="ストリーマー起動から VRChat 起動までの秒数")
+    parser.add_argument(
+        "--launch-first", action="append", default=None, metavar="PATH",
+        help="SteamVR より先に起動するもの (例: ALVR Dashboard.exe)。複数指定できる。既定は設定ファイルの launch_first",
+    )
+    parser.add_argument(
+        "--launch-first-wait", type=float, default=float(file.get("launch_first_wait_sec", 15.0)),
+        help="先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数",
+    )
     parser.add_argument("--kill-timeout", type=float, default=10.0, help="プロセス終了の待機秒数")
     parser.add_argument("--dry-run", action="store_true", help="実際には終了・削除・起動しない")
     parser.add_argument("--pause", action="store_true", help="終了前に Enter キーを待つ (ショートカット用)")
     args = parser.parse_args(argv)
     args.config_path = config_path
+    if args.launch_first is None:
+        args.launch_first = list(file.get("launch_first", []))
+    args.steam_login_block = bool(file.get("steam_login_block", True))
+    args.steam_login_patterns = [str(p) for p in file.get("steam_login_patterns", []) if str(p).strip()]
+    args.steam_login_retry_max = max(1, int(file.get("steam_login_retry_max", 3)))
+    args.shop_block = bool(file.get("shop_block", True))
+    args.shop_patterns = [str(p) for p in file.get("shop_patterns", []) if str(p).strip()]
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
     if not (args.duration or args.cleanup_only or args.server or args.setup):
@@ -2254,6 +3523,13 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         streamer=args.streamer,
         streamer_path=streamer_path,
         launch_delay_sec=args.launch_delay,
+        launch_first=list(getattr(args, "launch_first", None) or []),
+        launch_first_wait_sec=getattr(args, "launch_first_wait", 15.0),
+        steam_login_block=bool(getattr(args, "steam_login_block", True)),
+        steam_login_patterns=list(getattr(args, "steam_login_patterns", None) or []),
+        steam_login_retry_max=getattr(args, "steam_login_retry_max", 3),
+        shop_block=bool(getattr(args, "shop_block", True)),
+        shop_patterns=list(getattr(args, "shop_patterns", None) or []),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,
         registry_baseline=args.registry_baseline,

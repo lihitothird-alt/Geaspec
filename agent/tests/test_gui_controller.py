@@ -32,6 +32,10 @@ class ControllerTest(unittest.TestCase):
     def controller(self):
         return g.AgentController(config_path=self.config, home=self.root / "home")
 
+    def test_gui_does_not_stack_a_second_cover(self):
+        # 画面のあるアプリでは CoverWindow が覆うので、host_agent の覆いは出さない (2 枚が手前を取り合わない)
+        self.assertFalse(self.controller().cfg.cover_screen)
+
     def test_first_run_needs_setup_and_cannot_start(self):
         c = self.controller()
         self.assertTrue(c.needs_setup())
@@ -46,6 +50,23 @@ class ControllerTest(unittest.TestCase):
         saved = json.loads(self.config.read_text())
         self.assertEqual(saved, {"server": "https://x.example", "token": "pcvr_0123456789"})
         self.assertFalse(c.needs_setup())
+
+    def test_launch_first_is_saved_from_the_settings(self):
+        """詳しい設定の「SteamVR より先に起動するもの」(内蔵 GPU の PC の ALVR Dashboard)。"""
+        c = self.controller()
+        exe = self.root / "ALVR" / "ALVR Dashboard.exe"
+        exe.parent.mkdir()
+        exe.write_text("")
+        alvr = str(exe)
+        # 使えないパスは保存しない (.exe だけ・絶対パス・ネットワークの場所は不可・ファイルがあること)
+        for bad, reason in ((r"\\server\share\ALVR Dashboard.exe", "ネットワーク"), ("ALVR Dashboard.exe", "絶対パス"),
+                            (str(self.root / "run.bat"), ".exe"), (str(self.root / "none.exe"), "見つかりません")):
+            self.assertIn(reason, c.save_settings("https://x.example", "pcvr_0123456789", "", None, bad))
+        self.assertIsNone(c.save_settings("https://x.example", "pcvr_0123456789", "", None, f'"{alvr}" ; '))
+        self.assertEqual(json.loads(self.config.read_text())["launch_first"], [alvr])
+        self.assertEqual(c.cfg.launch_first, [alvr])
+        self.assertIsNone(c.save_settings("https://x.example", "pcvr_0123456789", "", None, ""))
+        self.assertNotIn("launch_first", json.loads(self.config.read_text()))
 
     def test_unregistered_user_is_asked_before_anything(self):
         c = self.controller()
@@ -278,6 +299,21 @@ class ReadinessTest(unittest.TestCase):
         login.write_text('"users"\n{\n "76561198000000001"\n {\n  "AccountName" "main_account"\n  "MostRecent" "1"\n }\n}\n')
         self.assertEqual(state(200), ("ng", "いまは main_account でログインしています"))
 
+    def test_overlay_checklist_handles_true_false_and_none(self):
+        c = self.controller()
+        steam = self.steam(with_vrchat=True)
+        label = "VRChat の Steam オーバーレイを止めている"
+
+        def items_for(overlay_value, now):
+            with mock.patch.object(h, "steam_root", return_value=steam), \
+                    mock.patch.object(h, "is_admin_account", return_value=False), \
+                    mock.patch.object(h, "vrchat_steam_overlay_enabled", return_value=overlay_value):
+                return {lab: (st, tip) for lab, st, tip in c.readiness(now=now)}
+
+        self.assertEqual(items_for(True, 0)[label][0], "ng")
+        self.assertEqual(items_for(False, 100)[label], ("ok", ""))
+        self.assertNotIn(label, items_for(None, 200))  # 判定できないときは ok にしない
+
     def test_home_summary_says_one_thing_at_a_time(self):
         c = self.controller()
         ready = [("Steam", "ok", ""), ("VRChat", "ok", "")]
@@ -308,6 +344,22 @@ class CoverTest(unittest.TestCase):
         self.assertTrue(g.should_cover("cleaning"))
         for state in ("idle", "stopped", "unreachable", "auth_error"):
             self.assertFalse(g.should_cover(state), state)
+
+    def test_cover_refits_when_a_monitor_is_added(self):
+        """VD がつながって仮想モニターが増えたら、幕をその大きさに広げ直す。"""
+        cover = g.CoverWindow.__new__(g.CoverWindow)
+        cover.window = mock.Mock()
+        cover.top = mock.Mock()
+        cover.visible, cover.styled, cover.size, cover.rect, cover.dots = False, True, (0, 0), None, 0
+        cover._draw = mock.Mock()
+        screens = [(0, 0, 2560, 1600), (0, 0, 2560, 1600), (-1920, 0, 4480, 1600)]
+        with mock.patch.object(g, "virtual_screen", side_effect=screens):
+            for _ in screens:
+                cover.show("session", None, 3600)
+        geometries = [c.args[0] for c in cover.top.geometry.call_args_list]
+        self.assertEqual(geometries, ["2560x1600+0+0", "4480x1600-1920+0"])
+        self.assertEqual(cover.size, (4480, 1600))
+        cover.top.deiconify.assert_called_once()
 
 
 class LendingWarningTest(unittest.TestCase):
@@ -365,3 +417,116 @@ class UrlProtocolTest(unittest.TestCase):
         with mock.patch.object(sys, "platform", "linux"):
             g.register_url_protocol()
             self.assertFalse(g.bring_existing_window_to_front())
+
+
+class VdHandoffTest(unittest.TestCase):
+    """次の借り手の Meta ユーザー名案内・コピー用データ・準備済み送信・4 人上限案内のテスト。"""
+
+    NOW = dt.datetime(2026, 12, 7, 19, 0, 0)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {"USERNAME": "geaspec"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        h.STATUS = h.AgentStatus()
+
+    def controller(self):
+        c = g.AgentController(config_path=self.root / "config.json", home=self.root / "home")
+        c.save_settings("https://x.example", "pcvr_0123456789", "")
+        c.register_lending_user()
+        return c
+
+    def test_handoff_state_and_notification_for_next_booking(self):
+        c = self.controller()
+        self.assertIsNone(c.vd_handoff_state())
+        self.assertIn("新しい予約が入りました", c.new_booking_notification())
+
+        h.STATUS.state = "idle"
+        h.update_next_booking({
+            "booking_id": 42,
+            "starts_at": h.local_to_server_time(self.NOW + dt.timedelta(minutes=30)),
+            "ends_at": h.local_to_server_time(self.NOW + dt.timedelta(minutes=85)),
+            "borrower_meta_username": "friend_taro",
+            "vd_ready": False,
+            "upcoming_meta_usernames": ["friend_taro", "friend_hanako"],
+        })
+        state = c.vd_handoff_state()
+        self.assertIsNotNone(state)
+        self.assertEqual(state["booking_id"], 42)
+        self.assertEqual(state["meta_username"], "friend_taro")
+        self.assertFalse(state["ready"])
+        self.assertFalse(state["over_limit"])
+        self.assertEqual(state["prompt"], "次の人の Meta ユーザー名：friend_taro。Streamer に貼ってください")
+        self.assertEqual(c.new_booking_notification(), "次の人の Meta ユーザー名：friend_taro。Streamer に貼ってください")
+
+        # ホーム要約も未設定のあいだは注意色
+        ready_items = [("Steam", "ok", "")]
+        _, _, sub, tone = c.home_summary(ready_items, self.NOW)
+        self.assertEqual(tone, "warn")
+        self.assertIn("Streamer に貼ってください", sub)
+
+        # 利用中は非表示になる
+        h.STATUS.state = "session"
+        self.assertIsNone(c.vd_handoff_state())
+
+    def test_over_four_users_shows_limit_guidance(self):
+        c = self.controller()
+        h.STATUS.state = "idle"
+        h.update_next_booking({
+            "booking_id": 50,
+            "starts_at": h.local_to_server_time(self.NOW + dt.timedelta(hours=1)),
+            "ends_at": h.local_to_server_time(self.NOW + dt.timedelta(hours=2)),
+            "borrower_meta_username": "u1",
+            "vd_ready": False,
+            "upcoming_meta_usernames": ["u1", "u2", "u3", "u4", "u5"],
+        })
+        state = c.vd_handoff_state()
+        self.assertTrue(state["over_limit"])
+        self.assertEqual(state["upcoming_count"], 5)
+        self.assertIn("5 人", state["limit_note"])
+        self.assertIn("4 人", state["limit_note"])
+
+    def test_mark_next_vd_ready_updates_status_and_handles_errors(self):
+        c = self.controller()
+        self.assertIn("対象の予約がありません", c.mark_next_vd_ready(True))
+
+        h.STATUS.state = "idle"
+        h.update_next_booking({
+            "booking_id": 77,
+            "starts_at": h.local_to_server_time(self.NOW + dt.timedelta(hours=1)),
+            "ends_at": h.local_to_server_time(self.NOW + dt.timedelta(hours=2)),
+            "borrower_meta_username": "quest_hiro",
+            "vd_ready": False,
+        })
+        with mock.patch.object(h.ServerClient, "mark_vd_ready", return_value={"ok": True, "vd_ready": True}) as call:
+            self.assertIsNone(c.mark_next_vd_ready(True))
+        call.assert_called_once_with(77, ready=True)
+        self.assertTrue(h.STATUS.next_vd_ready)
+        self.assertTrue(c.vd_handoff_state()["ready"])
+
+        # 準備済みになるとホーム要約は緑 (ok) になる
+        _, _, sub, tone = c.home_summary([("Steam", "ok", "")], self.NOW)
+        self.assertEqual(tone, "ok")
+        self.assertIn("Streamer 準備済み", sub)
+
+        # 通信失敗・サーバーエラー時は分かりやすい文章を返す
+        with mock.patch.object(h.ServerClient, "mark_vd_ready", return_value=None):
+            self.assertIn("つながりませんでした", c.mark_next_vd_ready(False))
+        with mock.patch.object(h.ServerClient, "mark_vd_ready", return_value={"error": "準備済みにできません"}):
+            self.assertEqual(c.mark_next_vd_ready(False), "準備済みにできません")
+
+    def test_open_streamer_launches_exe_without_touching_config_or_registry(self):
+        c = self.controller()
+        missing = self.root / "missing.exe"
+        c.cfg.streamer_path = missing
+        self.assertIn("見つかりません", c.open_streamer())
+
+        exe = self.root / "VirtualDesktop.Streamer.exe"
+        exe.write_text("")
+        c.cfg.streamer_path = exe
+        with mock.patch.object(h.subprocess, "Popen") as popen:
+            self.assertIsNone(c.open_streamer())
+        popen.assert_called_once_with([str(exe)], cwd=str(exe.parent))

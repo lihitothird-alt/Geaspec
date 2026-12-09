@@ -20,7 +20,21 @@
   {% elif trial_eligible and trial_minutes and user.meta_username %}
     <div class="notice"><svg class="i" aria-hidden="true"><use href="#i-info"/></svg><p>はじめての予約は <strong>{{ trial_minutes }} 分ぶん無料</strong>。下の料金は割引後の金額です。</p></div>
   {% elif not user.meta_username %}
-    <div class="notice warn"><svg class="i" aria-hidden="true"><use href="#i-alert"/></svg><p>予約の前に <a href="/account">Meta (Quest) のユーザー名</a> を登録してください。接続をあなたの Quest だけに許可するために使います。</p></div>
+    <div class="card meta-inline-card" id="meta-setup">
+      <div class="meta-inline-head">
+        <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg>
+        <h2>先に Meta（Quest）のユーザー名を入れてください</h2>
+      </div>
+      <p class="muted small">貸し手が Virtual Desktop であなたの Quest を接続できるようにするために使います。Quest の「設定 → アカウント」で確認できます（<strong>VRChat のユーザー名ではありません</strong>）。</p>
+      <form method="post" action="/account" class="meta-inline-form">
+        <input type="hidden" name="next" value="/slots">
+        <div class="meta-inline-row">
+          <input type="text" name="meta_username" required pattern="[A-Za-z0-9._\-]{2,64}" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="例：taro_quest" aria-label="Meta（Quest）のユーザー名">
+          <button class="btn">保存して予約へ進む</button>
+        </div>
+        <p class="muted small">英数字と . _ - で 2〜64 文字です。<a href="/guide#meta">見つけ方（画像つき）</a></p>
+      </form>
+    </div>
   {% endif %}
 
   {% if only_host %}

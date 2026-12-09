@@ -1893,32 +1893,665 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
 .vr-hero-copy .soon-note { justify-content: center; }
 .tester-link { margin: 12px 0 0; font-size: .92rem; color: var(--text-muted); }
 
-/* テスト環境（staging）の帯: 本番と取り違えないよう、どのテーマ・画面幅でも最上部に目立つ色で固定 */
-.staging-bar {
-  /* 固定しない (ヘッダーの上に重ならないように、スクロールすると流れて消える) */
-  position: static;
+/* テスト環境（staging）のバッジ: ヘッダーのロゴ横に小さく落ち着いた色で表示 */
+.staging-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  margin-left: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px solid var(--edge);
+  font-family: var(--font-round);
+  font-size: .7rem;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+
+/* 予約ページ内の Meta ユーザー名入力カード */
+.meta-inline-card {
+  border-color: color-mix(in srgb, var(--link) 45%, var(--edge));
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  display: grid;
+  gap: 10px;
+}
+.meta-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.meta-inline-head .i { color: var(--link); flex: 0 0 auto; }
+.meta-inline-head h2 { margin: 0; font-size: 1.05rem; }
+.meta-inline-card p { margin: 0; }
+.meta-inline-form { display: grid; gap: 8px; }
+.meta-inline-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: stretch;
+}
+.meta-inline-row input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.meta-inline-row .btn { white-space: nowrap; }
+.meta-change { margin-left: 8px; }
+
+/* 予約詳細・貸し出しページの Virtual Desktop Streamer 準備状態 */
+.vd-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  margin: 14px 0;
+  font-size: .92rem;
+  border: 1px solid var(--edge);
+  background: var(--surface-2);
+}
+.vd-status .i { flex: 0 0 auto; margin-top: 2px; }
+.vd-status.ready {
+  background: color-mix(in srgb, #2fae8a 12%, var(--surface));
+  border-color: color-mix(in srgb, #2fae8a 40%, var(--edge));
+}
+.vd-status.ready .i { color: #2fae8a; }
+.vd-status.waiting {
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--link) 35%, var(--edge));
+}
+.vd-status.waiting .i { color: var(--link); }
+.vd-booking-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 4px 8px;
-  margin: 0;
-  padding: 3px 16px;
-  background: #b91c1c;
-  color: #ffffff;
-  border-bottom: 1px solid #7f1d1d;
-  font-size: .74rem;
-  font-weight: 600;
-  line-height: 1.35;
-  text-align: center;
+  gap: 6px 10px;
 }
-.staging-bar .staging-badge {
-  display: inline-block;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: #fef08a;
-  color: #7f1d1d;
-  font-size: .7rem;
+.vd-handoff {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--link) 35%, var(--edge));
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  display: grid;
+  gap: 8px;
+}
+.vd-handoff.is-ready {
+  border-color: color-mix(in srgb, #2fae8a 40%, var(--edge));
+  background: color-mix(in srgb, #2fae8a 8%, var(--surface));
+}
+.vd-handoff p { margin: 0; }
+.vd-handoff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.vd-handoff-row .secret {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  font-size: 1rem;
+  font-weight: 700;
+  word-break: break-all;
+}
+@media (max-width: 520px) {
+  .meta-inline-row { grid-template-columns: 1fr; }
+  .meta-inline-row .btn { width: 100%; justify-content: center; }
+}
+
+/* =====================================================================
+   Bright & Gentle Public Design (明るく、やさしい感じ・スマホ対応)
+   ・冷たい灰色を明るくやわらかな白〜空色・日差しトーンへ刷新
+   ・丸みのある見出し (M PLUS Rounded 1c) と押しやすいピル型ボタン
+   ・予約・API の仕組みは変更しない
+   ===================================================================== */
+:root {
+  --bg: #f9fbfa;
+  --surface: #ffffff;
+  --surface-2: #f1f7f5;
+  --surface-3: #e4f0ec;
+  --text: #223034;
+  --text-muted: #56686e;
+  --link: #147a63;
+  --edge: #cfe0da;
+  --line: #e3eee9;
+  --primary: #20b08a;
+  --primary-hover: #189a77;
+  --on-primary: #ffffff;
+  --accent-text: #147a63;
+  --mint: #20b08a;
+  --mint-soft: #e4f8f1;
+  --mint-ink: #0f6b53;
+  --yellow-soft: #fff8de;
+  --warn-ink: #72530a;
+  --danger: #d63259;
+  --on-danger: #ffffff;
+  --hl: #fff0b3;
+  --focus: #189a77;
+  --font-round: "M PLUS Rounded 1c", var(--font-body);
+  --radius-s: 10px;
+  --radius: 16px;
+  --radius-l: 22px;
+  --shadow: 0 2px 10px rgba(24, 52, 68, .055), 0 1px 2px rgba(24, 52, 68, .035);
+  --shadow-l: 0 8px 26px rgba(24, 52, 68, .085), 0 2px 6px rgba(24, 52, 68, .04);
+  --header-h: 64px;
+}
+
+.theme-vr {
+  --bg: #f7fbff;
+  --surface: #ffffff;
+  --surface-2: #eef6fd;
+  --surface-3: #e0eefb;
+  --text: #1f2d3d;
+  --text-muted: #55687a;
+  --link: #186db8;
+  --edge: #cde0f2;
+  --line: #e1ecf7;
+  --primary: #2b90e6;
+  --primary-hover: #1b7fd4;
+  --on-primary: #ffffff;
+  --accent-text: #186db8;
+  --mint: #2b90e6;
+  --mint-soft: #e6f3fe;
+  --mint-ink: #145b99;
+  --hl: #fff0b3;
+  --focus: #2b90e6;
+  --vr-sky: #d9eeff;
+  --vr-haze: #ffefd6;
+  --vr-floor: rgba(43, 144, 230, .14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #182022;
+    --surface: #202a2d;
+    --surface-2: #283438;
+    --surface-3: #314044;
+    --text: #e6eff0;
+    --text-muted: #a3b4b8;
+    --link: #7ce0c4;
+    --edge: #3d4f54;
+    --line: #2c393d;
+    --primary: #3cc8a1;
+    --primary-hover: #53d6b2;
+    --on-primary: #0b2920;
+    --accent-text: #7ce0c4;
+    --mint: #3cc8a1;
+    --mint-soft: #17362e;
+    --mint-ink: #8ce8ce;
+    --hl: #26483e;
+    --focus: #7ce0c4;
+  }
+  .theme-vr {
+    --bg: #161f28;
+    --surface: #1e2934;
+    --surface-2: #263442;
+    --surface-3: #304152;
+    --text: #e7f0f8;
+    --text-muted: #a4b6c8;
+    --link: #85c5f7;
+    --edge: #3c4f61;
+    --line: #2a3947;
+    --primary: #57adf2;
+    --primary-hover: #74bef7;
+    --on-primary: #0b243b;
+    --accent-text: #85c5f7;
+    --mint: #57adf2;
+    --mint-soft: #193147;
+    --mint-ink: #9cd1fa;
+    --hl: #233f5a;
+    --focus: #85c5f7;
+    --vr-sky: #1b3146;
+    --vr-haze: #2d2938;
+    --vr-floor: rgba(116, 190, 247, .14);
+  }
+}
+
+body {
+  line-height: 1.85;
+  overflow-x: clip;
+}
+h1, h2, h3 {
+  font-family: var(--font-round);
+  font-weight: 700;
+  letter-spacing: .01em;
+}
+body.theme-vr {
+  background:
+    radial-gradient(640px 420px at 94% -4%, var(--vr-haze), transparent 72%),
+    radial-gradient(860px 500px at 6% -8%, var(--vr-sky), transparent 72%),
+    var(--bg);
+}
+
+/* 実験段階の案内: 色付きの帯をやめ、目立たない 1 行（薄い文字、背景なし、細い線） */
+.experiment-bar {
+  margin: 0;
+  padding: 6px 16px;
+  background: transparent;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--line);
+  font-size: .78rem;
+  line-height: 1.5;
+  text-align: center;
+  text-wrap: balance;
+}
+.experiment-bar strong {
+  font-weight: 600;
+  color: inherit;
+}
+.experiment-bar a {
+  color: inherit;
+  font-weight: 500;
+  margin-left: .5em;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.experiment-bar a:hover {
+  color: var(--text);
+}
+
+/* ヘッダー */
+.site-header {
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 2px 10px rgba(24, 52, 68, .04);
+}
+.site-header .header-inner {
+  max-width: none;
+  width: 100%;
+  margin-inline: 0;
+  padding-inline: 28px;
+}
+.logo-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-round);
   font-weight: 800;
-  letter-spacing: .04em;
+  font-size: 1.08rem;
+  line-height: 1;
+}
+.logo-mark {
+  display: block;
+  flex: none;
+}
+.logo-sub, a.logo-sub {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-left: 0;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-family: var(--font-round);
+  font-weight: 700;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+.staging-badge {
+  justify-content: center;
+  margin-left: 0;
+  padding: 4px 9px;
+  line-height: 1.2;
+}
+.nav-desktop {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.nav-desktop form.inline {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+.nav-link, button.nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 0 14px;
+  font-family: var(--font-round);
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+.nav-link .i, button.nav-link .i, .btn .i {
+  display: block;
+  flex: none;
+  vertical-align: middle;
+}
+.nav-desktop .nav-link.logout {
+  min-height: 40px;
+  padding: 0 16px;
+  margin-left: 6px;
+}
+.menu > summary {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 12px;
+  border: 1.5px solid var(--edge);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.menu-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px;
+  box-shadow: var(--shadow-l);
+}
+.menu-panel .nav-link {
+  justify-content: flex-start;
+}
+.menu-panel form.inline {
+  display: block;
+  margin: 0;
+}
+@media (min-width: 1440px) {
+  .site-header .header-inner { padding-inline: 32px; }
+}
+@media (max-width: 1120px) {
+  .site-header .header-inner { padding-inline: 24px; }
+}
+@media (max-width: 900px) {
+  .site-header .header-inner { padding-inline: 16px; }
+  .nav-desktop { display: none; }
+  .nav-mobile { display: flex; }
+}
+
+/* 押しやすくやさしいピル型ボタン */
+.btn {
+  min-height: 48px;
+  padding: 0 24px;
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  font-family: var(--font-round);
+  font-weight: 700;
+  letter-spacing: .03em;
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--primary) 26%, transparent);
+  transition: transform .15s ease, box-shadow .15s ease, background-color .15s ease, border-color .15s ease;
+}
+.btn:hover {
+  background: var(--primary-hover);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--primary) 32%, transparent);
+}
+.btn:active {
+  transform: translateY(0);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--primary) 20%, transparent);
+}
+.btn.lg { min-height: 54px; padding: 0 30px; font-size: 1.04rem; }
+.btn.small { min-height: 44px; padding: 0 18px; font-size: .92rem; }
+.btn.ghost, .btn.quiet {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--edge);
+  box-shadow: 0 1px 3px rgba(24, 52, 68, .05);
+}
+.btn.ghost:hover, .btn.quiet:hover {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--edge));
+  box-shadow: 0 3px 8px rgba(24, 52, 68, .07);
+}
+.btn.danger {
+  background: var(--danger);
+  color: var(--on-danger);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--danger) 24%, transparent);
+}
+.btn.danger:hover {
+  background: color-mix(in srgb, var(--danger) 88%, #000);
+}
+
+/* カード・フォーム・入力 */
+.card, .slot, .auth-card, .ticket, .st-body, .faq details, .vr-need, .vrc-strip div {
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.card, .slot, .st-body, .faq details { border-radius: var(--radius); }
+.auth-card, .ticket, .vr-need, .vr-book-cta { border-radius: var(--radius-l); }
+input, select, textarea {
+  min-height: 50px;
+  padding: 11px 15px;
+  border: 1.5px solid var(--edge);
+  border-radius: 12px;
+  background: var(--surface);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+.form label.check {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+/* トップページ (Geaspec VR): 何ができるか → 試し方 → 予約 */
+.eyebrow {
+  padding: 6px 16px 6px 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--mint-ink);
+  font-family: var(--font-round);
+  font-weight: 700;
+}
+.vr-hero .eyebrow .dot { background: var(--primary); }
+.vr-hero h1 {
+  font-size: clamp(1.75rem, 1.1rem + 3vw, 2.95rem);
+  line-height: 1.32;
+}
+.vr-hero .lead {
+  font-size: clamp(1rem, .96rem + .25vw, 1.14rem);
+  color: var(--text-muted);
+  max-width: 34em;
+}
+.trust li {
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  padding: 7px 16px 7px 8px;
+}
+.trust .ic {
+  background: var(--mint-soft);
+  color: var(--mint-ink);
+}
+.vrc-strip div {
+  padding: 18px 16px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+}
+.vrc-strip dd { color: var(--text); }
+.vr-section-tag {
+  display: inline-block;
+  margin: 0 0 10px;
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: var(--mint-soft);
+  color: var(--mint-ink);
+  font: 700 .82rem/1.4 var(--font-round);
+}
+.vr-route {
+  gap: 18px;
+}
+.vr-route::before { display: none; }
+.vr-route li {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 24px 20px 22px;
+  box-shadow: var(--shadow);
+}
+.vr-route-num {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 8px;
+  background: var(--mint-soft);
+  color: var(--mint-ink);
+  box-shadow: none;
+}
+.vr-guide-link { margin-top: 22px; }
+.vr-need {
+  padding: 26px 28px;
+}
+.vr-book-cta {
+  text-align: center;
+  padding: clamp(28px, 4vw, 44px) clamp(20px, 4vw, 40px);
+  background: linear-gradient(135deg, var(--mint-soft) 0%, #fff8e6 100%);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+@media (prefers-color-scheme: dark) {
+  .vr-book-cta {
+    background: linear-gradient(135deg, var(--mint-soft) 0%, var(--surface-2) 100%);
+  }
+}
+.vr-book-cta h2 { margin: 0 0 10px; font-size: clamp(1.35rem, 1.1rem + 1vw, 1.85rem); }
+.vr-book-cta > p.muted { max-width: 36em; margin: 0 auto 22px; }
+.vr-book-cta .cta-row { justify-content: center; }
+
+/* 空き枠・確認・予約詳細 */
+.slot {
+  padding: 18px 20px;
+  transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+}
+.slot:hover {
+  border-color: color-mix(in srgb, var(--primary) 40%, var(--line));
+  box-shadow: var(--shadow-l);
+}
+.ticket {
+  box-shadow: var(--shadow-l);
+  margin-bottom: 24px;
+}
+.ticket-stub {
+  background: var(--surface-2);
+  border-left: 1.5px dashed var(--edge);
+}
+.countdown {
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--line));
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.countdown.live {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: transparent;
+}
+.meta-inline-card {
+  border: 1.5px solid color-mix(in srgb, var(--primary) 40%, var(--edge));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--mint-soft) 65%, var(--surface)) 0%, var(--surface) 100%);
+  padding: 20px;
+  border-radius: var(--radius);
+}
+.vd-status {
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.st::before {
+  border: 0;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 26%, transparent);
+}
+.st:last-child::before {
+  background: var(--mint-soft);
+  color: var(--mint-ink);
+  box-shadow: none;
+}
+
+/* 貸し出しページ (/lend): パネルを明るいカードとして整理し、カレンダーの横はみ出しを防ぐ */
+body:not(.admin-page) .panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-l);
+  padding: 22px 24px;
+  margin-bottom: 20px;
+  box-shadow: var(--shadow);
+}
+body:not(.admin-page) .panel > p:last-child { margin-bottom: 0; }
+.sched-grid {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 4px;
+}
+.sched-table { min-width: 460px; }
+.sched-table td.cell.s-open, .sched-legend .sw.s-open {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.sched-table td.cell.s-booked, .sched-legend .sw.s-booked {
+  background: var(--text);
+  border-color: var(--text);
+}
+.vd-handoff {
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.vd-handoff-row .secret {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  border-radius: 10px;
+  border: 1.5px solid var(--edge);
+}
+
+/* スマホ幅 (<= 760px / 390px) の余白・折り返し・押しやすさ最適化 */
+@media (max-width: 760px) {
+  .vr-route li {
+    grid-template-columns: 52px minmax(0, 1fr);
+    padding: 18px 16px;
+    gap: 4px 14px;
+    min-height: 0;
+  }
+  .vr-route li:not(:last-child)::after { display: none; }
+  .vr-route { gap: 12px; padding-left: 0; }
+  .vr-route-num { width: 52px; height: 52px; margin: 0; }
+  .vr-route-num .i { width: 24px; height: 24px; }
+  .vr-need { padding: 20px 18px; }
+}
+@media (max-width: 600px) {
+  .header-inner { gap: 6px; }
+  .logo { gap: 6px; font-size: .96rem; }
+  .logo-mark { width: 38px; height: 21px; }
+  .logo-wrap { gap: 5px; }
+  .logo-sub { padding: 2px 7px; font-size: .68rem; margin-left: 0; }
+  .staging-badge { padding: 2px 7px; font-size: .65rem; margin-left: 0; }
+  .nav-mobile { gap: 6px; flex: none; }
+  .nav-mobile .btn.small { padding: 0 12px; min-height: 40px; font-size: .85rem; }
+  .menu > summary { width: 40px; height: 40px; }
+  .auth-card { padding: 24px 18px; }
+  .ticket-main { padding: 18px; }
+  .ticket-time { font-size: clamp(1.45rem, 6.2vw, 1.9rem); }
+  .ticket-stub { border-left: 0; border-top: 1.5px dashed var(--edge); padding: 14px 18px; }
+  body:not(.admin-page) .panel { padding: 18px 16px; border-radius: var(--radius); }
+  .btn-row .btn, .end-now .btn { width: 100%; }
+  .sched-bar { gap: 6px; }
+  .sched-bar .btn.small { min-height: 40px; padding: 0 12px; font-size: .86rem; }
+  .sched-range { font-size: .9rem; text-align: center; }
+  .vd-handoff-row .btn.small { flex: 1 1 auto; }
+  .vd-handoff-row form.inline { flex: 1 1 auto; display: flex; }
+  .vd-handoff-row form.inline .btn.small { width: 100%; }
+  .vr-book-cta { padding: 24px 18px; }
+  .vr-book-cta .cta-row .btn.lg { width: 100%; }
+  .footer-cols { gap: 14px 18px; }
 }

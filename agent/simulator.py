@@ -177,6 +177,9 @@ class SimulatorClient:
     def started(self, booking_id: int) -> dict | None:
         return self._call("POST", f"/api/agent/bookings/{booking_id}/started", body={})
 
+    def mark_vd_ready(self, booking_id: int, ready: bool = True) -> dict | None:
+        return self._call("POST", f"/api/agent/bookings/{booking_id}/vd-ready", body={"ready": bool(ready)})
+
     def upload_screenshots(self, booking_id: int, zip_bytes: bytes, count: int) -> dict | None:
         return self._call(
             "POST",

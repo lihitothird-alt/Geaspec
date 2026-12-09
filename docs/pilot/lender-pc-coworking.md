@@ -23,6 +23,12 @@
 
 1. Steam を入れてログイン → **SteamVR** と **VRChat** をインストール。
 2. VRChat を 1 回起動して、立ち上がることだけ確かめて閉じる（**自分の VRChat ではログインしない**。ログインしたらログアウト）。
+3. **ショップで買わせない（決済の防止）**：PC 版 VRChat の購入（VRChat+・クレジット・マーケット）は、この PC でログインしている **Steam アカウントの Steam ウォレット**で払われます。
+   - **貸し出し用の Steam アカウントには、支払い方法（カード・PayPal など）を登録せず、ウォレットの残高も入れない**（残高がなければ購入は完了しません）。
+   - Steam のライブラリ → VRChat を右クリック →「プロパティ」→「一般」の **「ゲーム中に Steam オーバーレイを有効にする」をオフ**（購入の確認は Steam オーバーレイに出るため）。貸し出しアプリの「準備のチェック」に「VRChat の Steam オーバーレイを止めている」が出ます。
+   - （任意）Steam の「設定」→「ファミリー」で、ファミリービュー（保護者による制限）を有効にしてストアを止める。
+   - 貸し出しアプリも、VRChat のログに購入の行が出たら VRChat を閉じて、予約ページと VR の中に「ショップは使えません」と出します。
+   - 出典：Steamworks「マイクロトランザクションの実装」（購入の確認は Steam オーバーレイのダイアログで行い、残高が足りなければオーバーレイで入金に案内される） https://partner.steamgames.com/doc/features/microtransactions/implementation ／ VRChat「Purchasing Credits」（Steam ウォレットで購入） https://creators.vrchat.com/economy/purchasing-credits ／ VRChat「VRC+ FAQ」（購入の画面が出ないときは、Steam の設定と VRChat のプロパティの両方で Steam オーバーレイを有効に、ヘッドセットでは Steam のポップアップを確かめる） https://hello.vrchat.com/vrchat-plus-faq
 
 ## 2. Virtual Desktop Streamer（10 分）
 
@@ -33,6 +39,20 @@
 3. **Options → 「Allow remote connections」をオン**（インターネット越しにつなぐ設定）。
 4. Windows の「ファイアウォールでの許可」を聞かれたら、**プライベートとパブリックの両方**を許可。
 5. 自分の Quest（杉井さん）で Virtual Desktop を開き、この PC が一覧に出て映ることを確かめる。
+6. Streamer は**貸し出しアプリが予約ごとに起動し、終わったら閉じます**（SteamVR も）。どちらも先に「閉じて」を送って自分で終わるのを待ち（最長 20 秒）、終わらないときだけ強制終了します。**VirtualDesktop.Service（サービス）は止めません**。Windows の起動時に Streamer を自動で起動する設定はオンのままで構いません（次の準備で起動し直します）。
+   - 実機で確かめること（lg）：予約が終わったあと、貸し出しアプリの記録（`agent.log`）に「自分で終わりました」が出て、「力ずくで終了します」が出ないか。数時間あけてから自分の Quest で、PC が VD の一覧に出るか。
+
+### 2-1. 貸し出し中のデスクトップの見え方・止め方
+
+- 貸し出しの準備が始まると、**全部の画面が Geaspec の幕で覆われます**（Virtual Desktop Streamer を起動する前から、片づけが終わるまでずっと）。借り手が VD のメニューで「デスクトップ」に切り替えても、見えるのは幕だけ。VRChat はヘッドセットの中で動き続けます。
+- 利用中は**キーボードとマウスが効きません**（Win キー・Alt+Tab・タスクバーも）。借り手が VD のコントローラーでマウスを動かしても、クリックやキーは届きません。
+- **非常停止**：PC の前で **Ctrl + Alt + Shift + F12** を同時に押す → 貸し出しを止めて片づけ、幕が消えます。予約の受付も止まるので（アプリの表示は「停止中」）、あとで貸し出しアプリを終了して起動し直すと待機に戻ります。効かないときは Ctrl+Alt+Del →「サインアウト」。
+  - ノート PC で F1〜F12 がメディアキー（音量・明るさなど）になっている設定では、**Fn も一緒に押す**（Ctrl + Alt + Shift + Fn + F12）。貸し出しを始める前に、効くか 1 回試しておく。
+- 借り手が VRChat のログイン画面で「Steam でログイン」を選ぶと、アプリが VRChat を閉じて起動し直し、「メールアドレス（VRChat アカウント）でログインしてください」と出します（3 回続くと止まり、予約ページの「VRChat を起動」で再開）。友だちには「メールアドレスでログイン」と前もって伝える。
+- 実機で確かめること（lg）：「Steam でログイン」を 1 回押して、VRChat が閉じて起動し直すか。閉じないときは `%USERPROFILE%\AppData\LocalLow\VRChat\VRChat\output_log_*.txt` の、ログインした前後の行を運営に送る（`config.json` の `steam_login_patterns` に足す）。
+- 実機で確かめること（lg）：本体の画面（拡大 150%）と VD の仮想モニターの拡大率が違うとき、幕の端にすき間ができないか。
+- Virtual Desktop には、デスクトップを操作させない設定（「interact with desktop」）が**ヘッドセット側の設定**にあるようですが、借り手が自分で切り替えられるため、Geaspec では上の幕とキーボード・マウスの停止で防ぎます。Streamer（PC 側）の画面に同じ設定があるかは、lg の実機で確かめて追記します。
+- 管理者権限がないとできないこと（このアプリはしていません）：Ctrl+Alt+Del を止める、VD Streamer が管理者として動いている場合にその画面への入力を止める。貸し出し専用ユーザーは標準ユーザーにしておくと安全です。
 
 ## 3. Geaspec Agent（貸し出しアプリ）（10 分）
 
@@ -45,6 +65,40 @@
 3. 「貸し出し専用ユーザー」の確認にチェック →「**登録してはじめる**」。
 4. 「貸し出しの準備」のチェックリストが全部 ✓ になるまで、出てくる案内どおりに直す。
 5. 管理画面（テスト環境の `/admin`、杉井さんのアカウント）で「コワーキングの PC」が **オンライン** になっていれば OK。
+
+### 3-1. 内蔵 GPU だけの PC（Intel Arc など）：ALVR を先に起動する設定（5 分）
+
+lg のように **内蔵 GPU だけ**（例：Intel Arc 140V）の PC は、SteamVR だけでは GPU を認識せず、
+Quest に SteamVR の画面は出ても **VR モードの VRChat が映りません**（2026-12-07 のテストで起きたこと）。
+**先に ALVR（ALVR Dashboard）を起動して GPU を認識させる**必要があります。Agent 0.7.57 からは、これを自動でできます。
+
+1. この PC に **ALVR** を入れ、ALVR Dashboard を 1 回手で起動して、初回の設定（SteamVR の登録など）を済ませて閉じる。
+2. ALVR Dashboard の実行ファイルの場所を確かめる（例：`C:\Program Files\ALVR\ALVR Dashboard.exe`。
+   入れ方によっては `C:\Users\<ユーザー>\AppData\Local\ALVR\ALVR Dashboard.exe` など。エクスプローラーでファイルを右クリック →「パスのコピー」）。
+3. Agent の「**詳しい設定**」の「**SteamVR より先に起動するもの**」にそのパスを貼って「保存」（`"` は付いていても大丈夫。複数は `;` で区切る）。
+   - 設定ファイルに直接書くときは `%LocalAppData%\GeaspecAgent\config.json` に
+     `"launch_first": ["C:\\Program Files\\ALVR\\ALVR Dashboard.exe"]` を足す（`"launch_first_wait_sec": 15` で待つ秒数も変えられる）。
+4. これで、貸し手の作業なしで、次の順に動きます（2026-12-08 に lg で確認した順番。`agent.log` に 1 行ずつ残ります）：
+   1. 貸し出しの準備で **ALVR Dashboard**（もう動いていれば起動しない）→ 立ち上がってから 15 秒待つ
+   2. Virtual Desktop Streamer
+   3. **借り手の Quest がつながるのを待つ**（Virtual Desktop なら `VirtualDesktop.Server.exe` が動き出したら「つながった」）
+   4. **VR モードの VRChat**（`steam://launch/438100/vr`）。SteamVR は VRChat が立ち上げます
+   - **SteamVR を Agent から先に起動することはしません**。SteamVR だけが動いていると、借り手が SteamVR のライブラリからほかのゲームを起動できてしまうためです。
+   - Quest がつながる前に VRChat を起動すると、SteamVR のエラーで VR にならず真っ暗になります（12/7 の原因）。だから「つながってから」起動します。
+5. **VR になったかを VRChat のログで確かめます**（`output_log_*.txt`）。
+   - `[SteamVR] Initialized` が出たら成功。
+   - `Could not initialize OpenVR`（`Init_HmdNotFound`・`VendorSpecific_OculusRuntimeBadInstall` など）が出たら、VRChat がデスクトップのウィンドウで起動している。
+     SteamVR が動いて Quest を認識するのを待ってから、**VRChat を閉じて VR モードで起動し直します**（最大 3 回）。
+   - 3 回やっても VR にならないときは、予約ページと管理画面に「VR モードで VRChat を起動できませんでした（…「VRChat を起動」を押してください）」が出ます。
+6. **予約ページの「VRChat を起動」ボタン**（利用中だけ出る）：Quest がつながったのに VRChat が映らないとき、借り手が押すと、10 秒ほどで PC のアプリが VR モードで起動し直します。
+   つながったかを見分けられない PC（ストリーマーの作りが違うなど）でも、これで起動できます。
+7. 貸し出し中の分離（貸し手の作業はいりません）：
+   - **SteamVR のメニュー（ダッシュボード）と SteamVR Home は止めます**（貸し出しの前に設定を書き換え、終わったら戻す。書き換えられていたら止め直す）。
+   - **VRChat・SteamVR・ALVR・Virtual Desktop 以外のゲームやアプリ**が Steam や SteamVR から起動されたら、**すぐに閉じます**。`agent.log` と、予約ページ・管理画面のお知らせに「VRChat 以外のゲームやアプリ（…）が起動されたので閉じました」が残ります。
+   - 借り手が VRChat を閉じたら、**3 秒後に VR モードで起動し直します**（Quest が切れているときは、つながり直すのを待つ）。
+   - 貸し出し中に **Virtual Desktop Streamer が止まったら、自動で起動し直します**。
+8. 確かめ方：自分の Quest で 1 回予約し、Virtual Desktop でつなぐ → 数十秒で Quest に **VR モードの VRChat** が映る。
+   `agent.log` に「先に起動しました: …ALVR Dashboard.exe」「借り手の Quest がつながりました」「VRChat を起動しました: steam://launch/438100/vr」「VRChat が VR で起動しました」が順に出ていれば OK。
 
 ## 4. つながり方を確かめる（10 分）
 
@@ -77,5 +131,7 @@ Virtual Desktop の「インターネット越しの直接接続」（Allow remo
 - [ ] 貸し出し専用ユーザーでサインインしたまま（ロック画面でも可）
 - [ ] Agent が「待機中」、管理画面でオンライン
 - [ ] Virtual Desktop Streamer が起動していて、ユーザー名が全員ぶん入っている
+- [ ] 内蔵 GPU だけの PC なら、「SteamVR より先に起動するもの」に ALVR Dashboard のパスが入っている（3-1）
 - [ ] 自分の Quest から 1 回つながった（または Tailscale 経由に切りかえ済み）
+- [ ] 非常停止のキー（Ctrl + Alt + Shift + F12）を覚えた（2-1）
 - [ ] コワーキングの人に、PC を置いておくことを伝えた

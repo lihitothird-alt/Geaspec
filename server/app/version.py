@@ -1,12 +1,33 @@
 """予約サイト一式の版。agent/host_agent.py の AGENT_VERSION と同じにする (リリースは同じタグで出る)。"""
 
-VERSION = "0.7.56"
+VERSION = "0.7.57"
 RELEASE_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/tag/agent-v{VERSION}"
 # 貸す人の Windows アプリ (サイトと同じ版のもの)
 AGENT_SETUP_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/download/agent-v{VERSION}/GeaspecAgent-Setup-{VERSION}.exe"
 
 # Discord の「更新情報」に書く変更点 (テスターと運営が読む)。新しい版を出すときに足す
 CHANGES: dict[str, list[str]] = {
+    "0.7.57": [
+        "貸し出しアプリが、借り手の Quest がつながってから VRChat を VR モードで起動するようにしました（SteamVR だけを先に起動しない）",
+        "VRChat のログで VR になったか確かめ、デスクトップのまま起動していたら、SteamVR が Quest を認識してから VR モードで起動し直すようにしました",
+        "予約ページに「VRChat を起動」ボタンを足しました（Quest をつないでも映らないとき、PC に VR モードで起動し直させる）",
+        "貸し出し中に VRChat・SteamVR・ALVR・Virtual Desktop 以外のゲームやアプリが起動されたら、すぐに閉じて記録に残すようにしました",
+        "閉じられた VRChat は 3 秒後に VR モードで起動し直すようにしました",
+        "内蔵 GPU の PC 向けに「先に起動するもの」（ALVR Dashboard など）を設定できるようにしました",
+        "貸し出し中に Virtual Desktop Streamer が止まったら、自動で起動し直すようにしました",
+        "PC の再起動や SteamVR の異常終了のあとに、SteamVR のセーフモードで Virtual Desktop ドライバが無効になっていたら自動で有効に戻すようにしました",
+        "VRChat を起動できなかったときは、予約ページと管理画面にお知らせを出すようにしました",
+        "借り手が Virtual Desktop でつながった直後に、貸し手の PC のデスクトップが見えていたのを直しました（VD の仮想モニターが増えても、幕が全部の画面を覆い直します）",
+        "幕は準備の最初（Virtual Desktop を起動する前）から片づけが終わるまで、ずっと出すようにしました（VD のメニューでデスクトップに切り替えても幕だけ）",
+        "貸し出し中は、キーボードとマウスを止めてから Virtual Desktop を起動するようにしました。PC の前の貸し手は Ctrl + Alt + Shift + F12 で非常停止できます",
+        "VRChat のショップで購入しようとしたら、VRChat を閉じて「ショップは使えません」と出すようにしました。準備のチェックに「VRChat の Steam オーバーレイを止めている」を足しました",
+        "片づけで SteamVR と Virtual Desktop Streamer を力ずくで止めず、先に「閉じて」を送って自分で終わるのを待つようにしました（数時間たつと VD の一覧に PC が出なくなる件への対策。VD のサービスは止めません）",
+        "借り手が VRChat に「Steam でログイン」（貸し手の Steam アカウント）で入ったら、VRChat を閉じてログイン情報を消し、起動し直すようにしました（予約ページと VR の中に「メールアドレスでログインしてください」と出します）",
+        "予約が入ったとき、貸し手の Geaspec アプリの画面と通知で「次の人の Meta ユーザー名」を案内し、ワンクリックコピー・Streamer を開く・貼り終わった ✓（準備済み）を返せるようにしました",
+        "Virtual Desktop Streamer の上限（最大 4 人）を超える予約があるときに、入れ替えの案内を出すようにしました",
+        "借りる人が Meta ユーザー名をまだ入れていないときは、予約ページ（空き枠・確認画面）でそのまま先に入れられるようにしました",
+        "予約ごとに借り手の Meta ユーザー名と Streamer の準備済み状態を記録するようにしました",
+    ],
     "0.7.56": [
         "Geaspec VR の入口に、空き枠があるときだけ「テストに参加している方は 空き枠を見て予約する」を出しました",
         "貸す人が、始まっている時間も（残りが 25 分以上あれば）貸し出しにできるようにしました",

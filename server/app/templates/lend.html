@@ -68,14 +68,45 @@
 
   <div class="panel" id="upcoming">
     <div class="panel-head"><h2>これからの予約</h2></div>
+    {% if over_limit_hosts %}
+      {% for item in over_limit_hosts %}
+      <div class="notice warn">
+        <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg>
+        <p><strong>{{ item.host.name }}</strong> に {{ item.count }} 人分の予約があります。Virtual Desktop Streamer に登録できるのは最大 {{ vd_max_usernames }} 人までです。入りきらないときは、使い終わった人の名前を消してから、次の人の名前を貼ってください。</p>
+      </div>
+      {% endfor %}
+    {% endif %}
     {% if upcoming %}
     <ul class="people-list">
       {% for b in upcoming %}
       <li class="person">
         <div class="person-main">
-          <span class="td-strong num">{{ b.slot.start_at|jst("%m/%d") }}（{{ b.slot.start_at|wday }}） {{ b.slot.start_at|jst("%H:%M") }}〜{{ b.slot.end_at|jst("%H:%M") }}</span>
+          <div class="vd-booking-head">
+            <span class="td-strong num">{{ b.slot.start_at|jst("%m/%d") }}（{{ b.slot.start_at|wday }}） {{ b.slot.start_at|jst("%H:%M") }}〜{{ b.slot.end_at|jst("%H:%M") }}</span>
+            {% if b.borrower_meta_username %}
+              {% if b.vd_ready %}<span class="badge confirmed">✓ Streamer 準備済み</span>
+              {% else %}<span class="badge pending">Streamer に貼ってください</span>{% endif %}
+            {% endif %}
+          </div>
           <div class="person-tags"><span>{{ b.user.display_name }} さん</span>{{ stars(ratings.get(b.user_id, (None, 0))) }}<span class="muted">{{ b.slot.host.name }}</span></div>
-          {% if b.user.meta_username %}<p class="muted small">Virtual Desktop Streamer の「Oculus/Meta username」に入れる名前: <strong>{{ b.user.meta_username }}</strong></p>{% endif %}
+          {% if b.borrower_meta_username %}
+          <div class="vd-handoff {{ 'is-ready' if b.vd_ready else '' }}">
+            <p class="small">次の人の Meta ユーザー名（Virtual Desktop Streamer の「Oculus/Meta Username(s)」に貼ってください）</p>
+            <div class="vd-handoff-row">
+              <code class="secret" id="meta-{{ b.id }}">{{ b.borrower_meta_username }}</code>
+              <button type="button" class="btn small ghost copy" data-copy="meta-{{ b.id }}" hidden><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-label">コピー</span></button>
+              <form method="post" action="/lend/bookings/{{ b.id }}/vd-ready" class="inline">
+                <input type="hidden" name="ready" value="{{ 0 if b.vd_ready else 1 }}">
+                {% if b.vd_ready %}
+                <button class="btn small ghost">未確認に戻す</button>
+                {% else %}
+                <button class="btn small">貼り終わった ✓</button>
+                {% endif %}
+              </form>
+            </div>
+            <p class="muted small">最大 {{ vd_max_usernames }} 人までカンマ区切りで入れられます。いっぱいになったら前の人の名前を消して入れ替えてください。</p>
+          </div>
+          {% endif %}
         </div>
       </li>
       {% endfor %}

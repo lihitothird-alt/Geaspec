@@ -37,7 +37,7 @@
       <dl class="kv">
         <dt>PC</dt><dd>{{ booking.slot.host.name }}{% if booking.slot.host.spec_text %}<br><span class="muted small">{{ booking.slot.host.spec_text }}</span>{% endif %}</dd>
         {% if lender %}<dt>貸し手</dt><dd>{% if simple %}{{ lender.display_name }} さん{% else %}<a href="/lenders/{{ lender.id }}">{{ lender.display_name }} さん</a>{% endif %}</dd>{% endif %}
-        <dt>Meta ユーザー名</dt><dd>{{ booking.user.meta_username }}</dd>
+        <dt>Meta ユーザー名</dt><dd>{{ booking.borrower_meta_username }}</dd>
       </dl>
     </div>
     <div class="ticket-stub">
@@ -46,6 +46,24 @@
       {% if booking.discount_yen %}<span class="label">初回無料 −{{ booking.discount_yen|yen }}</span>{% endif %}
     </div>
   </div>
+
+  {% if booking.launch_problem and booking.status in ("confirmed", "active", "completed") %}
+  <div class="flash error" role="alert">
+    <strong>PC からのお知らせ：{{ booking.launch_problem }}</strong>
+    {% if booking.status in live_states %}<br>PC が自動でやり直しています。数分たっても VRChat が映らないときは、運営に連絡してください。{% else %}<br>ご不便をおかけしました。運営が確認して、ご連絡します。{% endif %}
+  </div>
+  {% endif %}
+
+  {% if booking.status in live_states and booking.borrower_meta_username %}
+  <div class="vd-status {{ 'ready' if booking.vd_ready else 'waiting' }}" role="status">
+    <svg class="i" aria-hidden="true"><use href="{{ '#i-check' if booking.vd_ready else '#i-clock' }}"/></svg>
+    {% if booking.vd_ready %}
+    <span>貸し手の Virtual Desktop 準備が完了しています（Meta ユーザー名：<strong>{{ booking.borrower_meta_username }}</strong>）</span>
+    {% else %}
+    <span>貸し手が Virtual Desktop にあなたの Meta ユーザー名（<strong>{{ booking.borrower_meta_username }}</strong>）を登録するのを待っています。開始までしばらくお待ちください。</span>
+    {% endif %}
+  </div>
+  {% endif %}
 
   {% if booking.status == "confirmed" and booking.slot.start_at > now %}
   <div class="countdown" data-countdown="{{ booking.slot.start_at|iso }}" data-template="あと {} で開始します" role="timer">
@@ -65,6 +83,10 @@
     <span class="sub">{{ booking.slot.end_at|jst("%m/%d %H:%M" if booking.slot.end_at|jst("%Y%m%d") != now|jst("%Y%m%d") else "%H:%M") }} の {{ turnover_minutes }}分前に自動で終了します</span>
   </div>
   {% if is_borrower %}
+  <form method="post" action="/bookings/{{ booking.id }}/launch-vrchat" class="end-now">
+    <button class="btn small">VRChat を起動</button>
+    <span class="muted small">Quest をつないでも VRChat が映らないときに押してください。PC が VR モードで起動し直します</span>
+  </form>
   <form method="post" action="/bookings/{{ booking.id }}/end" class="end-now"
         onsubmit="return confirm('いま終わりにしますか？ VRChat が閉じて、PC からあなたのログイン情報が消えます。')">
     <button class="btn ghost small">いま終わる（PC を返す）</button>
@@ -232,6 +254,7 @@
       <li class="st">
         <div class="st-body">
           <h3><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>VRChat にログイン</h3>
+          <p>Quest がつながると、PC が自動で VRChat を VR モードで起動します（数十秒かかります）。1 分たっても映らないときは、このページの上の「VRChat を起動」を押してください。</p>
           <p>ご自身の VRChat アカウントでログインしてください。「ログイン情報を保存」はオフのままで大丈夫です。</p>
           <ul class="sub">
             <li>毎回データを削除するため、VRChat から<strong>メールで確認コード</strong>が届くことがあります。スマホを手元に置いておいてください。</li>
