@@ -1156,23 +1156,44 @@ class CoverWindow:
         self.dots = 0
         self._hwnd = 0
         self._touch_shield = ll.WindowTouchShield()
-        top.bind("<Destroy>", lambda _e: self._touch_shield.uninstall())
+        self._canvas_touch_shield = ll.WindowTouchShield()
+
+    def cleanup(self) -> None:
+        """root.destroy() の前に明示的に WndProc を元に戻してから解放する (WM_DESTROY 中の解放によるクラッシュ防止)。"""
+        self._canvas_touch_shield.uninstall()
+        self._touch_shield.uninstall()
 
     def _no_activate(self) -> None:
-        """幕を出しても VRChat から入力を奪わず、Alt+Tab に出さず、タッチ入力も吸い取る (Windows のみ)。"""
+        """幕を出しても VRChat から入力を奪わず、Alt+Tab に出さず、親と子 Canvas の両方でタッチを吸い取る (Windows)。"""
         if self.styled or sys.platform != "win32":
             return
         self.styled = True
         try:
             import ctypes
+            from ctypes import wintypes
 
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
-            self._hwnd = int(hwnd)
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetParent.argtypes = (wintypes.HWND,)
+            user32.GetParent.restype = wintypes.HWND
+            get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            get_long.argtypes = (wintypes.HWND, ctypes.c_int)
+            get_long.restype = ctypes.c_ssize_t
+            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+            set_long.restype = ctypes.c_ssize_t
+
+            top_id = int(self.top.winfo_id())
+            parent_hwnd = int(user32.GetParent(wintypes.HWND(top_id)) or 0)
+            hwnd = parent_hwnd or top_id
+            self._hwnd = hwnd
             GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = -20, 0x80, 0x08000000
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-            self._touch_shield.install(self._hwnd)
+            style = int(get_long(wintypes.HWND(hwnd), GWL_EXSTYLE))
+            set_long(wintypes.HWND(hwnd), GWL_EXSTYLE, ctypes.c_ssize_t(style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+            # 親の Toplevel だけでなく、画面全体を覆う子の Canvas HWND にも RegisterTouchWindow + サブクラス化を入れる
+            self._touch_shield.install(hwnd)
+            canvas_hwnd = int(self.canvas.winfo_id())
+            if canvas_hwnd and canvas_hwnd != hwnd:
+                self._canvas_touch_shield.install(canvas_hwnd)
         except (AttributeError, OSError):
             pass
 
@@ -1463,6 +1484,7 @@ class AgentWindow:
         self.drain_logs()
         if self.closing and not self.c.running():
             h.STATUS.on_emergency_ui = None
+            self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
             return
@@ -1626,6 +1648,7 @@ class AgentWindow:
         )
         if message is None:
             h.STATUS.on_emergency_ui = None
+            self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
             return

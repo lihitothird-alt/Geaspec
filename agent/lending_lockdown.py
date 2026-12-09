@@ -46,6 +46,7 @@ log = logging.getLogger("GeaspecAgent")
 WM_CLOSE = 0x0010
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
+WM_NCDESTROY = 0x0082
 WM_TOUCH = 0x0240
 WM_POINTERUPDATE = 0x0245
 WM_POINTERDOWN = 0x0246
@@ -264,12 +265,20 @@ def enable_per_monitor_dpi_awareness() -> None:
             continue
 
 
+# WM_NCDESTROY 中などコールバック実行中に GC で解放するとアクセス違反になるため安全に保持する
+_retired_wndproc_refs: list[object] = []
+
+
 class WindowTouchShield:
-    """任意の Win32 ウィンドウ (Tkinter CoverWindow 等) にタッチ入力の吸い取りを組み込む。
+    """任意の Win32 ウィンドウ (Tkinter CoverWindow / Canvas 等) にタッチ入力の吸い取りを組み込む。
 
     1. RegisterTouchWindow(hwnd, 0) を呼び、WM_TOUCH を受け取れるようにする。
-    2. SetWindowLongPtrW で WndProc をサブクラス化し、WM_TOUCH (CloseTouchInputHandle で解放)・
+    2. 64bit 安全な SetWindowLongPtrW で WndProc をサブクラス化し、WM_TOUCH (CloseTouchInputHandle で解放)・
        WM_POINTER*・WM_MOUSEACTIVATE を吸い取る。
+    3. 終了時のアクセス違反を防ぐため:
+       - 通常終了は root.destroy() の前に明示的に uninstall() で元の WndProc へ戻してから解放する。
+       - 仮に uninstall() 前にウィンドウが破棄されても WM_NCDESTROY で元の WndProc へ戻し、
+         コールバック実行中は参照を _retired_wndproc_refs に残して GC 解放させない。
     """
 
     def __init__(self) -> None:
@@ -278,6 +287,7 @@ class WindowTouchShield:
         self.touch_registered: bool = False
         self._orig_wndproc: int = 0
         self._subclass_ref = None  # GC 防止
+        self._in_callback: int = 0
 
     def install(self, hwnd: int) -> bool:
         if sys.platform != "win32" or not hwnd or self.installed:
@@ -308,17 +318,36 @@ class WindowTouchShield:
             orig_box = [0]
 
             def wndproc(h, msg, wp, lp):
-                if msg == WM_TOUCH:
-                    try:
-                        user32.CloseTouchInputHandle(wintypes.HANDLE(lp))
-                    except Exception:  # noqa: BLE001
-                        pass
-                    return 0
-                if msg in TOUCH_ABSORB_MESSAGES:
-                    return 0
-                if msg == WM_MOUSEACTIVATE:
-                    return MA_NOACTIVATE
-                return user32.CallWindowProcW(orig_box[0], h, msg, wp, lp)
+                self._in_callback += 1
+                try:
+                    if msg == WM_TOUCH:
+                        try:
+                            user32.CloseTouchInputHandle(wintypes.HANDLE(lp))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return 0
+                    if msg in TOUCH_ABSORB_MESSAGES:
+                        return 0
+                    if msg == WM_MOUSEACTIVATE:
+                        return MA_NOACTIVATE
+                    if msg == WM_NCDESTROY:
+                        # 最後のメッセージ: 元の WndProc に戻し、コールバック参照は実行終了まで絶対に解放しない
+                        orig = orig_box[0]
+                        if orig:
+                            try:
+                                set_long(wintypes.HWND(h), GWLP_WNDPROC, ctypes.c_ssize_t(orig))
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if self._subclass_ref is not None:
+                            _retired_wndproc_refs.append(self._subclass_ref)
+                        self.installed = False
+                        self.touch_registered = False
+                        self._orig_wndproc = 0
+                        self.hwnd = 0
+                        return user32.CallWindowProcW(orig, h, msg, wp, lp)
+                    return user32.CallWindowProcW(orig_box[0], h, msg, wp, lp)
+                finally:
+                    self._in_callback -= 1
 
             cb = wndproc_t(wndproc)
             cb_addr = ctypes.cast(cb, ctypes.c_void_p).value or 0
@@ -338,30 +367,38 @@ class WindowTouchShield:
             return False
 
     def uninstall(self) -> None:
-        if not self.installed or sys.platform != "win32":
-            self.installed = False
+        """ウィンドウ破棄前 (root.destroy() より前) に元の WndProc へ安全に戻す。"""
+        if not self.installed:
             return
+        hwnd = self.hwnd
+        orig = self._orig_wndproc
+        was_touch = self.touch_registered
+        ref = self._subclass_ref
+        self.installed = False
+        self.touch_registered = False
+        self._orig_wndproc = 0
+        self.hwnd = 0
         try:
-            from ctypes import wintypes
+            if sys.platform == "win32" and hwnd:
+                from ctypes import wintypes
 
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-            set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
-            set_long.restype = ctypes.c_ssize_t
-            if self.hwnd and self._orig_wndproc:
-                set_long(wintypes.HWND(self.hwnd), GWLP_WNDPROC, ctypes.c_ssize_t(self._orig_wndproc))
-            if self.hwnd and self.touch_registered:
-                user32.UnregisterTouchWindow.argtypes = (wintypes.HWND,)
-                user32.UnregisterTouchWindow.restype = wintypes.BOOL
-                user32.UnregisterTouchWindow(wintypes.HWND(self.hwnd))
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+                set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+                set_long.restype = ctypes.c_ssize_t
+                if orig:
+                    set_long(wintypes.HWND(hwnd), GWLP_WNDPROC, ctypes.c_ssize_t(orig))
+                if was_touch:
+                    user32.UnregisterTouchWindow.argtypes = (wintypes.HWND,)
+                    user32.UnregisterTouchWindow.restype = wintypes.BOOL
+                    user32.UnregisterTouchWindow(wintypes.HWND(hwnd))
         except Exception:  # noqa: BLE001
             pass
         finally:
-            self.installed = False
-            self.touch_registered = False
-            self._orig_wndproc = 0
+            if self._in_callback > 0 and ref is not None:
+                # もしコールバック実行中に呼ばれた場合でも、スタック上の関数ポインタを GC させない
+                _retired_wndproc_refs.append(ref)
             self._subclass_ref = None
-            self.hwnd = 0
 
 
 # ---------------------------------------------------------------------------
@@ -377,10 +414,10 @@ _recovery_held = threading.local()
 def recovery_mutex(home: Path, timeout: float = 10.0) -> Iterator[None]:
     """複数スレッド・複数プロセス (非常停止・片づけ・見張り役) の同時回復を 1 つずつ直列化する。
 
-    同一スレッドからの再入 (recover_lockdown -> ExplorerLock.restore) はファイルロックを二重取得しない。
+    - 同一スレッドからの再入 (recover_lockdown -> ExplorerLock.restore) はファイルロックを二重取得しない。
+    - ロックファイルを作成・オープンできない OSError が起きても復元全体を止めず、警告を出してロックなしで続行する。
     """
     lock_path = (home / RECOVERY_LOCK_FILENAME).resolve(strict=False)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     held: set[Path] = getattr(_recovery_held, "paths", None)
     if held is None:
         held = set()
@@ -392,22 +429,28 @@ def recovery_mutex(home: Path, timeout: float = 10.0) -> Iterator[None]:
         fh = None
         locked = False
         try:
-            fh = lock_path.open("a+b")
-            deadline = time.monotonic() + max(0.1, timeout)
-            while True:
-                try:
-                    if sys.platform == "win32" and msvcrt is not None:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    elif fcntl is not None:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        log.warning("回復ロックの待機がタイムアウトしたため続行します: %s", lock_path)
+            try:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                fh = lock_path.open("a+b")
+            except OSError as exc:
+                log.warning("回復ロックファイルを開けないためロックなしで復元を続行します (%s): %s", lock_path, exc)
+                fh = None
+            if fh is not None:
+                deadline = time.monotonic() + max(0.1, timeout)
+                while True:
+                    try:
+                        if sys.platform == "win32" and msvcrt is not None:
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        elif fcntl is not None:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
                         break
-                    time.sleep(0.05)
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            log.warning("回復ロックの待機がタイムアウトしたため続行します: %s", lock_path)
+                            break
+                        time.sleep(0.05)
             held.add(lock_path)
             try:
                 yield
@@ -1022,8 +1065,30 @@ class ExplorerLock:
         with self._state_lock:
             self._released = True
 
-    def restore(self) -> list[str]:
-        """ロックファイルがあれば中身が壊れていても無条件に全部 (タスクバー表示・explorer・RunOnce) を戻す。"""
+    def ensure_recovery_armed(self, session_token: str = "") -> None:
+        """lock_explorer=False のときでも HKCU (DisableTaskMgr / ToastEnabled) を書く前に RunOnce と見張り役を張る。"""
+        cmd = build_recovery_command(self.home)
+        self.backend.register_logon_recovery(cmd)
+        if self.spawn_guardian:
+            self.backend.spawn_crash_guardian(os.getpid(), self.home, session_token)
+
+    def finalize_recovery(self) -> None:
+        """すべての HKCU / explorer の復元が終わったあとに RunOnce と見張り役を片づける。"""
+        try:
+            self.backend.clear_logon_recovery()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("RunOnce の削除に失敗: %s", exc)
+        try:
+            self.backend.stop_crash_guardian()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def restore(self, *, clear_runonce: bool = True) -> list[str]:
+        """ロックファイルがあれば中身が壊れていても無条件に全部 (タスクバー表示・explorer・RunOnce) を戻す。
+
+        clear_runonce=False のとき、呼び出し元 (recover_lockdown / cleanup) が他の HKCU 設定も
+        すべて戻し終わってから finalize_recovery() で RunOnce を消す。
+        """
         with self._state_lock:
             self._released = True
             with recovery_mutex(self.home):
@@ -1057,22 +1122,16 @@ class ExplorerLock:
                         log.error(msg)
                         problems.append(msg)
 
-                # 3. すべて戻せたときだけ RunOnce とロックファイルを消し、見張り役も終了させる
+                # 3. すべて戻せたときだけロックファイルを消し、clear_runonce=True なら RunOnce・見張り役も片づける
                 if not problems:
-                    try:
-                        self.backend.clear_logon_recovery()
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("RunOnce の削除に失敗: %s", exc)
                     try:
                         self.lock_file.unlink()
                     except FileNotFoundError:
                         pass
                     except OSError as exc:
                         problems.append(f"explorer 停止の記録ファイルを消せませんでした: {exc}")
-                    try:
-                        self.backend.stop_crash_guardian()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if not problems and clear_runonce:
+                        self.finalize_recovery()
                 return problems
 
 
@@ -1081,10 +1140,16 @@ class ExplorerLock:
 # ---------------------------------------------------------------------------
 
 
+def _has_any_lockdown_state(home: Path) -> bool:
+    """explorer / トースト通知など、回復が必要なロック記録が残っているか。"""
+    return (home / EXPLORER_LOCK_FILENAME).exists() or (home / TOAST_BACKUP_FILENAME).exists()
+
+
 def _lock_belongs_to_watcher(lock_file: Path, parent_pid: int, session_token: str) -> bool:
-    """監視対象セッションのロックがまだ残っているか。消えていれば監視を終了してよい。"""
+    """監視対象セッションのロック (explorer または toast) がまだ残っているか。"""
     if not lock_file.exists():
-        return False
+        # lock_explorer=False で ToastGuard だけ動いている場合も、toast_backup.json がある間は見張る
+        return (lock_file.parent / TOAST_BACKUP_FILENAME).exists()
     try:
         state = _read_json(lock_file)
     except (OSError, ValueError):

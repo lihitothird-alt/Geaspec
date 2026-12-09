@@ -680,6 +680,205 @@ class EmergencyStopAndLifecycleTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         rec.assert_called_once_with(self.home, dry_run=True)
 
+    def test_emergency_during_prepare_session_prevents_start_session_and_vd_launch(self):
+        """prepare_session 中に非常停止が起きたら start_session・DisableTaskMgr・Toast・VD 起動は一切走らない。"""
+        agent = self._agent(duration_min=10.0)
+        tm_calls = []
+
+        def trigger_emergency_during_terminate():
+            agent.emergency_stop()
+
+        with mock.patch.object(h.HostAgent, "_guards_steam", return_value=True), \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(agent.input_blocker, "start", return_value=True), \
+                mock.patch.object(agent.input_blocker, "stop"), \
+                mock.patch.object(agent, "_terminate_all", side_effect=trigger_emergency_during_terminate), \
+                mock.patch.object(agent.steamvr_lock, "apply", return_value=[]) as svr_apply, \
+                mock.patch.object(agent.steamvr_lock, "restore", return_value=[]), \
+                mock.patch.object(agent.audio_guard, "apply", return_value=[]), \
+                mock.patch.object(agent.audio_guard, "restore", return_value=[]), \
+                mock.patch.object(agent, "_recover_vd_steamvr_driver"), \
+                mock.patch.object(h, "close_current_session_task_manager", return_value=[]), \
+                mock.patch.object(h, "set_task_manager_locked", side_effect=lambda v, *_: tm_calls.append(v) or []), \
+                mock.patch.object(h, "delete_registry_tree", return_value=[]), \
+                mock.patch.object(h.subprocess, "Popen") as popen:
+            h.run_session(agent)
+
+        self.assertTrue(agent.emergency)
+        # start_session が走っていない (SteamVR ロック・DisableTaskMgr=True・VD 起動は一切起きない)
+        svr_apply.assert_not_called()
+        popen.assert_not_called()
+        self.assertNotIn(True, tm_calls)
+        self.assertIn(False, tm_calls)
+        # explorer とトースト通知は元に戻っている
+        self.assertTrue(self.backend.explorer_running)
+        self.assertEqual(self.toast_backend.value, 1)
+
+    def test_recovery_continues_without_lock_when_mutex_file_cannot_be_opened(self):
+        """回復ロックファイルが開けない OSError でも復元全体が止まらず、explorer と通知が必ず戻る。"""
+        lock = ll.ExplorerLock(self.home, backend=self.backend, graceful_timeout=0.01, recheck_delay=0.0,
+                               restore_timeout=0.01, register_atexit_hook=False)
+        toast = ll.ToastGuard(self.home, backend=self.toast_backend)
+        lock.apply("unopenable-lock-test")
+        toast.apply()
+        self.assertFalse(self.backend.explorer_running)
+        self.assertEqual(self.toast_backend.value, 0)
+
+        # lockdown_recover.lock の場所にディレクトリを置いて open("a+b") が必ず OSError を出す状態にする
+        bad_lock = self.home / ll.RECOVERY_LOCK_FILENAME
+        if bad_lock.exists():
+            bad_lock.unlink()
+        bad_lock.mkdir()
+
+        with mock.patch.object(h, "set_task_manager_locked", return_value=[]) as tm_lock, \
+                mock.patch.object(h.SteamVRLock, "restore", return_value=[]), \
+                mock.patch.object(h.AudioGuard, "restore", return_value=[]):
+            problems = h.recover_lockdown(self.home, explorer_lock=lock, toast_guard=toast)
+
+        self.assertEqual(problems, [])
+        self.assertTrue(self.backend.explorer_running)
+        self.assertEqual(self.toast_backend.value, 1)
+        self.assertFalse(lock.is_locked())
+        self.assertFalse(toast.backup.exists())
+        tm_lock.assert_called_once_with(False, False)
+
+    def test_runonce_is_armed_when_lock_explorer_false_and_cleared_only_after_all_restores(self):
+        """lock_explorer=False でも HKCU 書込時に RunOnce を張り、recover_lockdown では全復元後にだけ消す。"""
+        agent = self._agent(lock_explorer=False)
+        with mock.patch.object(h.HostAgent, "_guards_steam", return_value=True), \
+                mock.patch.object(h, "set_task_manager_locked", return_value=[]), \
+                mock.patch.object(h, "close_current_session_task_manager", return_value=[]):
+            agent._apply_hkcu_guards(lock_task_manager=True)
+        self.assertIsNotNone(self.backend.runonce_command)
+        self.assertEqual(self.toast_backend.value, 0)
+
+        # ToastGuard の復元が失敗したら RunOnce を消さない
+        with mock.patch.object(h, "set_task_manager_locked", return_value=[]), \
+                mock.patch.object(agent.toast_guard, "restore", return_value=["toast error"]), \
+                mock.patch.object(h.SteamVRLock, "restore", return_value=[]), \
+                mock.patch.object(h.AudioGuard, "restore", return_value=[]):
+            problems = h.recover_lockdown(self.home, explorer_lock=agent.explorer_lock, toast_guard=agent.toast_guard)
+        self.assertEqual(problems, ["toast error"])
+        self.assertIsNotNone(self.backend.runonce_command)
+
+        # すべて成功したあとで初めて clear_runonce が走る (Toast 復元より後)
+        order = []
+        orig_toast_restore = agent.toast_guard.restore
+        orig_clear = self.backend.clear_logon_recovery
+
+        def tracked_toast():
+            order.append("toast:restore")
+            return orig_toast_restore()
+
+        def tracked_clear():
+            order.append("runonce:clear")
+            return orig_clear()
+
+        with mock.patch.object(h, "set_task_manager_locked", return_value=[]), \
+                mock.patch.object(agent.toast_guard, "restore", side_effect=tracked_toast), \
+                mock.patch.object(self.backend, "clear_logon_recovery", side_effect=tracked_clear), \
+                mock.patch.object(h.SteamVRLock, "restore", return_value=[]), \
+                mock.patch.object(h.AudioGuard, "restore", return_value=[]):
+            problems = h.recover_lockdown(self.home, explorer_lock=agent.explorer_lock, toast_guard=agent.toast_guard)
+        self.assertEqual(problems, [])
+        self.assertEqual(order, ["toast:restore", "runonce:clear"])
+        self.assertIsNone(self.backend.runonce_command)
+
+
+class TouchShieldAndShutdownOrderTest(unittest.TestCase):
+    """GUI 終了時の解放順 (cleanup が root.destroy より先)・Canvas サブクラス・コールバック中解放防止・修飾キー競合。"""
+
+    def test_gui_shutdown_uninstalls_touch_shields_before_root_destroy(self):
+        events = []
+        win = g.AgentWindow.__new__(g.AgentWindow)
+        win.closing = False
+        win.c = mock.Mock()
+        win.c.running.return_value = False
+        win.c.in_session.return_value = False
+        win.tray = mock.Mock()
+        win.tray.stop.side_effect = lambda: events.append("tray:stop")
+        win.root = mock.Mock()
+        win.root.destroy.side_effect = lambda: events.append("root:destroy")
+
+        cover = g.CoverWindow.__new__(g.CoverWindow)
+        cover._canvas_touch_shield = mock.Mock()
+        cover._canvas_touch_shield.uninstall.side_effect = lambda: events.append("canvas_shield:uninstall")
+        cover._touch_shield = mock.Mock()
+        cover._touch_shield.uninstall.side_effect = lambda: events.append("top_shield:uninstall")
+        win.cover = cover
+
+        win.quit_app()
+        self.assertEqual(
+            events,
+            ["canvas_shield:uninstall", "top_shield:uninstall", "tray:stop", "root:destroy"],
+        )
+
+    def test_touch_shield_uninstall_keeps_callback_ref_if_called_reentrantly(self):
+        shield = ll.WindowTouchShield()
+        sentinel = object()
+        shield.installed = True
+        shield.hwnd = 0  # OS API を呼ばない
+        shield._subclass_ref = sentinel
+        shield._in_callback = 1
+        before = len(ll._retired_wndproc_refs)
+        shield.uninstall()
+        self.assertFalse(shield.installed)
+        self.assertIsNone(shield._subclass_ref)
+        self.assertEqual(len(ll._retired_wndproc_refs), before + 1)
+        self.assertIs(ll._retired_wndproc_refs[-1], sentinel)
+        ll._retired_wndproc_refs.pop()
+
+    def test_cover_window_no_activate_shields_both_toplevel_and_canvas_hwnds(self):
+        cover = g.CoverWindow.__new__(g.CoverWindow)
+        cover.styled = False
+        cover._hwnd = 0
+        cover.top = mock.Mock()
+        cover.top.winfo_id.return_value = 0x1000
+        cover.canvas = mock.Mock()
+        cover.canvas.winfo_id.return_value = 0x2000
+        cover._touch_shield = mock.Mock()
+        cover._canvas_touch_shield = mock.Mock()
+
+        fake_user32 = mock.Mock()
+        fake_user32.GetParent.return_value = 0x3000
+        fake_user32.GetWindowLongPtrW.return_value = 0
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch("ctypes.WinDLL", return_value=fake_user32):
+            cover._no_activate()
+
+        self.assertEqual(cover._hwnd, 0x3000)
+        cover._touch_shield.install.assert_called_once_with(0x3000)
+        cover._canvas_touch_shield.install.assert_called_once_with(0x2000)
+
+    def test_expire_stale_modifiers_is_safe_under_concurrent_dict_mutation(self):
+        blocker = h.InputBlocker(block_all=False)
+        errors = []
+        stop = threading.Event()
+
+        def mutator():
+            t = 100.0
+            while not stop.is_set():
+                blocker.handle_key(blocker.WM_KEYDOWN, ll.VK_LWIN, 0, now=t)
+                blocker.handle_key(blocker.WM_KEYDOWN, ll.VK_LCONTROL, 0, now=t)
+                blocker.reset_modifiers()
+                t += 0.1
+
+        def expirer():
+            try:
+                for i in range(500):
+                    blocker._expire_stale_modifiers(200.0 + i)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=mutator)
+        t2 = threading.Thread(target=expirer)
+        t1.start()
+        t2.start()
+        t2.join(5)
+        stop.set()
+        t1.join(5)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
