@@ -91,6 +91,24 @@ VRCHAT_VR_OK = "[SteamVR] Initialized"
 VRCHAT_VR_FAILED = "Could not initialize OpenVR"
 VRCHAT_VR_INIT_FAILED = "[SteamVR] Initialization failed"
 _VRCHAT_RICH_TEXT_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+# VRChat に「Steam でログイン」(= 貸し手の Steam アカウント) で入ったと分かる、ログの行 (正規表現・大文字小文字は見ない)。
+# まだ実機のログで確かめていない候補 (2026-12-09 Gemini の調査)。設定ファイルの steam_login_patterns で差し替えられる。
+# 誤って正しいメールのログインを閉じないよう、Steam での認証そのものを示す行だけにする
+# (「Trying to login with steam」のような、試しただけの行は入れない)
+DEFAULT_STEAM_LOGIN_PATTERNS = (
+    r"Authenticated via steam\b",
+    r"Third Party Login:\s*steam\b",
+    r"Requesting Post auth/steam\b",
+    r"User Authenticated:.*\bhasEmail:\s*False\b",
+)
+# メール (VRChat アカウント) で入ったと分かる行。見つかったら Steam ログインの知らせを消す
+VRCHAT_EMAIL_LOGIN_PATTERNS = (
+    r"Authenticated via vrchat\b",
+    r"User Authenticated:.*\bhasEmail:\s*True\b",
+)
+STEAM_LOGIN_MESSAGE = "メールアドレス（VRChat アカウント）でログインしてください"
+STEAM_LOGIN_PROBLEM = ("VRChat に Steam でログインしようとしたので、VRChat を起動し直しました。"
+                       "Steam ではなく、メールアドレス（VRChat アカウント）でログインしてください")
 # 貸し出し中に動いてよいアプリ (これ以外を Steam や SteamVR から起動したら、すぐに閉じる)
 ALLOWED_APP_NAMES = {
     "vrchat.exe", "start_protected_game.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
@@ -170,6 +188,12 @@ class AgentConfig:
     headset_processes: list[str] = field(default_factory=list)
     # VR で起動できなかったときに、VRChat を閉じて起動し直す回数の上限
     vr_retry_max: int = 3
+    # VRChat に「Steam でログイン」(貸し手の Steam アカウント) で入ったら、閉じてログイン情報を消し、起動し直す
+    steam_login_block: bool = True
+    # Steam でのログインと見なすログの行 (正規表現)。空なら DEFAULT_STEAM_LOGIN_PATTERNS
+    steam_login_patterns: list[str] = field(default_factory=list)
+    # 続けて Steam でログインされたら、この回数で起動し直すのをやめて知らせる (予約ページの「VRChat を起動」で再開)
+    steam_login_retry_max: int = 3
     # SteamVR (vrserver) が動き出してから、Quest を認識したと見なすまでの秒数
     steamvr_settle_sec: float = 10.0
     # VR にならなかったあと、SteamVR が Quest を認識するのを待つ最長の秒数 (過ぎたら知らせて起動し直す)
@@ -1235,6 +1259,76 @@ def vrchat_log_names(log_dir: Path | None) -> set[str]:
         return set()
 
 
+def _newest_new_log_path(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> Path | None:
+    """起動したあとにできた、いちばん新しい VRChat のログ。なければ None。"""
+    if not log_dir or not log_dir.is_dir():
+        return None
+    old = set(before)
+    try:
+        logs = [p for p in log_dir.glob("output_log_*.txt")
+                if p.name not in old and p.stat().st_mtime >= since - 2]
+        return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
+    except OSError:
+        return None
+
+
+def _newest_new_log(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> tuple[str, str] | None:
+    """起動したあとにできた、いちばん新しい VRChat のログ (名前, 中身・Unity の色タグは外す)。なければ None。"""
+    newest = _newest_new_log_path(log_dir, since, before)
+    if newest is None:
+        return None
+    try:
+        text = newest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return newest.name, _VRCHAT_RICH_TEXT_TAG.sub("", text)
+
+
+def read_log_from(path: Path, offset: int) -> tuple[str, int]:
+    """ログの offset バイト目から後ろを読む (書きかけの最後の行は次に回す)。(中身, 次の offset)。"""
+    try:
+        with path.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return "", offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return "", offset
+    chunk = data[:end + 1]
+    return _VRCHAT_RICH_TEXT_TAG.sub("", chunk.decode("utf-8", errors="replace")), offset + len(chunk)
+
+
+def compile_login_patterns(patterns: Iterable[str]) -> list[re.Pattern]:
+    """正規表現の一覧をまとめる。書き間違えたものは使わずにログに残す。"""
+    compiled = []
+    for text in patterns:
+        try:
+            compiled.append(re.compile(str(text), re.IGNORECASE))
+        except re.error as exc:
+            log.warning("Steam ログインの判定に使えない正規表現です (%s): %s", exc, text)
+    return compiled
+
+
+def vrchat_login_kind(text: str, steam_patterns: Iterable[re.Pattern],
+                      email_patterns: Iterable[re.Pattern] | None = None) -> tuple[str, str] | None:
+    """ログの中身から、VRChat へのログインのしかたを見分ける。("steam" か "email", その行)。分からなければ None。
+
+    行ごとに見て、最後に出たログインを答える (Steam で入って閉じられ、同じログに続けて書かれることはないが念のため)。
+    Steam の判定を先に見る (同じ行にメールの判定もあれば、Steam として扱う)。
+    """
+    steam_patterns = list(steam_patterns)
+    email_patterns = list(email_patterns if email_patterns is not None
+                          else compile_login_patterns(VRCHAT_EMAIL_LOGIN_PATTERNS))
+    found = None
+    for line in text.splitlines():
+        if any(p.search(line) for p in steam_patterns):
+            found = ("steam", line.strip())
+        elif any(p.search(line) for p in email_patterns):
+            found = ("email", line.strip())
+    return found
+
+
 def vrchat_vr_result(log_dir: Path | None, since: float, before: Iterable[str] = ()) -> str | None:
     """VRChat のログ (output_log_*.txt の最新) で、VR で起動できたか。
 
@@ -1242,22 +1336,10 @@ def vrchat_vr_result(log_dir: Path | None, since: float, before: Iterable[str] =
     before (起動する前からあったログの名前) と、since (time.time()) より前に書かれたログは見ない。
     閉じた直後の VRChat が前のログに書き足しても、前の起動のログで判断しないため。
     """
-    if not log_dir or not log_dir.is_dir():
+    found = _newest_new_log(log_dir, since, before)
+    if found is None:
         return None
-    old = set(before)
-    try:
-        logs = [p for p in log_dir.glob("output_log_*.txt")
-                if p.name not in old and p.stat().st_mtime >= since - 2]
-    except OSError:
-        return None
-    if not logs:
-        return None
-    newest = max(logs, key=lambda p: p.stat().st_mtime)
-    try:
-        text = newest.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    plain = _VRCHAT_RICH_TEXT_TAG.sub("", text)
+    plain = found[1]
     if VRCHAT_VR_OK in plain:
         return "ok"
     if VRCHAT_VR_FAILED in plain or VRCHAT_VR_INIT_FAILED in plain:
@@ -1403,6 +1485,11 @@ class HostAgent:
         self._vrchat_launched_at: float | None = None
         self._vrchat_launched_wall: float = 0.0
         self._vrchat_logs_before: set[str] = set()
+        # VR の中のタイマー (お知らせを出すのにも使う)
+        self._vr_timer = None
+        # Steam ログインの見張り: 判定の正規表現・続けて見つけた回数・止めているか
+        self._steam_patterns = compile_login_patterns(cfg.steam_login_patterns or DEFAULT_STEAM_LOGIN_PATTERNS)
+        self._steam = {"count": 0, "hold": False, "handled": set(), "pos": {}}
         # 起動の問題か (VRChat が動けば消す)。ほかのアプリを閉じた知らせは消さない
         self._problem_is_launch = False
         # 借り手が予約ページの「VRChat を起動」を押した (サーバー経由で届く)
@@ -1643,7 +1730,7 @@ class HostAgent:
         deadline = time.monotonic() + duration_sec
         self._deadline = deadline
         log.info("セッション時間: %.1f 分 (Ctrl+C で途中終了)", duration_sec / 60)
-        timer = self._start_vr_timer(deadline)
+        timer = self._vr_timer = self._start_vr_timer(deadline)
         try:
             self._wait_loop(deadline, duration_sec)
         finally:
@@ -1730,6 +1817,7 @@ class HostAgent:
         if requested:
             self.launch_requested.clear()
             st["retries"] = 0
+            self._steam.update(count=0, hold=False)
             log.info("借り手が予約ページで「VRChat を起動」を押しました")
         headset = self._headset_connected()
         if headset and not st["headset_seen"]:
@@ -1740,6 +1828,8 @@ class HostAgent:
 
         if is_process_running(VRCHAT_PROCESSES[:1]):
             st["seen"], st["gone_at"] = True, None
+            if self._check_steam_login():
+                return
             if requested and not st["ok"]:
                 self._restart_vrchat("借り手の操作で、VRChat を VR モードで起動し直します")
                 return
@@ -1775,6 +1865,8 @@ class HostAgent:
             return
 
         st["ok"] = False
+        if self._steam["hold"] and not requested:
+            return  # Steam でのログインが続いたので、借り手が「VRChat を起動」を押すまで起動しない
         if st["seen"]:
             if st["gone_at"] is None and not requested:
                 st["gone_at"] = now
@@ -1800,6 +1892,74 @@ class HostAgent:
                 self._relaunch_vr()
             else:
                 self._vrchat_launched_at = time.monotonic()  # 次に確かめるのは、また同じ時間のあと
+
+    def _check_steam_login(self) -> bool:
+        """VRChat のログで、Steam (貸し手の Steam アカウント) でログインしたと分かったら、閉じて起動し直す。
+
+        閉じたら True。ログイン情報 (LocalLow\\VRChat\\VRChat・HKCU\\Software\\VRChat\\VRChat) を消すので、
+        起動し直した VRChat はログインの画面から始まる。続けて steam_login_retry_max 回になったら、
+        起動し直すのをやめて予約ページに知らせる (借り手が「VRChat を起動」を押すと再開)。
+        """
+        sl = self._steam
+        if not self.cfg.steam_login_block or not self._vrchat_launched_wall or not self._steam_patterns:
+            return False
+        path = _newest_new_log_path(self._vrchat_log_dir(), self._vrchat_launched_wall, self._vrchat_logs_before)
+        if path is None:
+            return False
+        name = path.name
+        if name in sl["handled"]:
+            return False
+        # 前に読んだところから後ろだけを読む (ログは数 MB になることがある)
+        text, sl["pos"][name] = read_log_from(path, sl["pos"].get(name, 0))
+        kind = vrchat_login_kind(text, self._steam_patterns) if text else None
+        if kind is None:
+            return False
+        if kind[0] == "email":
+            if sl["count"] or self.problem == STEAM_LOGIN_PROBLEM:
+                log.info("借り手がメールアドレス (VRChat アカウント) でログインしました")
+                sl["count"] = 0
+                if self.problem == STEAM_LOGIN_PROBLEM:
+                    self._report_problem("")
+            return False
+        sl["handled"].add(name)
+        sl["count"] += 1
+        log.warning("VRChat に Steam でログインしました (ログ: %s)。VRChat を閉じて、ログイン情報を消します (%d/%d 回目)",
+                    kind[1][:200], sl["count"], self.cfg.steam_login_retry_max)
+        kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._forget_vrchat_login()
+        self._vr.update(seen=False, ok=False, gone_at=None, waiting_logged=False, next_try=time.monotonic() + 30)
+        self._show_vr_message(STEAM_LOGIN_MESSAGE)
+        if sl["count"] >= self.cfg.steam_login_retry_max:
+            sl["hold"] = True
+            self._report_problem(
+                f"VRChat に Steam でのログインが {sl['count']} 回続いたので、VRChat を止めました。"
+                "メールアドレス（VRChat アカウント）でログインできるように、予約ページの「VRChat を起動」を押してください",
+                launch=False)
+            return True
+        self._report_problem(STEAM_LOGIN_PROBLEM, launch=False)
+        self._relaunch_vr()
+        return True
+
+    def _forget_vrchat_login(self) -> None:
+        """VRChat のログイン情報を消す (VRChat を閉じたあと)。写真 (Pictures\\VRChat) は消さない。"""
+        data = self.cfg.vrchat_log_dir or vrchat_data_dir()
+        problems = []
+        if data:
+            problems += wipe_directory(data, dry_run=self.cfg.dry_run)
+        problems += delete_registry_tree(VRCHAT_REGISTRY_KEY, self.cfg.dry_run)
+        for problem in problems:
+            if problem not in self.warnings:
+                self.warnings.append(problem)
+
+    def _show_vr_message(self, text: str, seconds: float = 30.0) -> None:
+        """VR の中 (目の前) にお知らせを出す。タイマーが動いていなければ何もしない。"""
+        timer = self._vr_timer
+        if timer is None:
+            return
+        try:
+            timer.show_message(text, seconds)
+        except Exception as exc:  # noqa: BLE001 - 出せなくても予約ページには知らせている
+            log.warning("VR の中にお知らせを出せませんでした: %s", exc)
 
     def _restart_vrchat(self, reason: str) -> None:
         log.warning("%s", reason)
@@ -2674,6 +2834,10 @@ CONFIG_KEYS = {
     "launch_first": list,
     # 先に起動したものが立ち上がってから SteamVR に進むまで待つ秒数
     "launch_first_wait_sec": (int, float),
+    # VRChat に Steam でログインしたと見なすログの行 (正規表現の一覧)。空・なしなら既定の候補
+    "steam_login_patterns": list,
+    # Steam でのログインが続いたら、この回数で VRChat を起動し直すのをやめて知らせる
+    "steam_login_retry_max": int,
 }
 
 
@@ -2979,6 +3143,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.config_path = config_path
     if args.launch_first is None:
         args.launch_first = list(file.get("launch_first", []))
+    args.steam_login_patterns = [str(p) for p in file.get("steam_login_patterns", []) if str(p).strip()]
+    args.steam_login_retry_max = max(1, int(file.get("steam_login_retry_max", 3)))
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
     if not (args.duration or args.cleanup_only or args.server or args.setup):
@@ -3000,6 +3166,8 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         launch_delay_sec=args.launch_delay,
         launch_first=list(getattr(args, "launch_first", None) or []),
         launch_first_wait_sec=getattr(args, "launch_first_wait", 15.0),
+        steam_login_patterns=list(getattr(args, "steam_login_patterns", None) or []),
+        steam_login_retry_max=getattr(args, "steam_login_retry_max", 3),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,
         registry_baseline=args.registry_baseline,

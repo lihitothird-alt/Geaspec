@@ -53,6 +53,8 @@ python host_agent.py --server https://example.com  # 予約サイトの指示で
   - 画面のないモード（`host_agent.py` をコマンドで動かすとき）では、代わりに黒い覆い（中央に「Geaspec：VRChat を準備しています…」、VR で動き出したら「貸し出し中です」）を出します（`cover_screen.py`）。
 - **キーボードとマウスを止める**: 利用中は、この PC のキーボードとマウスの入力を捨てます（Virtual Desktop からコントローラーで送られる操作も含む）。Win キー・Alt+Tab・Ctrl+Esc・タスクバーのクリックも効きません。管理者権限はいりません。止められないのは Ctrl+Alt+Del だけです（Windows の決まり）。
 - **貸し手の非常停止**: PC の前で、本物のキーボードで **Ctrl + Alt + Shift + F12** を押すと、貸し出しを止めて片づけ、幕を消し、キーボードとマウスを戻します。予約の受付もいったん止まるので（同じ予約がすぐ始まり直さない）、落ち着いたら貸し出しアプリを終了して起動し直すと、待機に戻ります。Virtual Desktop から送られたキーでは止まりません。どうしても止まらないときは Ctrl+Alt+Del →「サインアウト」。
+- **VRChat には「Steam でログイン」させない**: VRChat のログイン画面の「Steam でログイン」は、この PC の Steam（貸し手のアカウント）で入ってしまいます。ボタン自体を隠す公式の方法はないため、VRChat のログ（`output_log_*.txt`）を見張り、Steam で認証した行（`Authenticated via steam`・`Third Party Login: steam`・`Requesting Post auth/steam`・`User Authenticated: … hasEmail: False`）が出たら、VRChat を閉じてログイン情報（`LocalLow\VRChat\VRChat` と `HKCU\Software\VRChat\VRChat`。写真は消さない）を消し、VR モードで起動し直します。予約ページと VR の目の前に「メールアドレス（VRChat アカウント）でログインしてください」と出します。3 回続いたら起動し直すのをやめ、予約ページの「VRChat を起動」で再開します。メールでのログイン（`hasEmail: True`・`Authenticated via vrchat`）は閉じません。
+  - 判定の行は**まだ実機のログで確かめていない候補**です。違っていたら、設定ファイル（`config.json`）の `steam_login_patterns`（正規表現の一覧）で差し替えられます。回数は `steam_login_retry_max`（既定 3）。
 - **VR の中に残り時間**: 利用中は、左手の手首のあたりに「残り 42分」と表示します（左手が見つからないときは視界の左下）。残り 10分・5分・1分になると、目の前に数秒だけお知らせが出ます。SteamVR の上に重ねて表示するので、VRChat のほかの人には見えません。
 - **VRChat の外に出られない**: 借り手が VRChat を閉じると、3 秒後に VR モードでもう一度起動します。利用中は、そのユーザーではタスクマネージャーも開けません（終わると元に戻します）。
 - **クラウド同期フォルダは削除しない**: OneDrive・Dropbox・Google ドライブなどに同期されるフォルダの中にある対象は削除せず、「要確認」として報告します。消すとクラウド側からも消えてしまうためです。借り手のスクリーンショットが残らないよう、**OneDrive と連携していないローカルユーザー**を使ってください。
