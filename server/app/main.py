@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import logging
 import asyncio
+import hashlib
 import hmac
 import re
 import secrets
@@ -198,7 +199,8 @@ def create_app(
     # 表示は枠の終わり (例: 16:00) にして、片づけのぶん早く終わることを「(5分前に終了)」と添える
     templates.env.globals["turnover_minutes"] = settings.turnover_minutes
     templates.env.globals["free_mode"] = settings.free_mode
-    templates.env.globals["asset_version"] = VERSION
+    css_hash = hashlib.sha256((HERE / "static" / "style.css").read_bytes()).hexdigest()[:8]
+    templates.env.globals["asset_version"] = f"{VERSION}-{css_hash}"
     templates.env.globals["indexable"] = indexable
 
     def site_area(request: Request) -> str:
