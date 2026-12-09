@@ -3,13 +3,13 @@
 {% block content %}
 <section class="hero vr-hero" aria-labelledby="hero-title">
   <div class="wrap vr-hero-copy">
-    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Geaspec VR</p>
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>Geaspec VR{% if vr_only and free_mode %} · いま無料で試せます{% endif %}</p>
     <h1 id="hero-title"><span class="ln">ゲーミングPCが</span><span class="ln">なくても、</span><br><span class="ln"><mark class="hl">PC版VRChat</mark>を。</span></h1>
     {% if vr_only %}
     <p class="lead">Quest があれば、<span class="nowrap">ゲーミングPC は借りるだけ。</span><span class="nowrap">遊びたい時間だけ、</span><span class="nowrap">PC版VRChat に入れます。</span></p>
     <div class="cta-row">
       <a class="btn lg" href="/slots">空き枠を見て予約する{% if slot_count %}（{{ slot_count }} 件）{% endif %}<svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-      <a class="btn lg ghost" href="#how">使い方を見る</a>
+      <a class="btn lg ghost" href="#how">試し方を見る</a>
     </div>
     {% else %}
     <p class="lead">Quest ひとつで、だれかのゲーミングPCに<span class="nowrap">インターネット越しに接続。</span><span class="nowrap">遊びたい時間だけ。</span></p>
@@ -51,18 +51,20 @@
 </section>
 {% endif %}
 
-<section class="section" aria-labelledby="how">
+<section class="section" id="how" aria-labelledby="how-title">
   <div class="wrap">
     <div class="section-head vr-center">
-      <h2 id="how">使い方</h2>
+      <p class="vr-section-tag">かんたん 3 ステップ</p>
+      <h2 id="how-title">{% if vr_only %}試し方{% else %}使い方{% endif %}</h2>
+      {% if vr_only %}<p>スマホから登録して予約するだけ。時間になったら Quest からつないですぐ遊べます。</p>{% endif %}
     </div>
     {% if vr_only %}
     <ol class="vr-route">
-      <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-calendar"/></svg></span><h3>1. 予約する</h3><p>空き枠を選ぶだけ。{% if free_mode %}実験中は無料です。{% endif %}</p></li>
+      <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-calendar"/></svg></span><h3>1. 予約する</h3><p>空き枠をえらんで、Meta ユーザー名を入れるだけ。{% if free_mode %}実験中は無料です。{% endif %}</p></li>
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-quest"/></svg></span><h3>2. Quest で Virtual Desktop を開く</h3><p>時間になったら、一覧に出る貸し手の PC を選ぶだけ。</p></li>
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-user"/></svg></span><h3>3. 自分の VRChat でログイン</h3><p><strong>自分の</strong>アカウントで遊べます。時間になると自動で終わり、ログイン情報は消えます。</p></li>
     </ol>
-    <p class="muted small vr-center"><a href="/guide">画像つきの「はじめての方へ」</a></p>
+    <p class="muted small vr-center vr-guide-link"><a href="/guide">画像つきの「はじめての方へ」を見る</a></p>
     {% else %}
     <ol class="vr-route">
       <li><span class="vr-route-num" aria-hidden="true"><svg class="i"><use href="#i-calendar"/></svg></span><h3>予約する</h3><p>空き枠を選ぶだけ。{% if free_mode %}実験中は無料です。{% endif %}</p></li>
@@ -85,6 +87,22 @@
     </div>
   </div>
 </section>
+
+{% if vr_only %}
+<section class="section flush-top" aria-labelledby="book-cta-title">
+  <div class="wrap">
+    <div class="vr-book-cta">
+      <p class="vr-section-tag">まずは試してみる</p>
+      <h2 id="book-cta-title">空いている時間を見て予約する</h2>
+      <p class="muted">アカウント登録から予約まで数分でできます。{% if free_mode %}実験中はすべて無料でお試しいただけます。{% endif %}</p>
+      <div class="cta-row">
+        <a class="btn lg" href="/slots">空き枠を見て予約する{% if slot_count %}（{{ slot_count }} 件）{% endif %}<svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+        {% if not user %}<a class="btn lg ghost" href="/signup">アカウントを作る</a>{% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+{% endif %}
 
 <section class="section flush-top" aria-labelledby="faq">
   <div class="wrap vr-faq">
