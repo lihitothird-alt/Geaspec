@@ -1,8 +1,10 @@
 ﻿<#
-  bridge-on.ps1 と bridge-off.ps1 が共通で使う関数（直接は実行しない）。
+  bridge-on.ps1 / bridge-off.ps1 / precheck.ps1 が共通で使う関数（直接は実行しない）。
 #>
 
 $script:NatName = 'GeaspecVdBridge'
+$script:DefaultTarget = 'lg'
+$script:DefaultTargetIp = '100.107.188.126'
 $script:TailscaleIpPattern = '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.'
 
 function Find-TailscaleExe {
@@ -19,10 +21,172 @@ function Find-TailscaleAdapter {
         Select-Object -First 1
 }
 
+function Get-TailscaleSelfIp {
+    $a = Find-TailscaleAdapter
+    if (-not $a) { return $null }
+    return (Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -match $script:TailscaleIpPattern } |
+        Select-Object -First 1).IPAddress
+}
+
+function Get-PreferredIPv4Address([int]$ifIndex) {
+    $addrs = @(Get-NetIPAddress -InterfaceIndex $ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    if ($addrs.Count -eq 0) { return $null }
+    $nonApipa = $addrs | Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1
+    if ($nonApipa) { return $nonApipa }
+    return ($addrs | Select-Object -First 1)
+}
+
+function Resolve-TailscaleTarget([string]$tsExe, [string]$target, [string]$fallbackIp = '') {
+    if ($target -match $script:TailscaleIpPattern) {
+        return [pscustomobject]@{
+            Ok           = $true
+            Target       = $target
+            Ip           = $target
+            PingArg      = $target
+            FallbackUsed = $false
+            Note         = $null
+        }
+    }
+
+    $prevEap = $ErrorActionPreference
+    $resolved = $null
+    $rc = 1
+    try {
+        $ErrorActionPreference = 'Continue'
+        $resolved = (& $tsExe ip -4 $target 2>$null | Select-Object -First 1)
+        $rc = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $prevEap }
+    if ($rc -eq 0 -and $resolved -and $resolved.Trim() -match '^\d+\.\d+\.\d+\.\d+$') {
+        $ip = $resolved.Trim()
+        return [pscustomobject]@{
+            Ok           = $true
+            Target       = $target
+            Ip           = $ip
+            PingArg      = $target
+            FallbackUsed = $false
+            Note         = $null
+        }
+    }
+
+    if ($fallbackIp -and $fallbackIp -match $script:TailscaleIpPattern) {
+        return [pscustomobject]@{
+            Ok           = $true
+            Target       = $target
+            Ip           = $fallbackIp
+            PingArg      = $fallbackIp
+            FallbackUsed = $true
+            Note         = "名前「$target」を引けなかったため、アドレス $fallbackIp を使って確認します"
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok           = $false
+        Target       = $target
+        Ip           = $null
+        PingArg      = $null
+        FallbackUsed = $false
+        Note         = "「$target」が Tailscale に見つかりません。tailscale status の 2 列目の名前、またはアドレス（例: $script:DefaultTargetIp）を -Target で指定してください。"
+    }
+}
+
+function Parse-TailscalePingLines([string[]]$lines) {
+    $arr = @($lines | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    $direct = @($arr | Where-Object { $_ -match 'pong' -and $_ -notmatch 'DERP' }).Count
+    $derp = @($arr | Where-Object { $_ -match 'pong' -and $_ -match 'via DERP' }).Count
+    $tms = @($arr | ForEach-Object {
+        if ($_ -match 'pong.*in\s+([\d\.]+)\s*ms') { [double]$Matches[1] }
+    })
+    $path = if ($direct -gt 0 -and $derp -eq 0) {
+        'direct（直接）'
+    }
+    elseif ($direct -gt 0) {
+        '最初は DERP、のちに direct'
+    }
+    elseif ($derp -gt 0) {
+        'DERP（中継）'
+    }
+    else {
+        '応答なし'
+    }
+    $avg = if ($tms.Count -gt 0) { ($tms | Measure-Object -Average).Average } else { $null }
+    $max = if ($tms.Count -gt 0) { ($tms | Measure-Object -Maximum).Maximum } else { $null }
+    return [pscustomobject]@{
+        Reachable   = (($direct + $derp) -gt 0)
+        DirectCount = $direct
+        DerpCount   = $derp
+        Path        = $path
+        AvgMs       = $avg
+        MaxMs       = $max
+        Samples     = $tms.Count
+    }
+}
+
+function Test-TailscalePeer([string]$tsExe, [string]$target, [int]$count = 3, [string]$fallbackIp = '') {
+    $prevEap = $ErrorActionPreference
+    $status = ''
+    $statusRc = 1
+    try {
+        $ErrorActionPreference = 'Continue'
+        $status = (& $tsExe status 2>&1 | Out-String)
+        $statusRc = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $prevEap }
+
+    if ($statusRc -ne 0 -or $status -match 'Logged out|NeedsLogin|Tailscale is stopped') {
+        return [pscustomobject]@{
+            Ok       = $false
+            Error    = 'Tailscale にログインしていないか止まっています。タスクバーの Tailscale から Log in / Connect してください。'
+            Status   = $status
+            Resolved = $null
+            Ping     = $null
+            RawLines = @()
+        }
+    }
+
+    $res = Resolve-TailscaleTarget -tsExe $tsExe -target $target -fallbackIp $fallbackIp
+    if (-not $res.Ok) {
+        return [pscustomobject]@{
+            Ok       = $false
+            Error    = $res.Note
+            Status   = $status
+            Resolved = $res
+            Ping     = $null
+            RawLines = @()
+        }
+    }
+
+    $rawLines = @()
+    try {
+        $ErrorActionPreference = 'Continue'
+        $rawLines = @(& $tsExe ping --until-direct=false -c $count $res.PingArg 2>&1 | ForEach-Object { [string]$_ })
+    }
+    finally { $ErrorActionPreference = $prevEap }
+
+    $ping = Parse-TailscalePingLines $rawLines
+    return [pscustomobject]@{
+        Ok       = $ping.Reachable
+        Error    = if ($ping.Reachable) { $null } else { "$target（$($res.Ip)）から tailscale ping の返事がありませんでした。$target の電源と Tailscale がオンか確認してください。" }
+        Status   = $status
+        Resolved = $res
+        Ping     = $ping
+        RawLines = $rawLines
+    }
+}
+
 function Get-AdvertisedRoutes([string]$tsExe) {
     # 失敗したら例外を投げる（「空とみなして上書き」はしない）
-    $raw = & $tsExe debug prefs 2>$null | Out-String
-    if ($LASTEXITCODE -ne 0 -or -not $raw.Trim()) { throw 'tailscale debug prefs が失敗しました' }
+    $prevEap = $ErrorActionPreference
+    $raw = ''
+    $rc = 1
+    try {
+        $ErrorActionPreference = 'Continue'
+        $raw = & $tsExe debug prefs 2>$null | Out-String
+        $rc = $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $prevEap }
+    if ($rc -ne 0 -or -not $raw.Trim()) { throw 'tailscale debug prefs が失敗しました' }
     $prefs = $raw | ConvertFrom-Json
     return @($prefs.AdvertiseRoutes | Where-Object { $_ -and $_ -ne '0.0.0.0/0' -and $_ -ne '::/0' })
 }
@@ -31,7 +195,7 @@ function Set-ForwardingChecked([int]$idx, [string]$value) {
     # 変更して、本当にその値になったかを確かめる。成功なら $true
     try {
         Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Forwarding $value -PolicyStore ActiveStore -ErrorAction Stop
-        $now = [string](Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction Stop).Forwarding
+        $now = [string](Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop).Forwarding
         return ($now -eq $value)
     }
     catch { return $false }
@@ -54,7 +218,7 @@ function Restore-Bridge($s) {
     if ($null -ne $s.SideIfIndex) {
         $prev = [string]$s.SideForwardingPrev; if (-not $prev) { $prev = 'Disabled' }
         $idx = [int]$s.SideIfIndex
-        if (Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue) {
+        if (Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue) {
             if (Set-ForwardingChecked $idx $prev) { Write-Host "  Quest の側（番号 $idx）の IP 転送を $prev に戻しました" }
             else { $ok = $false; Write-Host "  Quest の側（番号 $idx）の IP 転送を $prev に戻せませんでした" -ForegroundColor Red }
         }
@@ -68,7 +232,7 @@ function Restore-Bridge($s) {
     if ($null -ne $s.TsIfIndex) {
         $prev = [string]$s.TsForwardingPrev; if (-not $prev) { $prev = 'Disabled' }
         $idx = [int]$s.TsIfIndex
-        if (-not (Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        if (-not (Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) {
             $ta = Find-TailscaleAdapter
             if ($ta) { Write-Host "  Tailscale の番号が $idx から $($ta.ifIndex) に変わっていました"; $idx = $ta.ifIndex } else { $idx = $null }
         }
@@ -89,7 +253,7 @@ function Restore-Bridge($s) {
             else { $ok = $false; Write-Host '  tailscale set が失敗し、ルート広告を戻せませんでした' -ForegroundColor Red }
         }
         else { $ok = $false; Write-Host '  tailscale.exe が見つからず、ルート広告を戻せませんでした' -ForegroundColor Red }
-        Write-Host '    Tailscale の管理画面（Machines → このノート PC → Edit route settings）で承認したルートも、いらなければ外してください。'
+        Write-Host '    Tailscale の管理画面（Machines → このパソコン → Edit route settings）で承認したルートも、いらなければ外してください。'
     }
     return $ok
 }

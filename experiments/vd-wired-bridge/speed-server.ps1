@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-  速さを測るための「送り手」（lender-pc で、管理者の PowerShell で実行）。
-  precheck.ps1 がつなぎに来たら、10 秒間データを送り続ける。
+  速さを測るための「送り手」（lg / 100.107.188.126 で、管理者の PowerShell で実行）。
+  友だちの PC の precheck.ps1 がつなぎに来たら、10 秒間データを送り続ける。
 
 .DESCRIPTION
-  - Tailscale のアドレス（100.x.x.x）でだけ待ち受ける。
+  - Tailscale のアドレス（100.x.x.x、lg なら 100.107.188.126）でだけ待ち受ける。
   - Windows ファイアウォールに一時的な許可ルール「Geaspec speed test (temp)」を作る
     （ポート 38899、Tailscale のネットワークと自分の Tailscale アドレスあて、相手も Tailscale の範囲 100.64.0.0/10 のときだけ）。
   - 終わるとき（-MaxClients 回送ったあと、または Ctrl+C）にそのルールを消す。
@@ -41,7 +41,7 @@ Write-Host "  (1) ファイアウォールに一時ルール「$RuleName」を�
 Write-Host "  (2) $ip`:$Port で待ち受け、つないできた相手に $Seconds 秒間データを送る（最大 $MaxClients 回）"
 Write-Host "  (3) 終わったらルールを消す（Ctrl+C で途中でやめても消す）"
 Write-Host "  ※ウィンドウの × で閉じないでください（ルールが残ります）。残ったら .\speed-server.ps1 -Cleanup" -ForegroundColor Yellow
-if (-not $Yes) { if ((Read-Host "`n続けますか？ (y/N)") -ne 'y') { Write-Host 'やめました。'; exit 1 } }
+if (-not $Yes) { if ((Read-Host "`n続けますか？ (y/N)").Trim() -ne 'y') { Write-Host 'やめました。'; exit 1 } }
 
 $listener = $null
 try {
@@ -50,7 +50,7 @@ try {
     New-NetFirewallRule -DisplayName $RuleName -Direction Inbound -Protocol TCP -LocalPort $Port -LocalAddress $ip -RemoteAddress '100.64.0.0/10' -InterfaceAlias $ts.Name -Action Allow | Out-Null
     $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Parse($ip)), $Port
     $listener.Start()
-    Write-Host "`n待っています… ノート PC で .\precheck.ps1 を実行してください（やめるときは Ctrl+C。× で閉じない）"
+    Write-Host "`n待っています… 友だちの PC で .\precheck.ps1 を実行してもらってください（やめるときは Ctrl+C。× で閉じない）"
     $buf = New-Object byte[] 65536
     $served = 0
     while ($served -lt $MaxClients) {

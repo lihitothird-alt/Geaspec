@@ -1,43 +1,50 @@
 ﻿<#
 .SYNOPSIS
-  事前チェック（借り手のノート PC で実行。管理者でなくてよい）。
-  Tailscale で lender-pc と「直接」つながるか、往復の遅れ、lender-pc からの速さの目安を表示する。
+  事前チェック（借り手のパソコンで実行。管理者でなくてよい）。
+  Tailscale で lg（100.107.188.126）と「直接」つながるか、往復の遅れ、lg からの速さの目安を表示する。
 
 .DESCRIPTION
-  1. tailscale status（自分がログインしているか、lender-pc が見えるか）
+  1. tailscale status（自分がログインしているか、自分の 100.x アドレスと lg が見えるか）
   2. tailscale netcheck（この回線で直接つながりやすいか）
   3. tailscale ping を 10 回（direct＝直接 か DERP＝中継 か、遅れ）
   4. ふつうの ping を 20 回（平均・最大・失敗の数）
-  5. 速さ：lender-pc で speed-server.ps1 を動かしているときだけ、lender-pc → ノート PC の速さを 10 秒測る
-     （VD の映像は lender-pc の「上り」で送られるので、これが目安になる）
+  5. 速さ：lg で speed-server.ps1 を動かしているときだけ、lg → このパソコン の速さを 10 秒測る
+     （VD の映像は lg の「上り」で送られるので、これが目安になる）
   何も変更しない。
 
 .EXAMPLE
   .\precheck.ps1
-  .\precheck.ps1 -Target lender-pc
+  .\precheck.ps1 -Target lg
+  .\precheck.ps1 -Target 100.107.188.126
 #>
 param(
-    [string]$Target = 'lender-pc',
+    [string]$Target = 'lg',
     [int]$SpeedPort = 38899
 )
 
+. (Join-Path $PSScriptRoot 'bridge-common.ps1')
 function Write-Step($text) { Write-Host "`n== $text ==" -ForegroundColor Cyan }
 
-$tsExe = (Get-Command tailscale.exe -ErrorAction SilentlyContinue).Source
-if (-not $tsExe) { $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'; if (Test-Path $p) { $tsExe = $p } }
+$tsExe = Find-TailscaleExe
 if (-not $tsExe) { Write-Host 'tailscale.exe が見つかりません。Tailscale を入れてください。' -ForegroundColor Red; exit 1 }
 
+$fallbackIp = if ($Target -eq $script:DefaultTarget) { $script:DefaultTargetIp } else { '' }
 $summary = [ordered]@{}
+
+$selfIp = Get-TailscaleSelfIp
+if ($selfIp) { $summary['このパソコンの Tailscale'] = $selfIp }
 
 Write-Step '1. tailscale status'
 $status = & $tsExe status 2>&1 | Out-String
 Write-Host $status
-if ($status -match 'Logged out|NeedsLogin|stopped') { Write-Host 'Tailscale にログインしていないか止まっています。タスクバーの Tailscale から Log in / Connect してください。' -ForegroundColor Red; exit 1 }
+if ($LASTEXITCODE -ne 0 -or $status -match 'Logged out|NeedsLogin|Tailscale is stopped') { Write-Host 'Tailscale にログインしていないか止まっています。タスクバーの Tailscale から Log in / Connect してください。' -ForegroundColor Red; exit 1 }
 
-$targetIp = (& $tsExe ip -4 $Target 2>$null | Select-Object -First 1)
-if (-not $targetIp) { Write-Host "「$Target」が tailnet に見つかりません。名前を確かめて -Target で指定してください（上の一覧の 2 列目が名前）。" -ForegroundColor Red; exit 1 }
-$targetIp = $targetIp.Trim()
+$resolved = Resolve-TailscaleTarget -tsExe $tsExe -target $Target -fallbackIp $fallbackIp
+if (-not $resolved.Ok) { Write-Host $resolved.Note -ForegroundColor Red; exit 1 }
+if ($resolved.Note) { Write-Host "  注：$($resolved.Note)" -ForegroundColor Yellow }
+$targetIp = $resolved.Ip
 Write-Host "→ $Target のアドレス：$targetIp"
+$summary["相手（$Target）のアドレス"] = $targetIp
 
 Write-Step '2. tailscale netcheck（この回線の性質）'
 $nc = & $tsExe netcheck 2>&1 | Out-String
@@ -45,15 +52,13 @@ Write-Host $nc
 if ($nc -match 'MappingVariesByDestIP:\s*true') { Write-Host '  注意：MappingVariesByDestIP が true です。この回線は「直接」になりにくい種類の NAT です（中継 DERP になりやすい）。' -ForegroundColor Yellow }
 if ($nc -match '\* UDP:\s*false') { Write-Host '  注意：UDP が通っていません。ほぼ確実に中継 DERP になります。' -ForegroundColor Yellow }
 
-Write-Step "3. tailscale ping $Target（10 回）"
-$tp = & $tsExe ping --until-direct=false -c 10 $Target 2>&1
+Write-Step "3. tailscale ping $($resolved.PingArg)（10 回）"
+$tp = @(& $tsExe ping --until-direct=false -c 10 $resolved.PingArg 2>&1 | ForEach-Object { [string]$_ })
 $tp | ForEach-Object { Write-Host "  $_" }
-$direct = @($tp | Where-Object { $_ -match 'pong' -and $_ -notmatch 'DERP' }).Count
-$derp = @($tp | Where-Object { $_ -match 'via DERP' }).Count
-$tms = @($tp | ForEach-Object { if ($_ -match 'in ([\d\.]+)\s*ms') { [double]$Matches[1] } })
-$path = if ($direct -gt 0 -and $derp -eq 0) { 'direct（直接）' } elseif ($direct -gt 0) { '最初は DERP、のちに direct' } elseif ($derp -gt 0) { 'DERP（中継）' } else { '応答なし' }
+$parsed = Parse-TailscalePingLines $tp
+$path = $parsed.Path
 $summary['Tailscale の経路'] = $path
-if ($tms.Count -gt 0) { $summary['tailscale ping 平均/最大'] = '{0:N0} ms / {1:N0} ms' -f ($tms | Measure-Object -Average).Average, ($tms | Measure-Object -Maximum).Maximum }
+if ($parsed.Samples -gt 0) { $summary['tailscale ping 平均/最大'] = '{0:N0} ms / {1:N0} ms' -f $parsed.AvgMs, $parsed.MaxMs }
 
 Write-Step "4. ping $targetIp（20 回）"
 $pinger = New-Object System.Net.NetworkInformation.Ping
@@ -70,10 +75,10 @@ if ($rtts.Count -gt 0) {
     $summary['ping 平均/最大/失敗'] = '{0:N0} ms / {1} ms / {2} 回' -f $avg, $max, $lost
 }
 else {
-    $summary['ping 平均/最大/失敗'] = '全部失敗（lender-pc のファイアウォールが ping を止めているかも。tailscale ping の値を使う）'
+    $summary['ping 平均/最大/失敗'] = "全部失敗（$Target のファイアウォールが ping を止めているかも。tailscale ping の値を使う）"
 }
 
-Write-Step "5. lender-pc からの速さ（ポート $SpeedPort）"
+Write-Step "5. $Target からの速さ（ポート $SpeedPort）"
 $mbps = $null
 $client = New-Object System.Net.Sockets.TcpClient
 try {
@@ -93,11 +98,11 @@ try {
     $mbps = ($total * 8 / 1e6) / [Math]::Max($sw.Elapsed.TotalSeconds, 0.001)
     Write-Host ''
     Write-Host ('  {0:N1} MB を {1:N1} 秒で受け取りました → {2:N0} Mbps' -f ($total / 1e6), $sw.Elapsed.TotalSeconds, $mbps)
-    $summary['lender-pc → ノート PC の速さ'] = '{0:N0} Mbps' -f $mbps
+    $summary["$Target → この PC の速さ"] = '{0:N0} Mbps' -f $mbps
 }
 catch {
-    Write-Host "  測れませんでした。lender-pc で speed-server.ps1 を動かしてから、もう一度実行すると測れます。" -ForegroundColor Yellow
-    $summary['lender-pc → ノート PC の速さ'] = '未測定'
+    Write-Host "  測れませんでした。$Target で speed-server.ps1 を動かしてから、もう一度実行すると測れます（速さを測らないならこのままで OK）。" -ForegroundColor Yellow
+    $summary["$Target → この PC の速さ"] = '未測定'
 }
 finally { $client.Close() }
 
@@ -109,3 +114,4 @@ Write-Host '  ◎ direct で平均 20 ms 未満、速さ 80 Mbps 以上 … 実�
 Write-Host '  ○ direct で平均 40 ms 未満、速さ 40 Mbps 以上 … VD のビットレートを下げれば試せます'
 Write-Host '  × DERP（中継）、平均 60 ms 以上、速さ 30 Mbps 未満 … つながってもカクつきます。回線を変えるのがおすすめ'
 if ($path -like 'DERP*') { Write-Host "`n  いまは DERP（中継）です。README の「direct にならないとき」を見てください。" -ForegroundColor Yellow }
+elseif ($path -eq '応答なし') { Write-Host "`n  $Target（$targetIp）から返事がありません。$Target の電源と Tailscale を確認してください。" -ForegroundColor Red }
