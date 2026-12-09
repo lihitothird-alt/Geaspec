@@ -182,9 +182,23 @@ class Booking(Base):
     screenshots_file: Mapped[str] = mapped_column(String(255), default="")
     screenshots_count: Mapped[int] = mapped_column(default=0)
     screenshots_expires_at: Mapped[dt.datetime | None] = mapped_column(default=None)
+    # 予約時の借り手の Meta (Quest) ユーザー名。Virtual Desktop Streamer の設定に使う
+    meta_username: Mapped[str] = mapped_column(String(64), default="")
+    # 貸し手が Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わって「準備済み」にした時刻
+    vd_ready_at: Mapped[dt.datetime | None] = mapped_column(default=None)
 
     slot: Mapped[Slot] = relationship(back_populates="bookings")
     user: Mapped[User] = relationship()
+
+    @property
+    def borrower_meta_username(self) -> str:
+        """この予約の借り手の Meta ユーザー名（古い予約ではユーザー設定にフォールバック）。"""
+        return self.meta_username or (self.user.meta_username if self.user else "")
+
+    @property
+    def vd_ready(self) -> bool:
+        """貸し手が Virtual Desktop Streamer にユーザー名を貼り終わっているか。"""
+        return self.vd_ready_at is not None
 
     @property
     def status_label(self) -> str:

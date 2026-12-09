@@ -37,7 +37,7 @@
       <dl class="kv">
         <dt>PC</dt><dd>{{ booking.slot.host.name }}{% if booking.slot.host.spec_text %}<br><span class="muted small">{{ booking.slot.host.spec_text }}</span>{% endif %}</dd>
         {% if lender %}<dt>貸し手</dt><dd>{% if simple %}{{ lender.display_name }} さん{% else %}<a href="/lenders/{{ lender.id }}">{{ lender.display_name }} さん</a>{% endif %}</dd>{% endif %}
-        <dt>Meta ユーザー名</dt><dd>{{ booking.user.meta_username }}</dd>
+        <dt>Meta ユーザー名</dt><dd>{{ booking.borrower_meta_username }}</dd>
       </dl>
     </div>
     <div class="ticket-stub">
@@ -51,6 +51,17 @@
   <div class="flash error" role="alert">
     <strong>PC からのお知らせ：{{ booking.launch_problem }}</strong>
     {% if booking.status in live_states %}<br>PC が自動でやり直しています。数分たっても VRChat が映らないときは、運営に連絡してください。{% else %}<br>ご不便をおかけしました。運営が確認して、ご連絡します。{% endif %}
+  </div>
+  {% endif %}
+
+  {% if booking.status in live_states and booking.borrower_meta_username %}
+  <div class="vd-status {{ 'ready' if booking.vd_ready else 'waiting' }}" role="status">
+    <svg class="i" aria-hidden="true"><use href="{{ '#i-check' if booking.vd_ready else '#i-clock' }}"/></svg>
+    {% if booking.vd_ready %}
+    <span>貸し手の Virtual Desktop 準備が完了しています（Meta ユーザー名：<strong>{{ booking.borrower_meta_username }}</strong>）</span>
+    {% else %}
+    <span>貸し手が Virtual Desktop にあなたの Meta ユーザー名（<strong>{{ booking.borrower_meta_username }}</strong>）を登録するのを待っています。開始までしばらくお待ちください。</span>
+    {% endif %}
   </div>
   {% endif %}
 

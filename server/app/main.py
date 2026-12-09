@@ -280,10 +280,16 @@ def create_app(
             f"{settings.base_url}/bookings/{booking.id}",
         )
         if host.owner and host.owner.email != booking.user.email:
+            meta = booking.borrower_meta_username
+            meta_text = (
+                f"\n次の人の Meta ユーザー名: {meta}\n"
+                "Geaspec アプリ（またはサイトの「貸し出し」ページ）からコピーして、"
+                "Virtual Desktop Streamer の「Oculus/Meta Username(s)」に貼り、✓ を押してください。\n"
+            ) if meta else "\n"
             send_mail(
                 host.owner.email,
                 f"新しい予約が入りました {when}",
-                f"あなたの PC「{host.name}」に予約が入りました。\n\n日時: {when}\n\n"
+                f"あなたの PC「{host.name}」に予約が入りました。\n\n日時: {when}{meta_text}\n"
                 "時間になると、アプリが自動で準備します。PC の電源を入れ、貸し出し専用のユーザーでサインインしたままにしてください。",
             )
 
@@ -820,30 +826,40 @@ def create_app(
         require_user(request, db)
         return render(request, db, "account.html")
 
+    def safe_account_next(target: str) -> str:
+        """アカウント設定・予約ページの Meta ユーザー名登録から戻ってよいページ。"""
+        if target == "/slots" or re.fullmatch(r"/slots/\d+/confirm(\?until=\d+)?", target):
+            return target
+        return ""
+
     @app.post("/account")
     def account_save(
-        request: Request, meta_username: str = Form(""), nickname: str = Form(""), next: str = Form(""),
+        request: Request, meta_username: str = Form(""), nickname: str | None = Form(None), next: str = Form(""),
         db: Session = Depends(get_db)
     ):
         user = require_user(request, db)
         meta_username = meta_username.strip()
-        nickname = " ".join(nickname.split())
+        back = safe_account_next(next)
         if not META_USERNAME_RE.match(meta_username):
-            return render(
-                request, db, "account.html", status_code=400,
-                error="Meta のユーザー名は英数字と . _ - で 2〜64 文字です",
-            )
-        if len(nickname) > social.NICKNAME_MAX or "@" in nickname:
-            return render(
-                request, db, "account.html", status_code=400,
-                error=f"ニックネームは {social.NICKNAME_MAX} 文字までで、メールアドレスは使えません",
-            )
+            err = "Meta のユーザー名は英数字と . _ - で 2〜64 文字です"
+            if back:
+                flash(request, err, "error")
+                return redirect(back)
+            return render(request, db, "account.html", status_code=400, error=err)
+        if nickname is not None:
+            nickname = " ".join(nickname.split())
+            if len(nickname) > social.NICKNAME_MAX or "@" in nickname:
+                err = f"ニックネームは {social.NICKNAME_MAX} 文字までで、メールアドレスは使えません"
+                if back:
+                    flash(request, err, "error")
+                    return redirect(back)
+                return render(request, db, "account.html", status_code=400, error=err)
+            user.nickname = nickname
         user.meta_username = meta_username
-        user.nickname = nickname
         db.commit()
-        flash(request, "保存しました")
-        # 枠を選んでからここに来た人は、その枠の確認画面へ戻す
-        return redirect(next if re.fullmatch(r"/slots/\d+/confirm", next) else "/slots")
+        flash(request, "Meta ユーザー名を保存しました" if back else "保存しました")
+        # 予約ページや枠の確認画面から来た人は、そのまま戻る
+        return redirect(back or "/slots")
 
     # --- 予約 ---------------------------------------------------------------
 
@@ -885,9 +901,6 @@ def create_app(
     @app.get("/slots/{slot_id}/confirm", response_class=HTMLResponse)
     def confirm_page(slot_id: int, request: Request, until: int = 0, db: Session = Depends(get_db)):
         user = require_user(request, db)
-        if not user.meta_username:
-            flash(request, "先に Meta (Quest) のユーザー名を登録してください", "error")
-            return redirect(f"/account?next=/slots/{slot_id}/confirm")
         if needs_email_check(user):
             flash(request, "予約の前に、メールアドレスの確認をお願いします（届いたメールのリンクを開いてください）", "error")
             return redirect("/slots")
@@ -913,16 +926,24 @@ def create_app(
             play_minutes=int((end_at - start_at).total_seconds() // 60),
             price=services.price_now(slot, now) + sum(s.price_yen for s in chain),
             now_slot=services.is_now_slot(slot, now),
+            needs_meta=not user.meta_username,
         )
 
     @app.post("/slots/{slot_id}/book")
     def book(slot_id: int, request: Request, provider: str = Form(""), until: int = Form(0),
-             db: Session = Depends(get_db)):
+             meta_username: str = Form(""), db: Session = Depends(get_db)):
         user = require_user(request, db)
         if needs_email_check(user):
             flash(request, "予約の前に、メールアドレスの確認をお願いします（届いたメールのリンクを開いてください）", "error")
             return redirect("/slots")
         slot = db.get(Slot, slot_id) or _404()
+        meta_input = meta_username.strip()
+        if not user.meta_username and meta_input:
+            if not META_USERNAME_RE.match(meta_input):
+                flash(request, "Meta のユーザー名は英数字と . _ - で 2〜64 文字です", "error")
+                return redirect(f"/slots/{slot_id}/confirm" + (f"?until={until}" if until else ""))
+            user.meta_username = meta_input
+            db.flush()
         gateways: dict[str, PaymentGateway] = request.app.state.payments
         now = clock.utcnow()
         try:
@@ -944,7 +965,7 @@ def create_app(
             )
         except services.BookingError as exc:
             flash(request, str(exc), "error")
-            return redirect("/account" if not user.meta_username else "/slots")
+            return redirect(f"/slots/{slot_id}/confirm" if not user.meta_username else "/slots")
 
         if booking.amount_yen == 0:
             booking.payment_provider = "free"
@@ -1225,7 +1246,10 @@ def create_app(
         user = require_user(request, db)
         hosts = social.lender_hosts(db, user)
         if not hosts:
-            return render(request, db, "lend.html", hosts=[], followers=[], upcoming=[], finished=[])
+            return render(
+                request, db, "lend.html", hosts=[], followers=[], upcoming=[], finished=[],
+                vd_max_usernames=services.VD_MAX_USERNAMES, over_limit_hosts=[],
+            )
         now = clock.utcnow()
         upcoming = [b for b in social.lender_bookings(db, user, (BookingStatus.CONFIRMED, BookingStatus.ACTIVE))
                     if b.slot.end_at > now]
@@ -1233,11 +1257,32 @@ def create_app(
         followers = social.followers(db, user)
         people = {b.user for b in upcoming + finished} | set(followers)
         ratings = {u.id: social.borrower_rating(db, u) for u in people}
+        over_limit_hosts = []
+        for h in hosts:
+            metas = services.upcoming_meta_usernames([b for b in upcoming if b.slot.host_id == h.id], now)
+            if len(metas) > services.VD_MAX_USERNAMES:
+                over_limit_hosts.append({"host": h, "count": len(metas), "usernames": metas})
         return render(
             request, db, "lend.html", hosts=hosts, followers=followers, upcoming=upcoming, finished=finished,
             ratings=ratings, rating=social.lender_rating(db, user),
             reviewable={b.id for b in finished if social.can_review(db, b, user, now)},
+            vd_max_usernames=services.VD_MAX_USERNAMES, over_limit_hosts=over_limit_hosts,
         )
+
+    @app.post("/lend/bookings/{booking_id}/vd-ready")
+    def lend_mark_vd_ready(
+        booking_id: int, request: Request, ready: int = Form(1), db: Session = Depends(get_db)
+    ):
+        """貸し手が Web の「貸し出し」ページから、Streamer に貼り終わった ✓（準備済み）を切り替える。"""
+        user = require_user(request, db)
+        booking = db.get(Booking, booking_id)
+        if not booking or (booking.slot.host.owner_id != user.id and not is_admin(user)):
+            raise HTTPException(404)
+        if services.mark_vd_ready(db, booking, clock.utcnow(), ready=bool(ready)):
+            flash(request, "Virtual Desktop Streamer の準備済みにしました" if ready else "準備済みを解除しました")
+        else:
+            flash(request, "この予約は準備済みにできません", "error")
+        return redirect("/lend#upcoming")
 
     @app.get("/bookings/{booking_id}/screenshots")
     def booking_screenshots(booking_id: int, request: Request, db: Session = Depends(get_db)):
@@ -2066,9 +2111,47 @@ def create_app(
     def agent_booking_status(booking_id: int, ctx: tuple[Host, Session] = Depends(agent_host)):
         booking = agent_booking(booking_id, ctx)
         return {
-            "booking_id": booking.id, "status": booking.status,
+            "booking_id": booking.id,
+            "status": booking.status,
             # 借り手が予約ページで「VRChat を起動」を押した時刻。変わったら PC のアプリが VR モードで起動する
             "launch_request": booking.launch_requested_at.isoformat() if booking.launch_requested_at else "",
+            "borrower_meta_username": booking.borrower_meta_username,
+            "vd_ready": booking.vd_ready,
+        }
+
+    @app.post("/api/agent/bookings/{booking_id}/vd-ready")
+    async def agent_vd_ready(
+        booking_id: int, request: Request, ctx: tuple[Host, Session] = Depends(agent_host)
+    ):
+        """貸し手が Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わった (準備済み) を受け取る。"""
+        booking = agent_booking(booking_id, ctx)
+        ready = True
+        raw = await request.body()
+        if raw:
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise HTTPException(400, "invalid JSON")
+            if not isinstance(body, dict):
+                raise HTTPException(400, "body must be a JSON object")
+            if "ready" in body:
+                ready = bool(body["ready"])
+        if not services.mark_vd_ready(ctx[1], booking, clock.utcnow(), ready=ready):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "この予約は準備済みにできません",
+                    "status": booking.status,
+                    "vd_ready": booking.vd_ready,
+                },
+                status_code=400,
+            )
+        return {
+            "ok": True,
+            "booking_id": booking.id,
+            "status": booking.status,
+            "vd_ready": booking.vd_ready,
+            "vd_ready_at": services.iso_utc(booking.vd_ready_at) if booking.vd_ready_at else None,
         }
 
     @app.post("/api/agent/bookings/{booking_id}/started")

@@ -22,6 +22,8 @@ TAKEN_STATUSES = (BookingStatus.CONFIRMED, BookingStatus.ACTIVE, BookingStatus.C
 NORMAL_END_REASONS = ("duration_elapsed", "server_cleanup", "server_cancelled")
 # 借りた人が「いま終わる」を押した。早く終わっても、貸し手の都合ではない
 BORROWER_ENDED = "borrower_ended"
+# Virtual Desktop Streamer の「Oculus/Meta Username(s)」に登録できる最大人数
+VD_MAX_USERNAMES = 4
 
 
 class BookingError(Exception):
@@ -283,14 +285,40 @@ def set_hourly_slots(db: Session, host: Host, start: dt.datetime, end: dt.dateti
     return {"added": added, "removed": removed, "errors": errors}
 
 
-def next_booking_payload(booking: Booking | None, now: dt.datetime) -> dict | None:
+def upcoming_meta_usernames(bookings: list[Booking], now: dt.datetime) -> list[str]:
+    """これからの確定済み・利用中の予約に含まれる Meta ユーザー名の一覧（重複なし・開始時刻順）。"""
+    seen: set[str] = set()
+    names: list[str] = []
+    for b in bookings:
+        if b.status not in (BookingStatus.CONFIRMED, BookingStatus.ACTIVE) or b.slot.play_end_at <= now:
+            continue
+        name = b.borrower_meta_username.strip()
+        if not name:
+            continue
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(name)
+    return names
+
+
+def next_booking_payload(
+    booking: Booking | None, now: dt.datetime, upcoming_metas: list[str] | None = None
+) -> dict | None:
     if booking is None:
         return None
+    meta = booking.borrower_meta_username
+    metas = list(upcoming_metas) if upcoming_metas is not None else ([meta] if meta else [])
     return {
         "booking_id": booking.id,
         "starts_at": iso_utc(booking.slot.start_at),
         "ends_at": iso_utc(booking.slot.play_end_at),
         "starts_in_seconds": max(0, int((booking.slot.start_at - now).total_seconds())),
+        "borrower_meta_username": meta,
+        "vd_ready": booking.vd_ready,
+        "vd_ready_at": iso_utc(booking.vd_ready_at) if booking.vd_ready_at else None,
+        "upcoming_meta_usernames": metas,
+        "vd_max_usernames": VD_MAX_USERNAMES,
     }
 
 
@@ -306,12 +334,17 @@ def trial_eligible(db: Session, user: User, now: dt.datetime, hold_minutes: int)
     hold_from = now - dt.timedelta(minutes=hold_minutes)
     conditions = [Booking.user_id == user.id]
     if user.meta_username:
-        conditions.append(func.lower(User.meta_username) == user.meta_username.lower())
+        meta_lower = user.meta_username.lower()
+        conditions.append(func.lower(User.meta_username) == meta_lower)
+        conditions.append(func.lower(Booking.meta_username) == meta_lower)
+    cond = conditions[0]
+    for extra in conditions[1:]:
+        cond = cond | extra
     used = db.scalars(
         select(Booking)
         .join(User, Booking.user_id == User.id)
         .where(Booking.discount_yen > 0)
-        .where(conditions[0] if len(conditions) == 1 else (conditions[0] | conditions[1]))
+        .where(cond)
     ).all()
     for b in used:
         if b.status in TAKEN_STATUSES:
@@ -381,7 +414,7 @@ def create_booking(
     merge_slots(db, slot, chain or [])
     booking = Booking(
         slot=slot, user=user, status=BookingStatus.PENDING_PAYMENT, created_at=now,
-        amount_yen=amount, discount_yen=discount,
+        amount_yen=amount, discount_yen=discount, meta_username=user.meta_username,
     )
     db.add(booking)
     db.commit()
@@ -460,7 +493,8 @@ def _start_payload(booking: Booking, now: dt.datetime, resume: bool) -> dict:
         "booking_id": booking.id,
         "remaining_seconds": max(0, int((booking.slot.play_end_at - now).total_seconds())),
         "starts_in_seconds": max(0, int((booking.slot.start_at - now).total_seconds())),
-        "borrower_meta_username": booking.user.meta_username,
+        "borrower_meta_username": booking.borrower_meta_username,
+        "vd_ready": booking.vd_ready,
         "resume": resume,
     }
 
@@ -496,9 +530,10 @@ def agent_poll(db: Session, host: Host, now: dt.datetime, lead_seconds: int, vpn
                 continue
             if b.slot.start_at - dt.timedelta(seconds=lead_seconds) <= now:
                 return _start_payload(b, now, resume=False)
-        # 次の予約を知らせ、Agent の画面に「あと何分で開始」を出す
+        # 次の予約を知らせ、Agent の画面に「あと何分で開始」と Meta ユーザー名を出す
         upcoming = next((b for b in host_bookings if b.status == BookingStatus.CONFIRMED and b.slot.play_end_at > now), None)
-        return {"action": "none", "next": next_booking_payload(upcoming, now)}
+        metas = upcoming_meta_usernames(host_bookings, now)
+        return {"action": "none", "next": next_booking_payload(upcoming, now, metas)}
     finally:
         db.commit()
 
@@ -531,6 +566,15 @@ def purge_expired_screenshots(db: Session, media_root: Path, now: dt.datetime) -
         db.commit()
         log.info("期限切れのスクリーンショットを %d 件削除しました", len(expired))
     return len(expired)
+
+
+def mark_vd_ready(db: Session, booking: Booking, now: dt.datetime, ready: bool = True) -> bool:
+    """貸し手が Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わったこと (準備済み) を記録する。"""
+    if booking.status not in (BookingStatus.CONFIRMED, BookingStatus.ACTIVE):
+        return False
+    booking.vd_ready_at = now if ready else None
+    db.commit()
+    return True
 
 
 def mark_started(db: Session, booking: Booking, now: dt.datetime) -> None:

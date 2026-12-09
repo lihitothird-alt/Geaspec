@@ -1922,3 +1922,101 @@ body.theme-ai::before, body.theme-gamedev::before { display: none; }
   font-weight: 800;
   letter-spacing: .04em;
 }
+
+/* 予約ページ内の Meta ユーザー名入力カード */
+.meta-inline-card {
+  border-color: color-mix(in srgb, var(--link) 45%, var(--edge));
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  display: grid;
+  gap: 10px;
+}
+.meta-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.meta-inline-head .i { color: var(--link); flex: 0 0 auto; }
+.meta-inline-head h2 { margin: 0; font-size: 1.05rem; }
+.meta-inline-card p { margin: 0; }
+.meta-inline-form { display: grid; gap: 8px; }
+.meta-inline-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: stretch;
+}
+.meta-inline-row input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.meta-inline-row .btn { white-space: nowrap; }
+.meta-change { margin-left: 8px; }
+
+/* 予約詳細・貸し出しページの Virtual Desktop Streamer 準備状態 */
+.vd-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  margin: 14px 0;
+  font-size: .92rem;
+  border: 1px solid var(--edge);
+  background: var(--surface-2);
+}
+.vd-status .i { flex: 0 0 auto; margin-top: 2px; }
+.vd-status.ready {
+  background: color-mix(in srgb, #2fae8a 12%, var(--surface));
+  border-color: color-mix(in srgb, #2fae8a 40%, var(--edge));
+}
+.vd-status.ready .i { color: #2fae8a; }
+.vd-status.waiting {
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--link) 35%, var(--edge));
+}
+.vd-status.waiting .i { color: var(--link); }
+.vd-booking-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.vd-handoff {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--link) 35%, var(--edge));
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface));
+  display: grid;
+  gap: 8px;
+}
+.vd-handoff.is-ready {
+  border-color: color-mix(in srgb, #2fae8a 40%, var(--edge));
+  background: color-mix(in srgb, #2fae8a 8%, var(--surface));
+}
+.vd-handoff p { margin: 0; }
+.vd-handoff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.vd-handoff-row .secret {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  font-size: 1rem;
+  font-weight: 700;
+  word-break: break-all;
+}
+@media (max-width: 520px) {
+  .meta-inline-row { grid-template-columns: 1fr; }
+  .meta-inline-row .btn { width: 100%; justify-content: center; }
+}

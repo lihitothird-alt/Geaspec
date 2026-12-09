@@ -16,9 +16,12 @@ SHOP_LINES = [
     "2026.12.09 20:10:00 Log        -  [Steam] MicroTxnAuthorizationResponse received",
     "2026.12.09 20:10:00 Log        -  Steam InitTxn for order 1234",
     "2026.12.09 20:10:00 Debug      -  [API] Steam purchase started: credits_1200",
+    "2026.12.09 20:10:00 Debug      -  Starting Steam checkout for order 5678",
     "2026.12.09 20:10:00 Debug      -  Starting checkout for VRC+ subscription",
-    "2026.12.09 20:10:00 Debug      -  [Economy] purchase product prod_xxx",
-    "2026.12.09 20:10:00 Debug      -  [Store] Buy listing lst_xxx",
+    "2026.12.09 20:10:00 Debug      -  [Economy] Starting purchase for product prod_xxx",
+    "2026.12.09 20:10:00 Debug      -  [Store] Confirming buy for listing lst_xxx",
+    "2026.12.09 20:10:00 Debug      -  [Store] Checkout started for lst_xxx",
+    "2026.12.09 20:10:00 Debug      -  [Wallet] Initiating transaction for credits",
 ]
 NOT_SHOP = [
     "2026.12.09 20:10:00 Log        -  [SteamVR] Initialized. Connected to oculus",
@@ -31,6 +34,15 @@ NOT_SHOP = [
     "2026.12.09 20:10:00 Log        -  [Marketplace] Fetching purchase history",
     "2026.12.09 20:10:00 Log        -  [Behaviour] Syncing Steam purchases on startup",
     "2026.12.09 20:10:00 Log        -  Checking purchase status for VRChat+ subscription",
+    "2026.12.09 20:10:00 Log        -  Requesting Steam purchase history",
+    "2026.12.09 20:10:00 Log        -  Requesting purchase status for VRChat+ subscription",
+    "2026.12.09 20:10:00 Log        -  Starting Steam purchase history sync",
+    "2026.12.09 20:10:00 Log        -  Confirming purchase status for VRChat+ subscription",
+    "2026.12.09 20:10:00 Log        -  [Store] Purchase manager initialized",
+    "2026.12.09 20:10:00 Log        -  [Store] Purchase manager started",
+    "2026.12.09 20:10:00 Log        -  [Economy] Purchase service initialized",
+    "2026.12.09 20:10:00 Log        -  [Wallet] Starting transaction history sync",
+    "2026.12.09 20:10:00 Log        -  Steam purchase history confirmed",
     "2026.12.09 20:10:00 Log        -  [Steam] Registered MicroTxn callback handler",
     "2026.12.09 20:10:00 Log        -  [Steam] Callback<MicroTxnAuthorizationResponse_t>.Create",
     "2026.12.09 20:10:00 Log        -  [Economy] Purchase history loaded (0 items)",
@@ -87,6 +99,22 @@ class ShopFlowTest(SteamLoginFlowTest):
         self._log(SHOP_LINES[0])
         agent._check_vrchat()
         self.assertEqual(self.problems[-1], h.SHOP_PROBLEM)
+        self._log("2026.12.09 20:11:00 Log        -  User Authenticated: Borrower (usr_y). hasEmail: True; tos: 12")
+        agent._check_vrchat()
+        self.assertEqual(self.problems[-1], "")
+
+    def test_shop_warning_clears_after_email_login_even_when_steam_login_block_off(self):
+        agent = self._agent(steam_login_block=False, shop_block=True)
+        self._log(SHOP_LINES[0])
+        agent._check_vrchat()
+        self.assertEqual(self.problems[-1], h.SHOP_PROBLEM)
+        opened_after_shop = len(self.opened)
+        # steam_login_block=False なので Steam ログイン行では閉じない
+        self._log(STEAM_LINES[0])
+        agent._check_vrchat()
+        self.assertEqual(len(self.opened), opened_after_shop)
+        self.assertEqual(self.problems[-1], h.SHOP_PROBLEM)
+        # メールでログインし直せばショップ警告は消える
         self._log("2026.12.09 20:11:00 Log        -  User Authenticated: Borrower (usr_y). hasEmail: True; tos: 12")
         agent._check_vrchat()
         self.assertEqual(self.problems[-1], "")

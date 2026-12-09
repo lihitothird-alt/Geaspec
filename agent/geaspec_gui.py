@@ -468,9 +468,80 @@ class AgentController:
             end = f"{st.next_ends_at:%H:%M}" if st.next_ends_at else ""
             left = (st.next_starts_at - now).total_seconds()
             when = f"あと {until_text(left)}で" if left > 60 else "まもなく"
+            if st.next_meta_username and not st.next_vd_ready:
+                return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
+                        f"{when}自動で始まります。下の Meta ユーザー名を Streamer に貼ってください", "warn")
+            if st.next_meta_username and st.next_vd_ready:
+                return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
+                        f"{when}自動で始まります（Streamer 準備済み）。PC はつけたままにしてください", "ok")
             return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
                     f"{when}自動で始まります。PC はつけたままにしてください", "ok")
         return "いまの状態", "貸し出しの準備ができています", "Web サイトで貸し出す時間を決めると、予約を受けられます", "ok"
+
+    # --- 次の借り手の Meta ユーザー名 (Virtual Desktop Streamer 手動設定ガイド) ---
+
+    def vd_handoff_state(self) -> dict | None:
+        """次の予約の借り手 Meta ユーザー名と Streamer 準備状態。表示不要なら None。"""
+        st = h.STATUS
+        if self.in_session() or not st.next_booking_id or not st.next_meta_username:
+            return None
+        metas = list(st.upcoming_meta_usernames)
+        count = len(metas) if metas else 1
+        max_users = h.VD_MAX_USERNAMES
+        over_limit = count > max_users
+        if over_limit:
+            limit_note = (
+                f"予約中の借り手が {count} 人います（Virtual Desktop Streamer の上限は最大 {max_users} 人まで）。"
+                "入りきらないときは、使い終わった人の名前を消してから、次の人の名前を貼ってください。"
+            )
+        else:
+            limit_note = (
+                f"Streamer に登録できるのは最大 {max_users} 人までです（カンマ区切り）。"
+                "上限を超えるときは、前の人の名前を消して入れ替えてください。"
+            )
+        return {
+            "booking_id": st.next_booking_id,
+            "meta_username": st.next_meta_username,
+            "ready": bool(st.next_vd_ready),
+            "starts_at": st.next_starts_at,
+            "ends_at": st.next_ends_at,
+            "upcoming_count": count,
+            "max_usernames": max_users,
+            "over_limit": over_limit,
+            "prompt": f"次の人の Meta ユーザー名：{st.next_meta_username}。Streamer に貼ってください",
+            "limit_note": limit_note,
+        }
+
+    def new_booking_notification(self) -> str:
+        """新しい予約が入ったときの通知メッセージ。"""
+        st = h.STATUS
+        if st.next_meta_username and not st.next_vd_ready:
+            return f"次の人の Meta ユーザー名：{st.next_meta_username}。Streamer に貼ってください"
+        return "新しい予約が入りました。時間になると自動で準備します"
+
+    def mark_next_vd_ready(self, ready: bool = True) -> str | None:
+        """次の予約について「Streamer に貼り終わった ✓（準備済み）」をサーバーに返す。失敗時は理由を返す。"""
+        booking_id = h.STATUS.next_booking_id
+        if not booking_id:
+            return "対象の予約がありません"
+        resp = self.client().mark_vd_ready(booking_id, ready=ready)
+        if resp is None:
+            return "予約サイトにつながりませんでした。もう一度押してください"
+        if resp.get("error"):
+            return str(resp["error"])
+        if resp.get("ok"):
+            h.STATUS.next_vd_ready = bool(resp.get("vd_ready", ready))
+            h.log.info(
+                "予約 #%s の Virtual Desktop Streamer 準備状態を「%s」にしました",
+                booking_id,
+                "準備済み" if h.STATUS.next_vd_ready else "未確認",
+            )
+            return None
+        return "準備済みを送れませんでした。もう一度押してください"
+
+    def open_streamer(self) -> str | None:
+        """Virtual Desktop Streamer の設定画面を開く（設定ファイルやレジストリは書き換えない）。"""
+        return h.open_streamer_window(self.cfg.streamer_path)
 
     # --- 画面に出す文章 ---------------------------------------------------
 
@@ -847,6 +918,12 @@ class AgentWindow:
                         bordercolor="#c9d0d1", lightcolor=COLORS["card"], darkcolor=COLORS["card"], **flat)
         style.map("TButton", background=[("disabled", COLORS["bg"]), ("active", COLORS["hover"])],
                   foreground=[("disabled", COLORS["muted"])], bordercolor=[("focus", COLORS["mint"])])
+        # 白いカードの上の補助ボタン (境界が見分けやすいように薄い灰色の面と枠を付ける)
+        style.configure("Card.TButton", font=self.font, padding=(12, 6), background=COLORS["bg"], foreground=COLORS["ink"],
+                        bordercolor="#c9d0d1", lightcolor="#c9d0d1", darkcolor="#c9d0d1", borderwidth=1, relief="solid",
+                        focuscolor=COLORS["mint"])
+        style.map("Card.TButton", background=[("disabled", COLORS["bg"]), ("active", COLORS["hover"])],
+                  foreground=[("disabled", COLORS["muted"])], bordercolor=[("focus", COLORS["mint"])])
         for name, size, pad in (("Primary.TButton", 10, (14, 6)), ("Big.TButton", 12, (20, 10))):
             style.configure(name, font=(family, size, "bold"), padding=pad, background=COLORS["mint"],
                             foreground=COLORS["on_mint"], bordercolor=COLORS["mint"], lightcolor=COLORS["mint"],
@@ -954,9 +1031,12 @@ class AgentWindow:
         self.handle_tray()
         if h.STATUS.new_bookings != self.seen_new_bookings:
             self.seen_new_bookings = h.STATUS.new_bookings
+            note = self.c.new_booking_notification()
             if self.hidden():
-                self.tray.notify("新しい予約が入りました。時間になると自動で準備します")
+                self.tray.notify(note)
             else:
+                if h.STATUS.next_meta_username and not h.STATUS.next_vd_ready:
+                    self.tray.notify(note)
                 self.bring_to_front()
         self.drain_logs()
         if self.closing and not self.c.running():
@@ -1340,6 +1420,41 @@ class HomeView:
                             justify="left", wraplength=520)
         self.sub.pack(fill="x", padx=(40, 18), pady=(2, 16))
 
+        # --- 次の人の Meta ユーザー名 (予約があるときだけ出す。Streamer の設定ファイル等は書き換えない) ---
+        vd = self.vd_card = tk.Frame(self.main, bg=COLORS["card"], highlightbackground=COLORS["warn"],
+                                     highlightthickness=2)
+        vd_top = tk.Frame(vd, bg=COLORS["card"])
+        vd_top.pack(fill="x", padx=18, pady=(12, 4))
+        self.vd_badge = tk.Label(vd_top, text="", font=window.font_bold, fg=COLORS["ink"], bg=COLORS["warn_bg"],
+                                 padx=8, pady=2)
+        self.vd_badge.pack(side="left")
+        self.vd_prompt = tk.Label(vd, text="", font=window.font_bold, fg=COLORS["ink"], bg=COLORS["card"],
+                                  anchor="w", justify="left", wraplength=540)
+        self.vd_prompt.pack(fill="x", padx=18, pady=(4, 6))
+        name_box = tk.Frame(vd, bg=COLORS["bg"], highlightbackground=COLORS["line"], highlightthickness=1)
+        name_box.pack(fill="x", padx=18, pady=(0, 10))
+        self.vd_name_label = tk.Label(name_box, text="", font=(window.font[0], 14, "bold"), fg=COLORS["ink"],
+                                      bg=COLORS["bg"], anchor="w", padx=12, pady=8)
+        self.vd_name_label.pack(side="left", fill="x", expand=True)
+        vd_btns = tk.Frame(vd, bg=COLORS["card"])
+        vd_btns.pack(fill="x", padx=18, pady=(0, 8))
+        self.vd_copy_btn = ttk.Button(vd_btns, text="コピー", style="Primary.TButton", command=self.copy_meta_username)
+        self.vd_copy_btn.pack(side="left")
+        self.vd_ready_btn = ttk.Button(vd_btns, text="貼り終わった ✓", style="Primary.TButton",
+                                       command=self.toggle_vd_ready)
+        self.vd_ready_btn.pack(side="left", padx=(8, 0))
+        self.vd_open_btn = ttk.Button(vd_btns, text="Streamer を開く", style="Card.TButton", command=self.open_streamer)
+        self.vd_open_btn.pack(side="left", padx=(8, 0))
+        self.vd_msg = tk.Label(vd, text="", font=window.font_small, fg=COLORS["muted"], bg=COLORS["card"],
+                               anchor="w", justify="left", wraplength=540)
+        self.vd_limit = tk.Label(vd, text="", font=window.font_small, fg=COLORS["muted"], bg=COLORS["card"],
+                                 anchor="w", justify="left", wraplength=540, padx=10, pady=6)
+        self.vd_limit.pack(fill="x", padx=18, pady=(2, 12))
+        self._vd_sending = False
+        self._vd_copy_reset_id: str | None = None
+        self._vd_current_meta = ""
+        self._vd_current_ready = False
+
         # --- 準備 (自動で確かめる)。全部できていれば 1 行にたたむ。貸し出し中は出さない ---
         checks = self.checks_card = self.card(self.main)
         self.check_head = tk.Label(checks, text="", font=window.font, fg=COLORS["ink"], bg=COLORS["card"], anchor="w",
@@ -1435,6 +1550,40 @@ class HomeView:
         busy = h.STATUS.state in ("session", "cleaning")
         self.web_button.configure(text="予約を Web で見る" if busy else "貸し出す時間を決める（Web サイト）",
                                   style="TButton" if any(state == "ng" for _, state, _ in items) else "Primary.TButton")
+        handoff = c.vd_handoff_state()
+        if handoff is not None:
+            self._vd_current_meta = handoff["meta_username"]
+            self._vd_current_ready = handoff["ready"]
+            ready_now = handoff["ready"]
+            self.vd_card.configure(
+                highlightbackground=COLORS["ok"] if ready_now else COLORS["warn"],
+                highlightthickness=1 if ready_now else 2,
+            )
+            if ready_now:
+                self.vd_badge.configure(text="✓ 準備済み · Virtual Desktop Streamer", fg=COLORS["ok"], bg=COLORS["bg"])
+                self.vd_prompt.configure(
+                    text=nbsp(f"次の人の Meta ユーザー名：{handoff['meta_username']}\nStreamer に設定済みです")
+                )
+                self.vd_copy_btn.configure(style="Card.TButton")
+                if not self._vd_sending:
+                    self.vd_ready_btn.configure(text="未確認に戻す", style="Card.TButton")
+            else:
+                self.vd_badge.configure(text="Streamer に設定してください", fg=COLORS["ink"], bg=COLORS["warn_bg"])
+                self.vd_prompt.configure(text=nbsp(handoff["prompt"].replace("。", "。\n", 1)))
+                self.vd_copy_btn.configure(style="Primary.TButton")
+                if not self._vd_sending:
+                    self.vd_ready_btn.configure(text="貼り終わった ✓", style="Primary.TButton")
+            self.vd_name_label.configure(text=handoff["meta_username"])
+            if handoff["over_limit"]:
+                self.vd_limit.configure(text=nbsp("⚠ " + handoff["limit_note"]), fg=COLORS["ink"], bg=COLORS["warn_bg"])
+            else:
+                self.vd_limit.configure(text=nbsp(handoff["limit_note"]), fg=COLORS["muted"], bg=COLORS["card"])
+            if not self.vd_card.winfo_ismapped():
+                target = self.checks_card if self.checks_card.winfo_ismapped() else self.guard_card
+                self.vd_card.pack(fill="x", padx=18, pady=(0, 12), before=target)
+        elif self.vd_card.winfo_ismapped():
+            self.vd_card.pack_forget()
+            self._set_vd_msg("")
         if busy == bool(self.checks_card.winfo_ismapped()):
             if busy:
                 self.checks_card.pack_forget()
@@ -1466,6 +1615,78 @@ class HomeView:
                 self.check_body.pack(fill="x")
             else:
                 self.check_body.pack_forget()
+
+    def _set_vd_msg(self, text: str, tone: str = "muted") -> None:
+        self.vd_msg.configure(text=nbsp(text) if text else "", fg=COLORS.get(tone, COLORS["muted"]))
+        if text:
+            if not self.vd_msg.winfo_ismapped():
+                self.vd_msg.pack(fill="x", padx=18, pady=(0, 6), before=self.vd_limit)
+        elif self.vd_msg.winfo_ismapped():
+            self.vd_msg.pack_forget()
+
+    def copy_meta_username(self) -> None:
+        name = self._vd_current_meta
+        if not name:
+            return
+        try:
+            self.w.root.clipboard_clear()
+            self.w.root.clipboard_append(name)
+            self.w.root.update_idletasks()
+        except self.w.tk.TclError:
+            self._set_vd_msg("コピーできませんでした。上の名前を手で選択してください", "bad")
+            return
+        self.vd_copy_btn.configure(text="コピーしました ✓")
+        self._set_vd_msg(
+            "コピーしました。Virtual Desktop Streamer の「Oculus/Meta Username(s)」に貼って SAVE を押してください",
+            "ok",
+        )
+        if self._vd_copy_reset_id is not None:
+            try:
+                self.w.root.after_cancel(self._vd_copy_reset_id)
+            except self.w.tk.TclError:
+                pass
+        self._vd_copy_reset_id = self.w.root.after(2500, self._reset_copy_button)
+
+    def _reset_copy_button(self) -> None:
+        self._vd_copy_reset_id = None
+        if self.vd_copy_btn.winfo_exists():
+            self.vd_copy_btn.configure(text="コピー")
+
+    def toggle_vd_ready(self) -> None:
+        if self._vd_sending:
+            return
+        target = not self._vd_current_ready
+        self._vd_sending = True
+        self.vd_ready_btn.state(["disabled"])
+        self.vd_ready_btn.configure(text="送信中…")
+        self._set_vd_msg("")
+
+        def done(error, exc) -> None:
+            self._vd_sending = False
+            if not self.frame.winfo_exists():
+                return
+            self.vd_ready_btn.state(["!disabled"])
+            err = str(exc) if exc else error
+            if err:
+                self._set_vd_msg(err, "bad")
+            else:
+                self._set_vd_msg(
+                    "サーバーに「準備済み」を送りました" if target else "準備済みを解除しました",
+                    "ok" if target else "muted",
+                )
+            self.update_status()
+
+        self.w.run_async(lambda: self.w.c.mark_next_vd_ready(target), done)
+
+    def open_streamer(self) -> None:
+        err = self.w.c.open_streamer()
+        if err:
+            self._set_vd_msg(err, "bad")
+        else:
+            self._set_vd_msg(
+                "Virtual Desktop Streamer を開きました。「Oculus/Meta Username(s)」に貼って SAVE を押してください",
+                "muted",
+            )
 
     def fix_action(self, label: str):
         """その行で直せるもの (押すと開く)。"""
