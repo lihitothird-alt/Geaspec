@@ -9,7 +9,8 @@
   2. 何を変えるかを最初にすべて表示し、y を入力したときだけ変更する。
   3. 変更した内容は bridge-state.json に保存し、bridge-off.ps1 で元に戻す。
   4. 途中で失敗したり Ctrl+C で中断したりしたら、その場で自動的に元に戻す。
-  5. IP 転送は「いまだけ」（ActiveStore）に書くので、再起動や USB の抜き差しでも消える。
+  5. IP 転送は「いまだけ」（ActiveStore）に書くので再起動で消えるが、
+     Windows の NAT（GeaspecVdBridge）は再起動しても残るため、終了時は必ず bridge-off.ps1 で消す。
   秘密の値（鍵・パスワード・ユーザー名）は使わないし、保存もしない。
 
   安全のため、次のネットワークは Quest の側として選べない：
@@ -58,11 +59,11 @@ function Get-NetworkPrefix([string]$ip, [int]$len) {
     return ('{0}/{1}' -f ([System.Net.IPAddress]::new($net)).ToString(), $len)
 }
 
-$VpnPattern = 'WireGuard|OpenVPN|TAP-Windows|Wintun|ZeroTier|Cisco|AnyConnect|FortiClient|Fortinet|GlobalProtect|PANGP|NordLynx|Juniper|Pulse|SonicWall|VPN'
+$VpnPattern = $script:VpnPattern
 
 function Test-SideAdapterAllowed($a) {
     # Quest の側として選んでよいか。だめなら理由（文字列）、よければ $null
-    if ($a.InterfaceDescription -like 'Tailscale*' -or $a.Name -like 'Tailscale*') { return 'Tailscale のネットワークです' }
+    if (Test-IsTailscaleAdapter $a) { return 'Tailscale のネットワークです' }
     if ($a.Name -like 'vEthernet*' -or $a.InterfaceDescription -like 'Hyper-V*') { return 'vEthernet（WSL・Hyper-V）のネットワークです' }
     if ($a.InterfaceDescription -match $VpnPattern -or $a.Name -match $VpnPattern) { return 'VPN のネットワークのようです' }
     $def = Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue
@@ -156,17 +157,21 @@ if (-not $sideAdapter) {
     if (-not $sideAdapter) { Stop-WithMessage "番号 $n のネットワークはありません。" }
 }
 
+if ($sideAdapter.Status -ne 'Up') {
+    Stop-WithMessage "「$($sideAdapter.Name)」（番号 $($sideAdapter.ifIndex)）はいまつながっていません（状態: $($sideAdapter.Status)）。.\adapters.ps1 で Status が Up の番号を確かめてください。何も変えていません。"
+}
+
 $why = Test-SideAdapterAllowed $sideAdapter
 if ($why) { Stop-WithMessage "「$($sideAdapter.Name)」（$($sideAdapter.InterfaceDescription)）は選べません：$why。.\adapters.ps1 で USB をつないだあとに新しく出た番号を確かめてください。" }
 
 $sideAddr = Get-PreferredIPv4Address $sideAdapter.ifIndex
-if (-not $sideAddr) { Stop-WithMessage "「$($sideAdapter.Name)」に IPv4 アドレスがありません。USB のときは README の A-2「インターネット接続の共有」を先に行ってください。" }
+if (-not $sideAddr) { Stop-WithMessage "「$($sideAdapter.Name)」に IPv4 アドレスがありません。杉井さんに相談してください（必要なら『インターネット接続の共有』を先に行います）。何も変えていません。" }
 $sidePrefix = Get-NetworkPrefix $sideAddr.IPAddress $sideAddr.PrefixLength
 Write-Host ("  選びました: {0}（{1}、番号 {2}、アドレス {3}、範囲 {4}）" -f $sideAdapter.Name, $sideAdapter.InterfaceDescription, $sideAdapter.ifIndex, $sideAddr.IPAddress, $sidePrefix)
 
 if ($sideAddr.IPAddress -like '169.254.*') {
     Write-Host '  注意：アドレスが 169.254.x.x です。これは「相手からアドレスをもらえていない」しるしです。' -ForegroundColor Yellow
-    Write-Host '        README の A-2「インターネット接続の共有」をしてから、もう一度実行するのがおすすめです。' -ForegroundColor Yellow
+    Write-Host '        いったん止めて杉井さんに相談するのがおすすめです（必要なら『インターネット接続の共有』を行います）。' -ForegroundColor Yellow
     if (-not $Yes) {
         $a = Read-Host '  それでも続けますか？ (y/N)'
         if ($a.Trim() -ne 'y') { Stop-WithMessage 'やめました。何も変えていません。' }
@@ -185,8 +190,8 @@ if ($Mode -eq 'Nat') {
         $existing | Format-Table Name, InternalIPInterfaceAddressPrefix -AutoSize | Out-String | Write-Host
         Stop-WithMessage 'Hyper-V や Docker などが使っている可能性があります。-Mode Route を試すか、その NAT を止めてからにしてください。'
     }
-    # WSL2 や Hyper-V の Default Switch は Get-NetNat に出ない NAT を使うことがある
-    $conf = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.Name -like 'vEthernet*' -or (($_.InterfaceDescription -match $VpnPattern) -and $_.InterfaceDescription -notlike 'Tailscale*')) })
+    # WSL2（Windows 11 では Hidden 属性）や Hyper-V の Default Switch、他 VPN は NAT とぶつかることがある
+    $conf = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { Test-IsConflictAdapter $_ })
     if ($conf.Count -gt 0) {
         Write-Host '  NAT とぶつかるかもしれないネットワークが動いています：' -ForegroundColor Yellow
         $conf | ForEach-Object { Write-Host ('    {0}（{1}）' -f $_.Name, $_.InterfaceDescription) }
@@ -207,7 +212,7 @@ Write-Step '3. これから次のことをします'
 Write-Host ("  つなぐ相手：{0}（{1}、Tailscale の経路：{2}）" -f $Target, $targetIp, $targetPath)
 Write-Host ("  (1) IP 転送を「有効」にする（いまだけ。再起動や抜き差しで消える）：{0}（今: {1}）と {2}（今: {3}）" -f $sideAdapter.Name, $sideIf.Forwarding, $tsAdapter.Name, $tsIf.Forwarding)
 if ($Mode -eq 'Nat') {
-    Write-Host ("  (2) Windows の NAT を作る：New-NetNat -Name {0} -InternalIPInterfaceAddressPrefix {1}" -f $NatName, $sidePrefix)
+    Write-Host ("  (2) Windows の NAT を作る：New-NetNat -Name {0} -InternalIPInterfaceAddressPrefix {1}（再起動しても残るため、終わったら必ず .\bridge-off.ps1 で消す）" -f $NatName, $sidePrefix)
     Write-Host ("      → Quest から {0}（{1}）への通信は、このパソコンの Tailscale アドレス（{2}）から来たように見えます。" -f $Target, $targetIp, $tsIp)
 }
 else {

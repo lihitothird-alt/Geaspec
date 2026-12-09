@@ -6,6 +6,20 @@ $script:NatName = 'GeaspecVdBridge'
 $script:DefaultTarget = 'lg'
 $script:DefaultTargetIp = '100.107.188.126'
 $script:TailscaleIpPattern = '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.'
+$script:VpnPattern = 'WireGuard|OpenVPN|TAP-Windows|Wintun|ZeroTier|Cisco|AnyConnect|FortiClient|Fortinet|GlobalProtect|PANGP|NordLynx|Juniper|Pulse|SonicWall|VPN'
+
+function Test-IsTailscaleAdapter($a) {
+    return ($a.InterfaceDescription -like 'Tailscale*' -or $a.Name -like 'Tailscale*')
+}
+
+function Test-IsConflictAdapter($a) {
+    # NAT と衝突しうる仮想ネットワーク（WSL2 / Hyper-V / Tailscale 以外の VPN）か判定する
+    if (-not $a -or $a.Status -ne 'Up') { return $false }
+    if (Test-IsTailscaleAdapter $a) { return $false }
+    if ($a.Name -like 'vEthernet*' -or $a.InterfaceDescription -like 'Hyper-V*') { return $true }
+    if ($a.InterfaceDescription -match $script:VpnPattern -or $a.Name -match $script:VpnPattern) { return $true }
+    return $false
+}
 
 function Find-TailscaleExe {
     $c = Get-Command tailscale.exe -ErrorAction SilentlyContinue
@@ -248,8 +262,19 @@ function Restore-Bridge($s) {
         $ts = Find-TailscaleExe
         $prevRoutes = @($s.PrevRoutes | Where-Object { $_ }) -join ','
         if ($ts) {
-            & $ts set ("--advertise-routes=" + $prevRoutes)
-            if ($LASTEXITCODE -eq 0) { Write-Host "  Tailscale のルート広告を前の状態（$(if ($prevRoutes) { $prevRoutes } else { 'なし' })）に戻しました" }
+            $prevEap = $ErrorActionPreference
+            $rc = 1
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $ts set ("--advertise-routes=" + $prevRoutes)
+                $rc = $LASTEXITCODE
+            }
+            catch {
+                $rc = 1
+                Write-Host "  tailscale set の実行中にエラーが出ました：$($_.Exception.Message)" -ForegroundColor Red
+            }
+            finally { $ErrorActionPreference = $prevEap }
+            if ($rc -eq 0) { Write-Host "  Tailscale のルート広告を前の状態（$(if ($prevRoutes) { $prevRoutes } else { 'なし' })）に戻しました" }
             else { $ok = $false; Write-Host '  tailscale set が失敗し、ルート広告を戻せませんでした' -ForegroundColor Red }
         }
         else { $ok = $false; Write-Host '  tailscale.exe が見つからず、ルート広告を戻せませんでした' -ForegroundColor Red }

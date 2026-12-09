@@ -113,5 +113,5 @@ Write-Host "`n見方の目安："
 Write-Host '  ◎ direct で平均 20 ms 未満、速さ 80 Mbps 以上 … 実験に向いています'
 Write-Host '  ○ direct で平均 40 ms 未満、速さ 40 Mbps 以上 … VD のビットレートを下げれば試せます'
 Write-Host '  × DERP（中継）、平均 60 ms 以上、速さ 30 Mbps 未満 … つながってもカクつきます。回線を変えるのがおすすめ'
-if ($path -like 'DERP*') { Write-Host "`n  いまは DERP（中継）です。README の「direct にならないとき」を見てください。" -ForegroundColor Yellow }
+if ($path -like 'DERP*') { Write-Host "`n  いまは DERP（中継）です。杉井さんに伝えてください（回線を変えると direct になることがあります）。" -ForegroundColor Yellow }
 elseif ($path -eq '応答なし') { Write-Host "`n  $Target（$targetIp）から返事がありません。$Target の電源と Tailscale を確認してください。" -ForegroundColor Red }
