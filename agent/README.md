@@ -59,6 +59,8 @@ python host_agent.py --server https://example.com  # 予約サイトの指示で
   1. **貸し手の設定**（手順書）：貸し出し用の Steam アカウントに支払い方法・残高を入れない。VRChat の Steam オーバーレイをオフにする。アプリは `localconfig.vdf` を**読むだけ**で確かめ、「準備のチェック」と貸し出しの記録で知らせます。Steam は動いている間この設定をメモリに持ち、終わるときに書き戻すので、アプリからは書き換えません（効かないうえ、貸し手の Steam の設定を壊すおそれがあるため）。
   2. **ログの見張り**：VRChat のログに購入の行（`MicroTxn`・`InitTxn`・`Steam … purchase/transaction`・`checkout … VRC+/credits` など。**まだ実機で確かめていない候補**で、`config.json` の `shop_patterns` で差し替えられる）が出たら、VRChat を閉じて起動し直し、予約ページと VR の目の前に「ショップは使えません」と出します。3 回続いたら止めます。
   3. **Steam の購入の画面を閉じる**ことはしていません。購入の確認は VRChat の中（Steam オーバーレイ）や SteamVR の中に出るので、ウィンドウとして見分けられず、steamwebhelper の画面を名前で閉じると、関係ない Steam の画面（ログイン・フレンドなど）まで壊すおそれがあるためです。SteamVR のメニュー（ダッシュボード）は貸し出し中は止めてあります。
+- **SteamVR と Virtual Desktop Streamer は力ずくで止めない**: 片づけ（と準備・VRChat の起動の前）で、VRChat はすぐに終わらせますが、SteamVR は `vrmonitor`（SteamVR の画面）に「閉じて」（`WM_CLOSE`、右上の × と同じ）を送り、`vrserver`・`vrcompositor` などが自分で終わるのを待ちます。VD Streamer・ALVR も同じく先に「閉じて」を送ります。`graceful_close_sec`（既定 20 秒）待っても終わらないものだけ、最後の手段として力ずくで終わらせ、記録に「力ずくで終了しました」と残します。力ずくで止めた SteamVR は次の起動でセーフモードになり VD のドライバを止めることがあるので、次の準備（と VRChat の起動の前）で毎回 `steamvr.vrsettings` を確かめて戻します。**VirtualDesktop.Service（Windows のサービス）は止めません**（PC が VD の一覧に出るのに使うため）。
+  - VD Streamer は**予約ごとに新しく起動**します（準備で閉じ、開始で起動し直す）。予約のない間は動かしていないので、何時間も動きっぱなしの Streamer に頼ることはありません。数時間たつと VD の一覧に出なくなった件は、これまで片づけで Streamer と SteamVR を力ずくで終わらせていたため、VD のサービスとの話がきれいに終わらなかったことが考えられます。
 - **VR の中に残り時間**: 利用中は、左手の手首のあたりに「残り 42分」と表示します（左手が見つからないときは視界の左下）。残り 10分・5分・1分になると、目の前に数秒だけお知らせが出ます。SteamVR の上に重ねて表示するので、VRChat のほかの人には見えません。
 - **VRChat の外に出られない**: 借り手が VRChat を閉じると、3 秒後に VR モードでもう一度起動します。利用中は、そのユーザーではタスクマネージャーも開けません（終わると元に戻します）。
 - **クラウド同期フォルダは削除しない**: OneDrive・Dropbox・Google ドライブなどに同期されるフォルダの中にある対象は削除せず、「要確認」として報告します。消すとクラウド側からも消えてしまうためです。借り手のスクリーンショットが残らないよう、**OneDrive と連携していないローカルユーザー**を使ってください。
@@ -101,7 +103,7 @@ Windows のスタートアップやタスクスケジューラに登録してお
 | 段階 | 内容 |
 | --- | --- |
 | `check_vpn` | `--vpn-interface` で指定した VPN が有効か確認。無効なら何もせず終了（終了コード 2） |
-| `prepare_session` | デスクトップを覆い、VRChat → SteamVR → ストリーマーの順にプロセスを終了し、痕跡を全削除 |
+| `prepare_session` | デスクトップを覆い、VRChat → SteamVR → ストリーマーの順にプロセスを終了し（SteamVR とストリーマーはまず正規の方法で閉じる）、痕跡を全削除 |
 | `start_session` | SteamVR のメニューを止め、キーボードとマウスを止めてから、ストリーマー（既定は Virtual Desktop）を起動。SteamVR は起動しない |
 | `wait_for_session` | 指定時間まで待機。借り手の Quest がつながったら（`VirtualDesktop.Server.exe`、または予約ページの「VRChat を起動」）VR モードの VRChat を起動し、VRChat のログ（`[SteamVR] Initialized` / `Could not initialize OpenVR`）で VR になったか確かめて、だめなら起動し直す（最大 3 回）。ほかのゲームやアプリは閉じる。残り 30/10/5/1 分でログ |
 | `cleanup_session` | 覆ったまま、再度プロセスを終了し、痕跡を全削除。レポートを保存。最後に覆いを消す（途中で失敗しても必ず消す） |

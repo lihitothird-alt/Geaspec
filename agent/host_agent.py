@@ -227,6 +227,8 @@ class AgentConfig:
     # VR の中 (左手首) に残り時間を出す
     vr_timer: bool = True
     kill_timeout_sec: float = 10.0
+    # SteamVR・ストリーマーを正規の方法で閉じてから、自分で終わるのを待つ最長の秒数 (過ぎたら力ずく)
+    graceful_close_sec: float = 20.0
     vpn_interface: str | None = None
     # Geaspec AI の試作: この PC の AI (Ollama) を貸すか (貸す人が設定で選ぶ。最初は貸さない)
     ai_share: bool = False
@@ -432,6 +434,88 @@ def kill_processes(
             errors.append(msg)
             log.error(msg)
     return errors
+
+
+WM_CLOSE = 0x0010
+# SteamVR を閉じる合図を送る先 (SteamVR の画面。閉じると vrserver・vrcompositor なども自分で終わる)
+STEAMVR_MONITOR = "vrmonitor.exe"
+
+
+def post_close_to_windows(pids: Iterable[int]) -> int:
+    """pids のプロセスの、いちばん上のウィンドウに「閉じて」(WM_CLOSE) を送る。送った数を返す。
+
+    右上の × を押したのと同じで、アプリが自分で後片づけをして終わる (力ずくの TerminateProcess ではない)。
+    Windows 以外・ウィンドウのないプロセスでは何もしない。
+    """
+    if sys.platform != "win32":
+        return 0
+    from ctypes import wintypes
+
+    wanted = set(pids)
+    if not wanted:
+        return 0
+    user32 = ctypes.windll.user32
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    sent = [0]
+
+    def on_window(hwnd, _lparam):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in wanted and user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+            sent[0] += 1
+        return True
+
+    user32.EnumWindows(enum_proc(on_window), 0)
+    return sent[0]
+
+
+def _find_processes(names: Iterable[str]) -> list[psutil.Process]:
+    wanted = {n.lower() for n in names}
+    found = []
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if (proc.info.get("name") or "").lower() in wanted:
+                found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return found
+
+
+def close_processes(names: Iterable[str], timeout: float, dry_run: bool = False,
+                    signal_names: Iterable[str] | None = None,
+                    closer: Callable[[Iterable[int]], int] = post_close_to_windows) -> tuple[list[str], list[str]]:
+    """名前が一致するプロセスを、まず正規の方法で閉じ、timeout 秒待っても終わらないものだけ力ずくで終わらせる。
+
+    signal_names: 閉じる合図を送る相手 (省略時は names 全部)。SteamVR は vrmonitor に送れば、ほかも自分で終わる。
+    返り値: (失敗の内容, 力ずくで終わらせたプロセス名)。
+    """
+    names = tuple(names)
+    targets = _find_processes(names)
+    if not targets:
+        return [], []
+    if dry_run:
+        for proc in targets:
+            log.info("[dry-run] 閉じる対象: %s (pid=%s)", proc.info.get("name"), proc.pid)
+        return [], []
+    signal = {n.lower() for n in (signal_names or names)}
+    pids = [p.pid for p in targets if (p.info.get("name") or "").lower() in signal]
+    label = ", ".join(sorted({p.info.get("name") or "?" for p in targets}))
+    try:
+        sent = closer(pids)
+    except Exception as exc:  # noqa: BLE001 - 合図を送れなくても、最後は力ずくで終わらせる
+        log.warning("閉じる合図を送れませんでした (%s): %s", label, exc)
+        sent = 0
+    log.info("プロセスを閉じます (正規の終了・ウィンドウ %d 個に合図): %s", sent, label)
+    _, alive = psutil.wait_procs(targets, timeout=timeout if sent else min(timeout, 1.0))
+    if not alive:
+        log.info("自分で終わりました: %s", label)
+        return [], []
+    forced = sorted({p.info.get("name") or "?" for p in alive})
+    log.warning("%.0f 秒待っても終わらないため、力ずくで終了します: %s", timeout, ", ".join(forced))
+    errors = kill_processes(forced, timeout, dry_run)
+    return errors, forced
 
 
 def is_safe_wipe_target(path: Path) -> bool:
@@ -1648,7 +1732,7 @@ class HostAgent:
         # SteamVR が動き出す前に、VR の中のメニュー (Steam のストアやライブラリに行ける) を止める。
         # 止められないまま貸すと、借りた人が貸し手の Steam を触れてしまうので、貸し出しを始めない
         if self._guards_steam():
-            kill_processes(STEAMVR_PROCESSES, self.cfg.kill_timeout_sec, False)
+            self._close_steamvr()
             self._recover_vd_steamvr_driver()
             problems = self.steamvr_lock.apply()
             if problems:
@@ -2244,9 +2328,35 @@ class HostAgent:
     # --- 内部処理 --------------------------------------------------------
 
     def _terminate_all(self) -> None:
-        streamer = STREAMERS[self.cfg.streamer]["processes"]
-        for group in (VRCHAT_PROCESSES, STEAMVR_PROCESSES, streamer):
-            self.errors += kill_processes(group, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        """VRChat → SteamVR → ストリーマーの順に閉じる。
+
+        VRChat は借り手のデータを残さないため、すぐに終わらせる。SteamVR とストリーマー (VD Streamer・ALVR) は
+        力ずくで終わらせると、SteamVR がセーフモードで VD のドライバを止めたり、VD が次につながらなくなったりするので、
+        まず正規の方法で閉じ (SteamVR は vrmonitor に「閉じて」を送る)、終わらないときだけ力ずくで終わらせる。
+        VirtualDesktop.Service (Windows のサービス) は止めない。
+        """
+        self.errors += kill_processes(VRCHAT_PROCESSES, self.cfg.kill_timeout_sec, self.cfg.dry_run)
+        self._close_steamvr()
+        streamer = STREAMERS[self.cfg.streamer]
+        errors, forced = close_processes(streamer["processes"], self.cfg.graceful_close_sec, self.cfg.dry_run)
+        self.errors += errors
+        if forced:
+            self.warnings.append(f"{streamer['label']} が自分で終わらなかったので、力ずくで終了しました")
+
+    def _close_steamvr(self) -> None:
+        """SteamVR を正規の方法で閉じる (vrmonitor に合図 → vrserver・vrcompositor が自分で終わるのを待つ)。
+
+        力ずくで終わらせたときは、次に SteamVR が立ち上がるときにセーフモードで VD のドライバが止められることがあるので、
+        記録に残す (次の準備・VRChat の起動の前に recover_vd_steamvr_driver で必ず戻す)。
+        """
+        errors, forced = close_processes(STEAMVR_PROCESSES, self.cfg.graceful_close_sec, self.cfg.dry_run,
+                                         signal_names=(STEAMVR_MONITOR,))
+        self.errors += errors
+        if forced:
+            msg = "SteamVR が自分で終わらなかったので、力ずくで終了しました（次の準備で VD のドライバを戻します）"
+            log.warning(msg)
+            if msg not in self.warnings:
+                self.warnings.append(msg)
 
     def _wipe_all(self) -> None:
         for target in self.cfg.wipe_targets:
