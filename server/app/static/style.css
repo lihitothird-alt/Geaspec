@@ -2169,22 +2169,88 @@ body.theme-vr {
   border-bottom: 1px solid var(--line);
   box-shadow: 0 2px 10px rgba(24, 52, 68, .04);
 }
-.logo { font-family: var(--font-round); font-weight: 800; font-size: 1.08rem; }
-.logo-sub {
-  padding: 2px 8px;
+.site-header .header-inner {
+  max-width: none;
+  width: 100%;
+  margin-inline: 0;
+  padding-inline: 28px;
+}
+.logo-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-round);
+  font-weight: 800;
+  font-size: 1.08rem;
+  line-height: 1;
+}
+.logo-mark {
+  display: block;
+  flex: none;
+}
+.logo-sub, a.logo-sub {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-left: 0;
+  padding: 4px 9px;
   border-radius: 999px;
   font-family: var(--font-round);
   font-weight: 700;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+.staging-badge {
+  justify-content: center;
+  margin-left: 0;
+  padding: 4px 9px;
+  line-height: 1.2;
+}
+.nav-desktop {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.nav-desktop form.inline {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
 }
 .nav-link, button.nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border-radius: 999px;
   padding: 0 14px;
   font-family: var(--font-round);
   font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+.nav-link .i, button.nav-link .i, .btn .i {
+  display: block;
+  flex: none;
+  vertical-align: middle;
+}
+.nav-desktop .nav-link.logout {
+  min-height: 40px;
+  padding: 0 16px;
+  margin-left: 6px;
 }
 .menu > summary {
   width: 44px;
   height: 44px;
+  padding: 0;
   border-radius: 12px;
   border: 1.5px solid var(--edge);
   background: var(--surface);
@@ -2195,6 +2261,24 @@ body.theme-vr {
   border-radius: var(--radius);
   padding: 10px;
   box-shadow: var(--shadow-l);
+}
+.menu-panel .nav-link {
+  justify-content: flex-start;
+}
+.menu-panel form.inline {
+  display: block;
+  margin: 0;
+}
+@media (min-width: 1440px) {
+  .site-header .header-inner { padding-inline: 32px; }
+}
+@media (max-width: 1120px) {
+  .site-header .header-inner { padding-inline: 24px; }
+}
+@media (max-width: 900px) {
+  .site-header .header-inner { padding-inline: 16px; }
+  .nav-desktop { display: none; }
+  .nav-mobile { display: flex; }
 }
 
 /* 押しやすくやさしいピル型ボタン */
@@ -2449,9 +2533,9 @@ body:not(.admin-page) .panel > p:last-child { margin-bottom: 0; }
   .header-inner { gap: 6px; }
   .logo { gap: 6px; font-size: .96rem; }
   .logo-mark { width: 38px; height: 21px; }
-  .logo-wrap { gap: 4px; }
-  .logo-sub { padding: 1px 6px; font-size: .68rem; margin-left: 0; }
-  .staging-badge { padding: 1px 6px; font-size: .65rem; margin-left: 0; }
+  .logo-wrap { gap: 5px; }
+  .logo-sub { padding: 2px 7px; font-size: .68rem; margin-left: 0; }
+  .staging-badge { padding: 2px 7px; font-size: .65rem; margin-left: 0; }
   .nav-mobile { gap: 6px; flex: none; }
   .nav-mobile .btn.small { padding: 0 12px; min-height: 40px; font-size: .85rem; }
   .menu > summary { width: 40px; height: 40px; }
