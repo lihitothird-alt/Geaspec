@@ -530,6 +530,18 @@ class EmergencyStopAndLifecycleTest(unittest.TestCase):
             register_atexit_hook=False,
         )
         agent.toast_guard = ll.ToastGuard(self.home, backend=self.toast_backend)
+        agent.browser_guard = ll.BrowserGuard(
+            backend=mock.Mock(
+                find_browsers=mock.Mock(return_value=[]),
+                post_close=mock.Mock(return_value=0),
+                wait_exit=mock.Mock(return_value=[]),
+                terminate_pids=mock.Mock(return_value=([], [], [])),
+            ),
+            poll_interval=0.05,
+            graceful_timeout=0.01,
+            on_blocked=agent._on_browser_blocked,
+        )
+        self.addCleanup(agent.browser_guard.stop)
         return agent
 
     def test_prepare_session_starts_input_blocker_before_stopping_explorer(self):
