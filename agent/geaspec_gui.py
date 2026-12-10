@@ -19,6 +19,7 @@ import time
 import uuid
 from pathlib import Path
 
+import dedicated_user as du
 import host_agent as h
 import lending_lockdown as ll
 import tray
@@ -61,6 +62,7 @@ STANDARD_USER_STEPS = (
     "（メールを聞かれたら「このユーザーのサインイン情報がありません」→「Microsoft アカウントを持たないユーザーを追加する」）",
     "そのユーザーの種類を「標準ユーザー」にする（「アカウントの種類の変更」）",
     "そのユーザーでサインインして、Geaspec の Web サイト（貸し出しのページ）から Geaspec Agent を入れる",
+    "ふだんのユーザー側に Geaspec Agent が入っている場合は、二重起動を防ぐため普段のユーザー側からアンインストールし、切り替え時はサインアウトして使う",
 )
 
 
@@ -102,6 +104,23 @@ VD_TOUCH_NOTE = (
     "同じ画面の下にある「Videos」→「Change location...」で空のフォルダを選ぶと、"
     "Quest の VIDEOS タブに PC の動画が出なくなります（個人ファイルは動きません）。"
 )
+
+VD_VIDEOS_PATH_LABEL = "Virtual Desktop の Videos フォルダが別ユーザーを指していない"
+
+DEDICATED_USER_SWITCH_LABEL = "このユーザーは貸し出し専用"
+DEFAULT_APPS_LABEL = "HTTP / HTTPS の既定アプリを「Geaspec (ブラウザは使えません)」にしている"
+DEFAULT_APPS_GUIDE_IMAGE = Path(__file__).resolve().parent / "guides" / "04-default-apps-http.png"
+DEFAULT_APPS_STEPS = (
+    "下の「Windows の既定のアプリを開く」を押す（設定 → アプリ → 既定のアプリ が開きます）",
+    "赤い枠の欄に「HTTP」と入力して、「Geaspec (ブラウザは使えません)」を選ぶ",
+    "同じ欄に「HTTPS」と入力して、「Geaspec (ブラウザは使えません)」を選ぶ",
+)
+DEFAULT_APPS_NOTE = (
+    "Windows 11 の保護機能により、アプリから自動で既定アプリは変えられません。"
+    "最初の 1 回だけ手動で選んでください（普段のユーザーには影響しません）。"
+)
+
+DUPLICATE_AGENT_LABEL = "ほかの Windows ユーザーで同じ Geaspec Agent が動いています"
 
 
 def windows_ac_sleep_timeout_seconds() -> int | None:
@@ -503,6 +522,166 @@ def open_vd_touch_guide(root, on_recheck=None, on_open_streamer=None):
     return top
 
 
+def open_default_apps_guide(root, on_recheck=None):
+    """Windows の「既定のアプリ」で HTTP / HTTPS に Geaspec (ブラウザは使えません) を選ぶ手順を画像付きで案内する。"""
+    import tkinter as tk
+    from tkinter import ttk
+
+    family = pick_font_family(root)
+    top = tk.Toplevel(root)
+    top.title("既定のアプリで HTTP / HTTPS を変更する")
+    top.configure(bg=COLORS["bg"])
+    top.transient(root)
+    top.resizable(False, False)
+    body = tk.Frame(top, bg=COLORS["bg"])
+    body.pack(fill="both", expand=True, padx=22, pady=18)
+    tk.Label(
+        body,
+        text="既定のアプリで HTTP / HTTPS を変更する（1 回だけ）",
+        font=(family, 13, "bold"),
+        fg=COLORS["ink"],
+        bg=COLORS["bg"],
+        anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        body,
+        text=nbsp(
+            "VRChat などのリンクから本物のブラウザが開かないように、"
+            "HTTP と HTTPS の既定アプリに「Geaspec (ブラウザは使えません)」を選びます。"
+        ),
+        font=(family, 10),
+        fg=COLORS["muted"],
+        bg=COLORS["bg"],
+        anchor="w",
+        justify="left",
+        wraplength=560,
+    ).pack(fill="x", pady=(4, 10))
+
+    photo = _load_guide_photo(DEFAULT_APPS_GUIDE_IMAGE, max_width=560)
+    if photo is not None:
+        top._guide_photo = photo  # type: ignore[attr-defined]  # GC 防止
+        img_box = tk.Frame(body, bg=COLORS["line"], padx=1, pady=1)
+        img_box.pack(fill="x", pady=(0, 12))
+        tk.Label(img_box, image=photo, bg="#181a1e", bd=0).pack()
+
+    steps = tk.Frame(body, bg=COLORS["card"], highlightbackground=COLORS["line"], highlightthickness=1)
+    steps.pack(fill="x")
+    for n, line in enumerate(DEFAULT_APPS_STEPS, 1):
+        row = tk.Frame(steps, bg=COLORS["card"])
+        row.pack(fill="x", padx=14, pady=(10 if n == 1 else 5, 10 if n == len(DEFAULT_APPS_STEPS) else 0))
+        tk.Label(
+            row, text=str(n), width=2, font=(family, 10, "bold"), fg=COLORS["on_mint"], bg=COLORS["mint"]
+        ).pack(side="left", anchor="n")
+        tk.Label(
+            row, text=nbsp(line), font=(family, 10), fg=COLORS["ink"], bg=COLORS["card"],
+            anchor="w", justify="left", wraplength=490,
+        ).pack(side="left", padx=(10, 0), fill="x")
+
+    note = tk.Frame(body, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+    note.pack(fill="x", pady=(10, 0))
+    tk.Label(
+        note,
+        text=nbsp(f"※ {DEFAULT_APPS_NOTE}"),
+        font=(family, 9),
+        fg=COLORS["ink"],
+        bg=COLORS["warn_bg"],
+        anchor="w",
+        justify="left",
+        wraplength=536,
+    ).pack(fill="x", padx=12, pady=8)
+
+    buttons = tk.Frame(body, bg=COLORS["bg"])
+    buttons.pack(fill="x", pady=(14, 0))
+    ttk.Button(
+        buttons,
+        text="Windows の既定のアプリを開く",
+        style="Primary.TButton",
+        command=lambda: open_uri("ms-settings:defaultapps"),
+    ).pack(side="left", padx=(0, 8))
+    if on_recheck is not None:
+        status_var = tk.StringVar(value="")
+
+        def recheck() -> None:
+            on_recheck()
+            status_var.set("確かめ直しました")
+
+        ttk.Button(buttons, text="もう一度確かめる", style="Card.TButton", command=recheck).pack(side="left")
+        ttk.Button(buttons, text="閉じる", command=top.destroy).pack(side="left", padx=10)
+        tk.Label(buttons, textvariable=status_var, font=(family, 9), fg=COLORS["ok"], bg=COLORS["bg"]).pack(
+            side="left", padx=(4, 0)
+        )
+    else:
+        ttk.Button(buttons, text="閉じる", command=top.destroy).pack(side="left")
+    place_center(top, over=root)
+    top.grab_set()
+    return top
+
+
+def open_vd_videos_guide(root, other_user: str, raw_path: str, on_recheck=None, on_open_streamer=None):
+    """Virtual Desktop の VideosRootPath が別ユーザーを指しているときの案内 (VD 設定ファイルは絶対に書き換えない)。"""
+    import tkinter as tk
+    from tkinter import ttk
+
+    family = pick_font_family(root)
+    top = tk.Toplevel(root)
+    top.title("Virtual Desktop の Videos フォルダを変更する")
+    top.configure(bg=COLORS["bg"])
+    top.transient(root)
+    top.resizable(False, False)
+    body = tk.Frame(top, bg=COLORS["bg"])
+    body.pack(fill="both", expand=True, padx=22, pady=18)
+    tk.Label(
+        body,
+        text="Virtual Desktop の Videos フォルダを空のフォルダに変更する",
+        font=(family, 13, "bold"),
+        fg=COLORS["ink"],
+        bg=COLORS["bg"],
+        anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        body,
+        text=nbsp(
+            f"Virtual Desktop Streamer の設定は PC 全体で共通のため、現在 Videos フォルダが別ユーザー（{other_user}）の"
+            f"フォルダ（{raw_path}）を指しています。このユーザーの空の「ビデオ」フォルダ等に変更してください。"
+        ),
+        font=(family, 10),
+        fg=COLORS["muted"],
+        bg=COLORS["bg"],
+        anchor="w",
+        justify="left",
+        wraplength=540,
+    ).pack(fill="x", pady=(6, 12))
+    steps_list = (
+        "Virtual Desktop Streamer を開く",
+        "上の「OPTIONS」タブを開く",
+        "「Videos」の「Change location...」を押し、このユーザーの空の「ビデオ」フォルダ（または C:\\GeaspecEmptyVideos など）を選ぶ",
+    )
+    steps = tk.Frame(body, bg=COLORS["card"], highlightbackground=COLORS["line"], highlightthickness=1)
+    steps.pack(fill="x")
+    for n, line in enumerate(steps_list, 1):
+        row = tk.Frame(steps, bg=COLORS["card"])
+        row.pack(fill="x", padx=14, pady=(10 if n == 1 else 5, 10 if n == len(steps_list) else 0))
+        tk.Label(
+            row, text=str(n), width=2, font=(family, 10, "bold"), fg=COLORS["on_mint"], bg=COLORS["mint"]
+        ).pack(side="left", anchor="n")
+        tk.Label(
+            row, text=nbsp(line), font=(family, 10), fg=COLORS["ink"], bg=COLORS["card"],
+            anchor="w", justify="left", wraplength=470,
+        ).pack(side="left", padx=(10, 0), fill="x")
+    buttons = tk.Frame(body, bg=COLORS["bg"])
+    buttons.pack(fill="x", pady=(14, 0))
+    if on_open_streamer is not None:
+        ttk.Button(buttons, text="Streamer を開く", style="Primary.TButton", command=on_open_streamer).pack(
+            side="left", padx=(0, 8)
+        )
+    if on_recheck is not None:
+        ttk.Button(buttons, text="もう一度確かめる", style="Card.TButton", command=on_recheck).pack(side="left")
+    ttk.Button(buttons, text="閉じる", command=top.destroy).pack(side="left", padx=10)
+    place_center(top, over=root)
+    top.grab_set()
+    return top
+
+
 def validate_settings(server: str, token: str) -> str | None:
     if not server.startswith(("https://", "http://")):
         return "予約サイトの URL は http:// か https:// で始めてください"
@@ -514,22 +693,47 @@ def validate_settings(server: str, token: str) -> str | None:
 class AgentController:
     """画面に依存しない部分 (設定の読み書き、待機の開始・停止、状態の文章)。"""
 
-    def __init__(self, config_path: Path | None = None, home: Path | None = None) -> None:
+    def __init__(
+        self,
+        config_path: Path | None = None,
+        home: Path | None = None,
+        *,
+        registry: du.HkcuRegistry | None = None,
+        token_guard: du.TokenDuplicateGuard | None = None,
+    ) -> None:
         self.config_path = config_path or h.default_config_path()
         self.home = home or h.agent_home()
+        self._registry: du.HkcuRegistry = registry if registry is not None else du.default_hkcu_registry()
+        self._token_guard: du.TokenDuplicateGuard = token_guard if token_guard is not None else du.TokenDuplicateGuard()
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.cleanup_thread: threading.Thread | None = None
         self._disk_checked_at = -1e9
-        self._login_cache_sig: tuple[str, int, int] | None = None
+        self._login_cache_sig: tuple[tuple[str, int, int] | None, str | None] | None = None
         self._login_cache_account: str | None = None
         self._login_cache_localconfig: Path | None = None
         self._overlay_cache_sig: tuple[str, int, int] | None = None
         self._overlay_cache_value: bool | None = None
         self._vd_touch_cache_sig: tuple[str, int, int] | None = None
         self._vd_touch_cache_value: bool | None = None
+        self._vd_videos_cache_sig: tuple[str, int, int] | None = None
+        self._vd_videos_cache_value: tuple[bool | None, str | None, str | None] = (None, None, None)
+        self._browser_handler_status: dict[str, object] = {
+            "http": None,
+            "https": None,
+            "http_ok": False,
+            "https_ok": False,
+            "ok": False,
+            "status_text": "未設定",
+        }
+        self._duplicate_agent = False
+        self._is_admin: bool | None = None
         self._ac_sleep_seconds: int | None = None
         self.reload()
+
+    def close(self) -> None:
+        """終了時に重複検知ミューテックスを解放する。"""
+        self._token_guard.close()
 
     # --- 設定 -----------------------------------------------------------
 
@@ -558,6 +762,64 @@ class AgentController:
 
     def is_lending_user(self) -> bool:
         return h.is_confirmed_lending_user(self.config)
+
+    def is_dedicated_lending_user(self) -> bool:
+        """「このユーザーは貸し出し専用」スイッチ (既定オフ)。"""
+        return bool(self.config.get("dedicated_lending_user", False))
+
+    def set_dedicated_lending_user(self, enabled: bool) -> str | None:
+        """「このユーザーは貸し出し専用」スイッチを切り替える。
+
+        オンのときのみ HKCU の DisallowRun と「Geaspec (ブラウザは使えません)」ハンドラーを登録する。
+        管理者アカウントではオンを必ず拒否する。失敗・拒否時は理由の文章を返す。
+        """
+        if enabled:
+            admin = h.is_admin_account()
+            err = du.enable_dedicated_user_browser_block(self._registry, is_admin=admin)
+            if err:
+                return err
+            data = {**h.load_config_file(self.config_path), "dedicated_lending_user": True}
+            h.save_config_file(self.config_path, data)
+            self.reload()
+            self.invalidate_disk_cache()
+            h.log.info("「このユーザーは貸し出し専用」をオンにしました（ブラウザ起動防止を登録）")
+            return None
+
+        err = du.disable_dedicated_user_browser_block(self._registry)
+        if err:
+            return err
+        data = {**h.load_config_file(self.config_path), "dedicated_lending_user": False}
+        h.save_config_file(self.config_path, data)
+        self.reload()
+        self.invalidate_disk_cache()
+        h.log.info("「このユーザーは貸し出し専用」をオフにしました（ブラウザ起動防止を解除）")
+        return None
+
+    def sync_dedicated_user_registration(self) -> str | None:
+        """起動時に「このユーザーは貸し出し専用」がオンなら、管理者でないことを確認してパスを更新する。"""
+        if not self.is_dedicated_lending_user():
+            return None
+        admin = h.is_admin_account()
+        err = du.enable_dedicated_user_browser_block(self._registry, is_admin=admin)
+        if err:
+            h.log.warning("貸し出し専用ユーザー向けブラウザ遮断を適用しませんでした: %s", err)
+        return err
+
+    def browser_handler_status(self) -> dict[str, object]:
+        """現在の HTTP / HTTPS UserChoice ProgId の確認結果を返す。"""
+        self._browser_handler_status = du.browser_handler_readiness(self._registry)
+        return dict(self._browser_handler_status)
+
+    def browser_launch_block_active(self) -> bool:
+        """DisallowRun (ブラウザの起動禁止) が実際に入っているか。標準ユーザーでは入らないことがある。"""
+        return du.disallow_run_applied(self._registry)
+
+    def vd_videos_issue(self) -> tuple[str, str] | None:
+        """VD の VideosRootPath が別ユーザーを指しているとき (別ユーザー名, パス) を返す。問題なければ None。"""
+        safe, other_user, raw_path = self._vd_videos_cache_value
+        if safe is False and other_user and raw_path:
+            return (other_user, raw_path)
+        return None
 
     def save_settings(self, server: str, token: str, vpn: str, ai_share: bool | None = None,
                       launch_first: str | None = None) -> str | None:
@@ -642,17 +904,26 @@ class AgentController:
         self._login_cache_sig = None
         self._overlay_cache_sig = None
         self._vd_touch_cache_sig = None
+        self._vd_videos_cache_sig = None
 
     def lending_summary(self) -> str:
         return h.lending_user_summary(self.cfg.wipe_targets)
 
     def lending_warning(self) -> str:
-        """ふだん使いのユーザーらしいとき (OneDrive などとつながっている) の注意。なければ空。"""
-        if any(os.environ.get(env) for env in h.CLOUD_SYNC_ENV) or any(
-            h.cloud_sync_root_of(t) for t in self.cfg.wipe_targets
-        ):
-            return ("このユーザーは OneDrive などのクラウドとつながっています。ふだん使いのユーザーではありませんか？"
-                    "クラウドの中の写真は消せないため、借りた人の写真が残ることがあります。")
+        """Pictures\\VRChat などの削除対象が OneDrive などのクラウド同期フォルダ内にあるときの注意。なければ空。"""
+        targets = list(self.cfg.wipe_targets)
+        pics = h.pictures_dir()
+        if pics is not None:
+            vrc_pics = pics / "VRChat"
+            if vrc_pics not in targets:
+                targets.append(vrc_pics)
+        synced = [root for t in targets if (root := h.cloud_sync_root_of(t))]
+        if synced:
+            return (
+                f"VRChat の写真フォルダがクラウド同期フォルダ（{synced[0]}）の中にあります。"
+                "OneDrive などと連携したふだん使いのユーザーではありませんか？"
+                "クラウドの中の写真は消せないため、借りた人の写真が残ることがあります。"
+            )
         return ""
 
     # --- 待機の開始・停止 -----------------------------------------------
@@ -716,7 +987,9 @@ class AgentController:
         vrchat_ok = h.is_steam_app_installed(root)
 
         login_path = (root / "config" / "loginusers.vdf") if root is not None else None
-        login_sig = _file_stat_sig(login_path)
+        auto_login = h.steam_auto_login_user()
+        login_file_sig = _file_stat_sig(login_path)
+        login_sig = (login_file_sig, auto_login) if (login_file_sig is not None or auto_login is not None) else None
         if not force and login_sig is not None and login_sig == self._login_cache_sig:
             steam_account = self._login_cache_account
             localconfig_path = self._login_cache_localconfig
@@ -743,8 +1016,30 @@ class AgentController:
             self._vd_touch_cache_sig = vd_sig
             self._vd_touch_cache_value = vd_touch_on
 
+        if not force and vd_sig is not None and vd_sig == self._vd_videos_cache_sig:
+            vd_videos_check = self._vd_videos_cache_value
+        else:
+            vd_videos_check = h.vd_videos_path_check(
+                ll.VD_STREAMER_SETTINGS_DEFAULT,
+                current_user=h.current_windows_user(),
+            )
+            self._vd_videos_cache_sig = vd_sig
+            self._vd_videos_cache_value = vd_videos_check
+
+        self._is_admin = h.is_admin_account()
+        self._browser_handler_status = du.browser_handler_readiness(self._registry)
+        self._duplicate_agent = self._token_guard.sync(self.token)
         self._ac_sleep_seconds = windows_ac_sleep_timeout_seconds()
-        self._disk = (streamer_ok, steam_ok, vrchat_ok, steam_account, overlay_on, vd_touch_on)
+        self._disk = (
+            streamer_ok,
+            steam_ok,
+            vrchat_ok,
+            steam_account,
+            overlay_on,
+            vd_touch_on,
+            vd_videos_check,
+            self._is_admin,
+        )
 
     def recheck_readiness(self, now: float | None = None) -> list[tuple[str, str, str]]:
         """「もう一度確かめる」用。キャッシュを捨てて今すぐファイルを読み直す。"""
@@ -761,7 +1056,16 @@ class AgentController:
         if force or now - getattr(self, "_disk_checked_at", -1e9) >= self.DISK_CHECK_SEC:
             self._refresh_disk(force=force)
             self._disk_checked_at = now
-        streamer_ok, steam_ok, vrchat_ok, steam_account, overlay_on, vd_touch_on = self._disk
+        (
+            streamer_ok,
+            steam_ok,
+            vrchat_ok,
+            steam_account,
+            overlay_on,
+            vd_touch_on,
+            vd_videos_check,
+            admin,
+        ) = self._disk
         st = h.STATUS
         items = []
         site = "予約サイトにつながっている"
@@ -803,7 +1107,26 @@ class AgentController:
         if self.cfg.streamer == "vd" and streamer_ok and vd_touch_on is not None:
             items.append((VD_TOUCH_INPUT_LABEL, "ng" if vd_touch_on else "ok",
                           "オフにする" if vd_touch_on else ""))
-        # 貸し出し用の標準ユーザーの確認は、試作のあいだは外している (始めやすくするため)
+        # Virtual Desktop の VideosRootPath は PC 共通設定。別ユーザーのフォルダを指していたら警告する (書き換えない)
+        vd_videos_safe, vd_videos_other, _vd_videos_raw = vd_videos_check
+        if self.cfg.streamer == "vd" and streamer_ok and vd_videos_safe is not None:
+            items.append((
+                VD_VIDEOS_PATH_LABEL,
+                "ok" if vd_videos_safe else "ng",
+                "" if vd_videos_safe else f"別ユーザー（{vd_videos_other}）を指しています",
+            ))
+        # 管理者アカウントでは別ユーザーのファイルが見えたり設定を変えられたりするため、標準ユーザーを必須とする
+        items.append((
+            "貸し出し用の標準ユーザーを使っている",
+            {False: "ok", True: "ng", None: "wait"}[admin],
+            "別に作ってください（やり方）" if admin else ("確認中" if admin is None else ""),
+        ))
+        # 「このユーザーは貸し出し専用」がオンのときは HTTP / HTTPS の既定アプリ設定も確認する
+        if self.is_dedicated_lending_user():
+            handler_ok = bool(self._browser_handler_status.get("ok"))
+            items.append((DEFAULT_APPS_LABEL, "ok" if handler_ok else "ng", "" if handler_ok else "未設定"))
+        if self._duplicate_agent:
+            items.append((DUPLICATE_AGENT_LABEL, "ng", "普段のユーザー側を終了・アンインストールしてください"))
         return items
 
     def session_warning(self) -> str:
@@ -1395,6 +1718,9 @@ class AgentWindow:
         style.configure("TCheckbutton", font=self.font, background=COLORS["bg"], foreground=COLORS["ink"],
                         indicatorbackground=COLORS["card"], indicatorforeground=COLORS["primary"])
         style.map("TCheckbutton", background=[("active", COLORS["bg"])])
+        style.configure("Card.TCheckbutton", font=self.font_bold, background=COLORS["card"], foreground=COLORS["ink"],
+                        indicatorbackground=COLORS["bg"], indicatorforeground=COLORS["primary"])
+        style.map("Card.TCheckbutton", background=[("active", COLORS["card"])])
         for name in ("TEntry", "TSpinbox"):
             style.configure(name, fieldbackground=COLORS["card"], foreground=COLORS["ink"], bordercolor=COLORS["line"],
                             lightcolor=COLORS["card"], darkcolor=COLORS["card"], arrowcolor=COLORS["muted"],
@@ -1505,6 +1831,7 @@ class AgentWindow:
         self.drain_logs()
         if self.closing and not self.c.running():
             h.STATUS.on_emergency_ui = None
+            self.c.close()
             self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
@@ -1669,6 +1996,7 @@ class AgentWindow:
         )
         if message is None:
             h.STATUS.on_emergency_ui = None
+            self.c.close()
             self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
@@ -1804,7 +2132,7 @@ class SetupView:
         from tkinter import ttk
 
         user = h.current_windows_user()
-        admin = None  # 試作のあいだは、ふだんの (管理者の) ユーザーでも貸し出せる。標準ユーザーの確認は外している
+        admin = h.is_admin_account()
         self.heading(
             f"このユーザー（{user}）は貸し出しに使えません" if admin else f"Windows ユーザー「{user}」を貸し出し専用にします",
             "借りた人のデータを残さないよう、利用が終わるたびに、このユーザーの次のものを消します（元に戻せません）。",
@@ -1990,6 +2318,50 @@ class HomeView:
         )
         self.recheck_msg.pack(side="left", padx=(10, 0))
 
+        # --- 貸し出し専用ユーザー設定（ブラウザ起動防止スイッチ。既定オフ・管理者ではオン不可） ---
+        dedicated = self.dedicated_card = self.card(self.main)
+        dedicated_top = tk.Frame(dedicated, bg=COLORS["card"])
+        dedicated_top.pack(fill="x", padx=18, pady=(12, 4))
+        self.dedicated_var = tk.BooleanVar(value=window.c.is_dedicated_lending_user())
+        self.dedicated_check = ttk.Checkbutton(
+            dedicated_top,
+            text=DEDICATED_USER_SWITCH_LABEL,
+            style="Card.TCheckbutton",
+            variable=self.dedicated_var,
+            command=self.toggle_dedicated_user,
+        )
+        self.dedicated_check.pack(side="left")
+        self.dedicated_badge = tk.Label(
+            dedicated_top, text="", font=window.font_small, fg=COLORS["muted"], bg=COLORS["card"]
+        )
+        self.dedicated_badge.pack(side="right")
+        tk.Label(
+            dedicated,
+            text=nbsp(
+                "初回セットアップ後にオンにすると、HTTP / HTTPS の既定アプリ用ハンドラーを登録し、"
+                "Windows が許す場合は主要ブラウザの起動も止めます（管理者アカウントではオンにできません）。"
+            ),
+            font=window.font_small,
+            fg=COLORS["muted"],
+            bg=COLORS["card"],
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        ).pack(fill="x", padx=18, pady=(0, 8))
+        self.dedicated_status_frame = tk.Frame(dedicated, bg=COLORS["card"])
+        self.dedicated_status_label = tk.Label(
+            self.dedicated_status_frame, text="", font=window.font_small, fg=COLORS["ink"], bg=COLORS["card"], anchor="w",
+            justify="left",
+        )
+        self.dedicated_status_label.pack(side="left")
+        self.dedicated_guide_btn = ttk.Button(
+            self.dedicated_status_frame,
+            text="既定アプリの設定手順を見る",
+            style="Small.TButton",
+            command=lambda: open_default_apps_guide(self.w.root, on_recheck=self.recheck_now),
+        )
+        self.dedicated_guide_btn.pack(side="right")
+
         # --- 貸し出し中の守り (いつも自動で行う約束なので、チェックとは別の印。ふだんはたたむ) ---
         guard = self.guard_card = self.card(self.main)
         self.guard_head = tk.Label(guard, text="", font=window.font, fg=COLORS["primary"], bg=COLORS["card"],
@@ -2147,7 +2519,38 @@ class HomeView:
             if busy:
                 self.checks_card.pack_forget()
             else:
-                self.checks_card.pack(fill="x", padx=18, pady=(0, 12), before=self.guard_card)
+                target = self.dedicated_card if self.dedicated_card.winfo_ismapped() else self.guard_card
+                self.checks_card.pack(fill="x", padx=18, pady=(0, 12), before=target)
+        if busy == bool(self.dedicated_card.winfo_ismapped()):
+            if busy:
+                self.dedicated_card.pack_forget()
+            else:
+                self.dedicated_card.pack(fill="x", padx=18, pady=(0, 12), before=self.guard_card)
+        dedicated_on = c.is_dedicated_lending_user()
+        if bool(self.dedicated_var.get()) != dedicated_on:
+            self.dedicated_var.set(dedicated_on)
+        if dedicated_on:
+            status = c._browser_handler_status
+            handler_ok = bool(status.get("ok"))
+            status_text = str(status.get("status_text") or ("OK" if handler_ok else "未設定"))
+            self.dedicated_badge.configure(
+                text=f"ブラウザ遮断: オン / 既定アプリ: {status_text}",
+                fg=COLORS["ok"] if handler_ok else COLORS["bad"],
+            )
+            http_s = "OK" if status.get("http_ok") else "未設定"
+            https_s = "OK" if status.get("https_ok") else "未設定"
+            self.dedicated_status_label.configure(
+                text=f"HTTP: {http_s} / HTTPS: {https_s}（既定のアプリ）\n"
+                + ("ブラウザの起動禁止: 有効" if c.browser_launch_block_active()
+                   else "ブラウザの起動禁止: Windows の制限で未適用（既定のアプリで防ぎます）"),
+                fg=COLORS["ok"] if handler_ok else COLORS["bad"],
+            )
+            if not self.dedicated_status_frame.winfo_ismapped():
+                self.dedicated_status_frame.pack(fill="x", padx=18, pady=(0, 10))
+        else:
+            self.dedicated_badge.configure(text="オフ", fg=COLORS["muted"])
+            if self.dedicated_status_frame.winfo_ismapped():
+                self.dedicated_status_frame.pack_forget()
         self._ensure_check_rows(len(items))
         for idx, (wrap, mark, name, guide_btn, hint, sub_note) in enumerate(self.check_rows):
             if idx >= len(items):
@@ -2162,14 +2565,21 @@ class HomeView:
             name.configure(text=label)
             is_overlay_ng = label == STEAM_OVERLAY_LABEL and state == "ng"
             is_vd_touch_ng = label == VD_TOUCH_INPUT_LABEL and state == "ng"
-            if is_overlay_ng or is_vd_touch_ng:
+            is_default_apps_ng = label == DEFAULT_APPS_LABEL and state == "ng"
+            is_vd_videos_ng = label == VD_VIDEOS_PATH_LABEL and state == "ng"
+            is_dup_agent_ng = label == DUPLICATE_AGENT_LABEL and state == "ng"
+            if is_overlay_ng or is_vd_touch_ng or is_default_apps_ng:
                 if is_overlay_ng:
                     guide_btn.configure(command=lambda: open_steam_overlay_guide(self.w.root, on_recheck=self.recheck_now))
-                else:
+                elif is_vd_touch_ng:
                     guide_btn.configure(
                         command=lambda: open_vd_touch_guide(
                             self.w.root, on_recheck=self.recheck_now, on_open_streamer=self.open_streamer
                         )
+                    )
+                else:
+                    guide_btn.configure(
+                        command=lambda: open_default_apps_guide(self.w.root, on_recheck=self.recheck_now)
                     )
                 if not guide_btn.winfo_ismapped():
                     guide_btn.pack(side="right", padx=(8, 0), before=hint)
@@ -2187,6 +2597,30 @@ class HomeView:
                     sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
             elif is_vd_touch_ng:
                 sub_note.configure(text=nbsp("※ オフにしたら VD Streamer を閉じずにそのままでも反映されます"))
+                if not sub_note.winfo_ismapped():
+                    sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
+            elif is_default_apps_ng:
+                status = c._browser_handler_status
+                http_s = "OK" if status.get("http_ok") else "未設定"
+                https_s = "OK" if status.get("https_ok") else "未設定"
+                sub_note.configure(
+                    text=nbsp(
+                        f"※ HTTP: {http_s} / HTTPS: {https_s}。"
+                        "設定 → アプリ → 既定のアプリ で両方に「Geaspec (ブラウザは使えません)」を選んでください"
+                    )
+                )
+                if not sub_note.winfo_ismapped():
+                    sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
+            elif is_vd_videos_ng:
+                sub_note.configure(
+                    text=nbsp("※ VD Streamer の OPTIONS → Videos → Change location... で空のフォルダに変えてください（Agent は VD 設定を書き換えません）")
+                )
+                if not sub_note.winfo_ismapped():
+                    sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
+            elif is_dup_agent_ng:
+                sub_note.configure(
+                    text=nbsp("※ 普段のユーザー側をサインアウトし、普段のユーザーの Geaspec Agent をアンインストールしてください")
+                )
                 if not sub_note.winfo_ismapped():
                     sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
             elif sub_note.winfo_ismapped():
@@ -2280,6 +2714,41 @@ class HomeView:
                 "muted",
             )
 
+    def toggle_dedicated_user(self) -> None:
+        from tkinter import messagebox
+
+        want = bool(self.dedicated_var.get())
+        if self.w.c.in_session():
+            self.dedicated_var.set(self.w.c.is_dedicated_lending_user())
+            messagebox.showinfo(
+                DEDICATED_USER_SWITCH_LABEL,
+                "利用中は切り替えられません。終わってから変更してください。",
+                parent=self.w.root,
+            )
+            return
+        err = self.w.c.set_dedicated_lending_user(want)
+        if err:
+            self.dedicated_var.set(self.w.c.is_dedicated_lending_user())
+            messagebox.showwarning(DEDICATED_USER_SWITCH_LABEL, err, parent=self.w.root)
+            return
+        self.update_status()
+        if not want and self.w.c.browser_launch_block_active():
+            messagebox.showwarning(
+                DEDICATED_USER_SWITCH_LABEL,
+                "ブラウザの起動禁止は管理者が設定したものが残っていて、このユーザーでは解除できません。",
+                parent=self.w.root,
+            )
+        status = self.w.c.browser_handler_status()
+        if want and not status.get("ok"):
+            open_default_apps_guide(self.w.root, on_recheck=self.recheck_now)
+        elif not want and (status.get("http_ok") or status.get("https_ok")):
+            messagebox.showinfo(
+                DEDICATED_USER_SWITCH_LABEL,
+                "ブラウザ遮断をオフにしました。\n"
+                "ブラウザを再び使う場合は、Windows の「設定 → アプリ → 既定のアプリ」で HTTP / HTTPS を Edge や Chrome に戻してください。",
+                parent=self.w.root,
+            )
+
     def fix_action(self, label: str):
         """その行で直せるもの (押すと開く)。"""
         if label.startswith("貸し出し用の標準ユーザー"):
@@ -2292,6 +2761,16 @@ class HomeView:
             return lambda: open_vd_touch_guide(
                 self.w.root, on_recheck=self.recheck_now, on_open_streamer=self.open_streamer
             )
+        if label == VD_VIDEOS_PATH_LABEL:
+            issue = self.w.c.vd_videos_issue()
+            if issue:
+                other_user, raw_path = issue
+                return lambda u=other_user, p=raw_path: open_vd_videos_guide(
+                    self.w.root, u, p, on_recheck=self.recheck_now, on_open_streamer=self.open_streamer
+                )
+            return self.open_streamer
+        if label == DEFAULT_APPS_LABEL:
+            return lambda: open_default_apps_guide(self.w.root, on_recheck=self.recheck_now)
         if label.startswith("VRChat"):
             return lambda: open_uri("steam://store/438100")
         return None
@@ -2547,6 +3026,7 @@ def main() -> int:
     for problem in h.recover_lockdown(controller.home):
         h.log.warning("起動時のデスクトップ回復で問題: %s", problem)
     register_url_protocol()
+    controller.sync_dedicated_user_registration()
     log_queue: "queue.Queue[str]" = queue.Queue()
     h.log.addHandler(QueueLogHandler(log_queue))
     h.log.info("Geaspec Agent %s を起動しました", h.AGENT_VERSION)
@@ -2555,7 +3035,10 @@ def main() -> int:
     opened_by_link = any(arg.startswith("geaspec:") for arg in sys.argv[1:])
     if window.tray.active and window.home is not None and not opened_by_link:
         window.root.withdraw()
-    window.root.mainloop()
+    try:
+        window.root.mainloop()
+    finally:
+        controller.close()
     return 0
 
 

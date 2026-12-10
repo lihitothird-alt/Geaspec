@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import dedicated_user as du  # noqa: E402
 import geaspec_gui as g  # noqa: E402
 import host_agent as h  # noqa: E402
 
@@ -223,6 +224,9 @@ class ReadinessTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"USERNAME": "geaspec"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
+        auto_login = mock.patch.object(h, "steam_auto_login_user", return_value=None)
+        auto_login.start()
+        self.addCleanup(auto_login.stop)
         h.STATUS = h.AgentStatus()
 
     def steam(self, with_vrchat: bool, extra_library: bool = False) -> Path:
@@ -249,9 +253,14 @@ class ReadinessTest(unittest.TestCase):
         return other
 
     def controller(self):
-        c = g.AgentController(config_path=self.root / "config.json", home=self.root / "home")
+        c = g.AgentController(
+            config_path=self.root / "config.json",
+            home=self.root / "home",
+            registry=du.MemoryHkcuRegistry(),
+        )
         c.save_settings("https://x.example", "pcvr_0123456789", "")
         c.register_lending_user()
+        self.addCleanup(c.close)
         return c
 
     def test_checklist_reports_each_condition(self):
@@ -266,8 +275,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(items["Steam が入っている"][0], "ok")
         self.assertEqual(items["VRChat が入っている"], ("ng", "Steam で入れる"))
         self.assertEqual(items["Virtual Desktop Streamer が入っている"][0], "ng")
-        # 標準ユーザーの確認は試作のあいだは外している (管理者のユーザーでも出さない)
-        self.assertNotIn("貸し出し用の標準ユーザーを使っている", items)
+        self.assertEqual(items["貸し出し用の標準ユーザーを使っている"], ("ng", "別に作ってください（やり方）"))
 
         h.STATUS.state, h.STATUS.last_poll_at, h.STATUS.host_state = "unreachable", self.NOW, "pending"
         (steam / "steamapps" / "appmanifest_438100.acf").write_text("")
@@ -275,7 +283,7 @@ class ReadinessTest(unittest.TestCase):
             cached = {label: state for label, state, _ in c.readiness(now=2)}
             fresh = {label: state for label, state, _ in c.readiness(now=6)}
         self.assertEqual(cached["VRChat が入っている"], "ng")  # ファイルは 5 秒ごとにだけ見直す
-        self.assertEqual(fresh["VRChat が入っている"], "ok")
+        self.assertEqual((fresh["VRChat が入っている"], fresh["貸し出し用の標準ユーザーを使っている"]), ("ok", "ok"))
         self.assertEqual((fresh["予約サイトにつながっている"], fresh["運営の承認"]), ("ng", "wait"))
 
     def test_lending_needs_a_steam_account_kept_only_for_lending(self):
@@ -476,15 +484,31 @@ class CoverTest(unittest.TestCase):
 
 
 class LendingWarningTest(unittest.TestCase):
-    def test_warns_only_when_the_user_is_linked_to_onedrive(self):
+    def test_warns_only_when_pictures_vrchat_is_inside_synced_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
-            c = g.AgentController(config_path=Path(tmp) / "config.json", home=Path(tmp))
-            with mock.patch.dict(os.environ, {"OneDrive": r"C:\\Users\\me\\OneDrive"}):
-                self.assertIn("OneDrive", c.lending_warning())
-            env = {k: v for k, v in os.environ.items() if k not in g.h.CLOUD_SYNC_ENV}
-            with mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(g.h, "cloud_sync_root_of", return_value=None):
+            root = Path(tmp)
+            onedrive = root / "OneDrive"
+            local_pics = root / "Pictures"
+            synced_pics = onedrive / "Pictures"
+            # OneDrive 環境変数があっても Pictures\VRChat が同期フォルダ外なら誤警告しない
+            with mock.patch.dict(os.environ, {"OneDrive": str(onedrive)}, clear=True), \
+                    mock.patch.object(g.h, "pictures_dir", return_value=local_pics):
+                c = g.AgentController(config_path=root / "config.json", home=root)
+                c.cfg.wipe_targets = [root / "LocalLow" / "VRChat" / "VRChat", local_pics / "VRChat"]
                 self.assertEqual(c.lending_warning(), "")
+            # Pictures\VRChat が OneDrive 配下にあるときは警告する
+            with mock.patch.dict(os.environ, {"OneDrive": str(onedrive)}, clear=True), \
+                    mock.patch.object(g.h, "pictures_dir", return_value=synced_pics):
+                c = g.AgentController(config_path=root / "config.json", home=root)
+                c.cfg.wipe_targets = [root / "LocalLow" / "VRChat" / "VRChat", synced_pics / "VRChat"]
+                self.assertIn("OneDrive", c.lending_warning())
+            # 環境変数がなくてもパス名に OneDrive が含まれれば警告する
+            named_pics = root / "OneDrive - School" / "Pictures"
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(g.h, "pictures_dir", return_value=named_pics):
+                c = g.AgentController(config_path=root / "config.json", home=root)
+                c.cfg.wipe_targets = [root / "LocalLow" / "VRChat" / "VRChat", named_pics / "VRChat"]
+                self.assertIn("OneDrive - School", c.lending_warning())
 
 
 class CoverContentTest(unittest.TestCase):
@@ -544,6 +568,9 @@ class VdHandoffTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"USERNAME": "geaspec"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
+        auto_login = mock.patch.object(h, "steam_auto_login_user", return_value=None)
+        auto_login.start()
+        self.addCleanup(auto_login.stop)
         h.STATUS = h.AgentStatus()
 
     def controller(self):

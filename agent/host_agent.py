@@ -57,6 +57,7 @@ from typing import Callable, Iterable, Protocol
 import psutil
 
 from cover_screen import COVER_TEXT, CoverScreen
+from dedicated_user import steam_auto_login_user, vd_videos_path_check
 from lending_lockdown import (
     ALT_VKS,
     BROWSER_BLOCKED_MESSAGE,
@@ -1673,18 +1674,29 @@ def other_steam_games(libraries: list[Path], processes=None) -> list[tuple[int, 
 
 
 def steam_logged_in_account(root: Path | None) -> str | None:
-    """Steam に最後にログインしたアカウント名 (config/loginusers.vdf)。わからなければ None。"""
+    """Steam にログインするアカウント名 (HKCU AutoLoginUser と config/loginusers.vdf を併用)。わからなければ None。
+
+    loginusers.vdf は PC 共通のため、他ユーザーで Steam を使った直後は MostRecent が別ユーザー側を指すことがある。
+    ユーザー別の HKCU\\Software\\Valve\\Steam\\AutoLoginUser が入っていればそちらを優先する。
+    """
     if root is None:
         return None
+    auto_user = steam_auto_login_user()
+    accounts: list[tuple[bool, str]] = []
     try:
         text = (root / "config" / "loginusers.vdf").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
-    accounts = []
-    for block in re.findall(r'"\d{5,20}"\s*\{([^{}]*)\}', text):
-        fields = dict(re.findall(r'"(\w+)"\s+"([^"]*)"', block))
-        if fields.get("AccountName"):
-            accounts.append((fields.get("MostRecent") == "1", fields["AccountName"]))
+        text = ""
+    if text:
+        for block in re.findall(r'"\d{5,20}"\s*\{([^{}]*)\}', text):
+            fields = dict(re.findall(r'"(\w+)"\s+"([^"]*)"', block))
+            if fields.get("AccountName"):
+                accounts.append((fields.get("MostRecent") == "1", fields["AccountName"]))
+    if auto_user:
+        for _most, name in accounts:
+            if name.lower() == auto_user.lower():
+                return name
+        return auto_user
     recent = [name for most, name in accounts if most]
     if recent:
         return recent[0]
@@ -1738,7 +1750,12 @@ def steam_localconfig_path(root: Path | None) -> Path | None:
     except OSError:
         return None
     accounts = [(sid, info) for sid, info in _vdf_dict(users, "users").items() if isinstance(info, dict)]
-    recent = [sid for sid, info in accounts if info.get("mostrecent") == "1"] or \
+    auto_user = steam_auto_login_user()
+    matched = [
+        sid for sid, info in accounts
+        if auto_user and str(info.get("accountname", "")).lower() == auto_user.lower()
+    ]
+    recent = matched or [sid for sid, info in accounts if info.get("mostrecent") == "1"] or \
         ([accounts[0][0]] if len(accounts) == 1 else [])
     if not recent or not recent[0].isdigit():
         return None
@@ -1780,15 +1797,18 @@ def is_admin_account() -> bool | None:
 
     標準ユーザーなら、ほかのユーザー (貸し手本人) のフォルダは Windows が見せない。UAC で権限を下げて
     動いていても管理者のアカウントなら True にする (whoami /groups に Administrators の SID が出る)。
+    日本語 Windows (CP932) + PYTHONUTF8=1 環境で decode 失敗しないよう bytes で判定する。
     """
     if sys.platform != "win32":
         return None
     try:
-        out = subprocess.run(["whoami", "/groups"], capture_output=True, text=True, timeout=10,
+        out = subprocess.run(["whoami", "/groups"], capture_output=True, timeout=10,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    return "S-1-5-32-544" in out if out else None
+    if not out:
+        return None
+    return b"S-1-5-32-544" in out if isinstance(out, (bytes, bytearray)) else "S-1-5-32-544" in str(out)
 
 
 # 貸し手が PC の前で、貸し出しを非常停止するキーの組み合わせ (本物のキーボードで押したときだけ効く)
@@ -4575,6 +4595,8 @@ CONFIG_KEYS = {
     "poll_interval": (int, float),
     # 貸し出し専用ユーザーとして同意済みの Windows ユーザー名
     "lending_user": str,
+    # 「このユーザーは貸し出し専用」スイッチ (既定オフ。オン時のみブラウザ遮断を登録)
+    "dedicated_lending_user": bool,
     # この PC を見分ける ID (ログインし直しても同じ PC として扱うため)
     "machine_id": str,
     # 貸し出し専用として確かめた Steam のアカウント名 (ふだんのアカウントで貸さないため)
@@ -4734,9 +4756,8 @@ def lending_user_summary(targets: list[Path]) -> str:
         lines.append("")
         lines.append("クラウド同期フォルダの中にあるため、削除しないもの（借り手のデータが残るので要確認）:")
         lines += [f"  - {t}" for t in synced]
-    if any(os.environ.get(env) for env in CLOUD_SYNC_ENV):
         lines.append("")
-        lines.append("⚠ このユーザーは OneDrive と連携しています。普段使いのユーザーではありませんか？")
+        lines.append("⚠ 写真フォルダが OneDrive などのクラウド同期フォルダの中にあります。普段使いのユーザーではありませんか？")
     lines.append("")
     lines.append("普段使いのユーザーではなく、貸し出し専用に作ったユーザーで使ってください。")
     return "\n".join(lines)

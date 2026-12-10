@@ -138,9 +138,10 @@ class SteamGuardTest(unittest.TestCase):
 	}
 }
 ''', encoding="utf-8")
-        self.assertEqual(h.steam_logged_in_account(self.steam), "geaspec_lend")
-        self.assertIsNone(h.steam_logged_in_account(None))
-        self.assertIsNone(h.steam_logged_in_account(self.tmp))
+        with mock.patch.object(h, "steam_auto_login_user", return_value=None):
+            self.assertEqual(h.steam_logged_in_account(self.steam), "geaspec_lend")
+            self.assertIsNone(h.steam_logged_in_account(None))
+            self.assertIsNone(h.steam_logged_in_account(self.tmp))
 
     def test_vd_driver_blocked_by_safe_mode_and_disabled_is_recovered(self):
         import json

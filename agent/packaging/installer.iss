@@ -72,6 +72,11 @@ Root: HKCU; Subkey: "Software\Classes\geaspec"; ValueType: string; ValueName: ""
 Root: HKCU; Subkey: "Software\Classes\geaspec"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\geaspec\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""{app}\{#AppScript}"" ""%1"""
 
+; 「このユーザーは貸し出し専用」で登録した案内ハンドラーは、アンインストールで消す (インストール時は何も作らない)
+Root: HKCU; Subkey: "Software\Classes\GeaspecNoBrowserURL"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Clients\StartMenuInternet\GeaspecNoBrowser"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: none; ValueName: "GeaspecNoBrowser"; Flags: dontcreatekey uninsdeletevalue
+
 [Dirs]
 Name: "{localappdata}\GeaspecAgent"
 
