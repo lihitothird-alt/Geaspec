@@ -73,7 +73,7 @@ class StubPayPal:
         return self.result
 
 
-def make_app(tmp_path, payments=None, vpn=None, trial_minutes=0, screenshot_max_mb=250, site_password="", free_mode=False, invite_only=False, simple_mode=False, max_booking_hours=0, tester_db="", base_url="", vr_base_url=""):
+def make_app(tmp_path, payments=None, vpn=None, trial_minutes=0, screenshot_max_mb=250, site_password="", free_mode=False, invite_only=False, simple_mode=False, max_booking_hours=0, tester_db="", base_url="", vr_base_url="", vr_only=True):
     extra = {"base_url": base_url, "secure_cookies": base_url.startswith("https://")} if base_url else {}
     settings = Settings(
         **extra,
@@ -91,6 +91,7 @@ def make_app(tmp_path, payments=None, vpn=None, trial_minutes=0, screenshot_max_
         free_mode=free_mode,
         invite_only=invite_only,
         simple_mode=simple_mode,
+        vr_only=vr_only,
     )
     vpn = vpn or FakeVpn()
     if payments is None:
@@ -138,11 +139,11 @@ def db(app):
 
 
 def test_landing_page_renders(tmp_path, now):
-    app, _ = make_app(tmp_path)
+    app, _ = make_app(tmp_path, vr_only=False)
     c = TestClient(app)
     r = c.get("/")
     assert r.status_code == 200
-    # トップは入口だけ: Geaspec AI と Geaspec VR へ分かれる (ゲーム開発はやめた)
+    # VR_ONLY=0 のとき、トップは入口だけ: Geaspec AI と Geaspec VR へ分かれる
     assert "みんなで使う、" in r.text and "必要な人と分け合う" in r.text and 'href="#lend"' in r.text and 'href="/ai"' in r.text and 'href="/vrchat"' in r.text and "準備中" in r.text
     assert 'href="/gamedev"' in r.text and "Geaspec Studio" in r.text
     # 本体の上のメニューには、サービスへのリンクを並べない (入口はページの中のカード)
@@ -159,13 +160,13 @@ def test_landing_page_renders(tmp_path, now):
         assert f'href="{base}/requests"' in page.text and f'href="{base}/host"' in page.text
     # カタカナの読みでも見つかるように (タイトル・説明・検索エンジン向けのサイト名)
     assert "<title>Geaspec（ギアスペック）" in r.text and '"alternateName": ["ギアスペック"]' in r.text
-    # もとのトップページは /vrchat にそのまま残っている
+    # もとのトップページは /vrchat にそのまま残っている (常に予約ファースト)
     v = c.get("/vrchat")
     assert v.status_code == 200
     # Geaspec VR のページは淡い青 (ロゴも Geaspec VR)。トップはミントのまま
     assert 'class=" theme-vr"' in v.text and '<a class="logo-sub" href="/vrchat">VR</a>' in v.text and '<a class="logo" href="/"' in v.text
     assert "theme-vr" not in r.text and "theme-vr" in c.get("/slots").text
-    assert "PC版VRChat</mark>を。" in v.text and "<title>Geaspec VR | PC版VRChat" in v.text and 'id="register"' in v.text and "準備中" in v.text and "必要なもの" in v.text
+    assert "PC版VRChat</mark>を。" in v.text and "<title>Geaspec VR | PC版VRChat" in v.text and 'id="register"' in v.text and "空き枠を見て予約する" in v.text and "必要なもの" in v.text
 
 
 def test_slot_creation_converts_jst_to_utc(setup):
@@ -698,7 +699,7 @@ def test_site_login_rejects_open_redirect(tmp_path, now, monkeypatch):
 def test_only_public_pages_are_indexed(tmp_path, now):
     app, _ = make_app(tmp_path)
     c = TestClient(app)
-    for path in ("/", "/ai", "/vrchat", "/en", "/about", "/guide"):
+    for path in ("/", "/vrchat", "/en", "/about", "/guide"):
         r = c.get(path)
         assert "x-robots-tag" not in r.headers, path
         assert 'name="robots"' not in r.text and f'rel="canonical" href="http://localhost:8000{path}"' in r.text, path
@@ -711,6 +712,7 @@ def test_only_public_pages_are_indexed(tmp_path, now):
     sitemap = c.get("/sitemap.xml")
     assert sitemap.headers["content-type"].startswith("application/xml")
     assert "<loc>http://localhost:8000/about</loc>" in sitemap.text and "/admin" not in sitemap.text
+    assert "/ai</loc>" not in sitemap.text and "/gamedev</loc>" not in sitemap.text
 
 
 def test_gated_site_is_never_indexed(tmp_path, now):
@@ -1399,10 +1401,10 @@ def test_lender_pc_specs_are_shown_to_borrowers(tmp_path, now):
     signup(user, "user@example.com")
     line = "NVIDIA GeForce RTX 4070（12GB）・AMD Ryzen 7 7700 8-Core・メモリ 32GB"
     assert line in user.get("/slots").text
-    # VR の PC は Geaspec VR の中だけに出す (AI 側に PC の一覧は出さない)
-    assert user.get("/gpus", follow_redirects=False).headers["location"] == "/ai"
-    assert user.get("/hosts", follow_redirects=False).headers["location"] == "/ai"
-    assert "RTX 4070" not in user.get("/").text and "RTX 4070" not in user.get("/ai").text
+    # VR の PC は Geaspec VR の空き枠だけに出す (旧 /gpus・/hosts はトップへ)
+    assert user.get("/gpus", follow_redirects=False).headers["location"] == "/"
+    assert user.get("/hosts", follow_redirects=False).headers["location"] == "/"
+    assert "RTX 4070" not in user.get("/").text
     assert "の空き枠だけを表示しています" in user.get("/slots?host=1").text
     assert agent.post("/api/agent/specs", json={"gpu": "x" * 500, "ram_gb": -1}).json() == {"ok": True}
     assert "x" * 100 in user.get("/slots").text and "x" * 101 not in user.get("/slots").text
@@ -1718,16 +1720,25 @@ def test_english_top_page(tmp_path, now):
     """海外の人・会社に見せる英語のトップページ。ヘッダーとフッターも英語になる。"""
     app, _ = make_app(tmp_path)
     c = TestClient(app)
-    # 英語の Geaspec 全体の紹介と、英語の Geaspec VR の紹介 (VR の英語は青)
+    # 既定 (VR_ONLY=1) では /en も Geaspec VR の英語紹介 (青)
     r = c.get("/en")
-    assert r.status_code == 200 and '<html lang="en">' in r.text and "AI organization" in r.text
-    assert "geaspec.contact@gmail.com" in r.text and 'href="/"' in r.text and 'href="/en/vr"' in r.text
+    assert r.status_code == 200 and '<html lang="en">' in r.text and "Play VRChat in <mark" in r.text and "theme-vr" in r.text
+    assert "AI organization" not in r.text and "geaspec.contact@gmail.com" in r.text
     r = c.get("/en/vr")
     assert r.status_code == 200
     assert '<html lang="en">' in r.text and "Play VRChat in <mark" in r.text and "Create account" in r.text and "theme-vr" in r.text
     assert "geaspec.contact@gmail.com" in r.text and 'href="/vrchat"' in r.text  # 日本語の VR へ戻るリンク
     ja = c.get("/").text
-    assert '<html lang="ja">' in ja and 'href="/en"' in ja and "アカウントを作る" in ja
+    assert '<html lang="ja">' in ja and 'href="/en/vr"' in ja and "アカウントを作る" in ja
+
+    # VR_ONLY=0 では英語の Geaspec 全体の紹介が残る
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    app_multi, _ = make_app(multi_dir, vr_only=False)
+    cm = TestClient(app_multi)
+    rm = cm.get("/en")
+    assert rm.status_code == 200 and '<html lang="en">' in rm.text and "AI organization" in rm.text
+    assert "geaspec.contact@gmail.com" in rm.text and 'href="/"' in rm.text and 'href="/en/vr"' in rm.text
 
 
 def test_agent_download_button_points_to_this_version(tmp_path, now):
@@ -1764,7 +1775,7 @@ def test_bookings_list_shows_upcoming_first_and_folds_the_past(setup, now):
 
 def test_geaspec_vr_has_its_own_address(tmp_path, now):
     """Geaspec VR は vr.geaspec.com で見せる。本体で VR のページを開いたら VR の住所へ、その逆も送る。ログインは共通。"""
-    app, _ = make_app(tmp_path, base_url="https://geaspec.test", vr_base_url="https://vr.geaspec.test")
+    app, _ = make_app(tmp_path, base_url="https://geaspec.test", vr_base_url="https://vr.geaspec.test", vr_only=False)
     main = TestClient(app, base_url="https://geaspec.test")
     vr = TestClient(app, base_url="https://vr.geaspec.test")
     for path, to in (("/vrchat", "https://vr.geaspec.test/"), ("/slots", "https://vr.geaspec.test/slots"),
@@ -1802,7 +1813,7 @@ def test_geaspec_vr_has_its_own_address(tmp_path, now):
 
 
 def test_each_service_has_its_own_colour(tmp_path, now):
-    app, _ = make_app(tmp_path)
+    app, _ = make_app(tmp_path, vr_only=False)
     c = TestClient(app)
     body = lambda path: c.get(path).text.split("<body", 1)[1].split(">", 1)[0]
     assert "theme-ai" in body("/ai") and "theme-ai" in body("/ai/host") and "theme-vr" in body("/vrchat")
@@ -1812,7 +1823,7 @@ def test_each_service_has_its_own_colour(tmp_path, now):
 
 def test_waitlist_for_services_that_are_not_ready(tmp_path, now):
     """準備中の Geaspec AI に「始まったら知らせて」と登録できる。同じ人の 2 回目は書き直し。管理画面で見られる。"""
-    app, _ = make_app(tmp_path)
+    app, _ = make_app(tmp_path, vr_only=False)
     c = TestClient(app)
     r = c.post("/waitlist", data={"email": "Guest@Example.com", "service": "ai", "role": "guest",
                                    "note": "会議の録音をまとめたい", "back": "/ai"}, follow_redirects=False)
@@ -1859,7 +1870,7 @@ def test_tester_signup(tmp_path, now):
     from app.models import TesterSignup
     rows = db(app).query(TesterSignup).all()
     assert [(t.email, t.area, t.times) for t in rows] == [("tester@example.com", "長野県", "night,late")]
-    assert "開始したらメールで知らせてもらう" in c.get("/vrchat").text
+    assert "正式に始まったらお知らせを受け取る（先行登録・無料）" in c.get("/vrchat").text
     # Geaspec VR の入口にもフォームがあり、そこから送ると入口に戻る
     r = c.post("/test", data={**base, "email": "vr@example.com", "adult": "1", "agree": "1", "back": "/vrchat"},
                follow_redirects=False)
@@ -1898,9 +1909,13 @@ def test_daily_database_backup(tmp_path):
     assert backup.backup_once("postgresql://x") is None
 
 
-def test_ai_chat_prototype(setup):
-    """借りる人がサイトで聞いた質問を、貸す人の PC (Agent) が受け取って答える。会話はサイトに残る。"""
-    app, _vpn, user, agent = setup
+def test_ai_chat_prototype(tmp_path, now):
+    """借りる人がサイトで聞いた質問を、貸す人の PC (Agent) が受け取って答える。会話はサイトに残る (VR_ONLY=0)。"""
+    app, _vpn = make_app(tmp_path, vr_only=False)
+    token = admin_setup(TestClient(app))
+    user = TestClient(app)
+    signup(user, "user@example.com")
+    agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
     assert "いま答えられるパソコンはありません" in user.get("/ai/chat").text
     # よそのサイトのフォームからは送れない
     assert user.post("/ai/chat", data={"content": "x"}).status_code == 415
@@ -1939,15 +1954,16 @@ def test_ai_chat_prototype(setup):
 def test_footer_has_lender_app_download(tmp_path, now):
     app, _ = make_app(tmp_path)
     c = TestClient(app)
-    for path in ("/", "/vrchat", "/ai", "/en"):
+    for path in ("/", "/vrchat", "/en"):
         assert '/download/agent">' in c.get(path).text, path
 
 
 def test_vr_entrance_links_testers_to_slots_when_there_are_slots(setup, now):
-    """VR は準備中でも、空き枠があるときはテストの人が予約へ進める。"""
+    """VR 入口は予約ファーストで、空き枠があるときは件数つきで /slots へ案内する。"""
     app, _vpn, user, _agent = setup
     page = user.get("/vrchat").text
-    assert "テストに参加している方は" in page and 'href="/slots"' in page
+    assert "空き枠を見て予約する（1 件）" in page and 'href="/slots"' in page
+    assert "いまは空き枠がありません" not in page
 
 
 def test_meta_username_then_back_to_the_chosen_slot(tmp_path, now):

@@ -2431,6 +2431,13 @@ input:focus, select:focus, textarea:focus {
 .vr-book-cta h2 { margin: 0 0 10px; font-size: clamp(1.35rem, 1.1rem + 1vw, 1.85rem); }
 .vr-book-cta > p.muted { max-width: 36em; margin: 0 auto 22px; }
 .vr-book-cta .cta-row { justify-content: center; }
+.vr-no-slots { margin: 14px 0 0; }
+.prereg-small summary {
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: .22em;
+}
+.prereg-small details[open] summary { margin-bottom: 12px; }
 
 /* 空き枠・確認・予約詳細 */
 .slot {
@@ -2537,7 +2544,7 @@ body:not(.admin-page) .panel > p:last-child { margin-bottom: 0; }
   .logo-sub { padding: 2px 7px; font-size: .68rem; margin-left: 0; }
   .staging-badge { padding: 2px 7px; font-size: .65rem; margin-left: 0; }
   .nav-mobile { gap: 6px; flex: none; }
-  .nav-mobile .btn.small { padding: 0 12px; min-height: 40px; font-size: .85rem; }
+  .nav-mobile .btn.small { padding: 0 12px; min-height: 40px; font-size: .85rem; white-space: nowrap; }
   .menu > summary { width: 40px; height: 40px; }
   .auth-card { padding: 24px 18px; }
   .ticket-main { padding: 18px; }

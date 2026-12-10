@@ -13,7 +13,7 @@
 | ポート | 8000 | **8001** |
 | データ | `%LocalAppData%\GeaspecSite` | **`%USERPROFILE%\GeaspecSite-staging`** |
 | 公開 | Tailscale Funnel の 443 番（`https://<PC名>.<tailnet>.ts.net`）／Cloudflare（geaspec.com） | Tailscale Funnel の **8443 番**（`https://<PC名>.<tailnet>.ts.net:8443`） |
-| 見た目 | いつもどおり | `VR_ONLY=1`：トップが Geaspec VR（予約が主役）、AI・Studio を隠す、先行登録は下に小さく。上に小さく「テスト環境」の帯 |
+| 見た目 | 既定で `VR_ONLY=1`（Geaspec VR がトップ・AI/Studio を隠す・先行登録は下に小さく） | 同じ `VR_ONLY=1` に加え、ヘッダーに小さく「テスト環境」のバッジ |
 | メール・Discord・決済 | 設定どおり | すべて止まる（決済は fake） |
 | 合言葉 | 設定どおり | **必須**（`SITE_PASSWORD`） |
 
@@ -100,4 +100,4 @@ tailscale funnel status    # 443 → 8000（本番）と 8443 → 8001（テス�
 
 - テスト環境の起動は `APP_ENV=production` では拒否され、データ置き場が本番のフォルダ（`GeaspecSite`）だと止まります。
 - `tailscale funnel --https=8443` は 8443 番の設定だけを足します。`tailscale funnel status` で 443 番が `http://127.0.0.1:8000` のままか確かめてください。
-- `VR_ONLY` の既定はオフなので、本番の画面は変わりません。
+- `VR_ONLY` は本番・テスト環境ともに既定でオンです（`VR_ONLY=0` を明示すると以前の多サービス表示に戻せます）。

@@ -114,9 +114,14 @@ def create_app(
             return RedirectResponse(str(request.url.replace(scheme="https", port=None)), status_code=code)
         return await call_next(request)
 
+    active_indexable_paths = (
+        tuple(p for p in INDEXABLE_PATHS if p not in ("/ai", "/gamedev"))
+        if settings.vr_only else INDEXABLE_PATHS
+    )
+
     def indexable(path: str) -> bool:
         """検索エンジンに載せてよいページか (テスト環境・合言葉・招待制のときは、どこも載せない)。"""
-        return not settings.is_staging and not (settings.site_password or settings.invite_only) and path in INDEXABLE_PATHS
+        return not settings.is_staging and not (settings.site_password or settings.invite_only) and path in active_indexable_paths
 
     @app.middleware("http")
     async def private_site(request: Request, call_next):
@@ -161,7 +166,9 @@ def create_app(
             if path == "/en":
                 request.scope["path"] = "/en/vr"  # VR の住所の英語ページは、VR の英語の紹介
                 return await call_next(request)
-            if path in MAIN_ONLY_PATHS or path.startswith(MAIN_ONLY_PREFIXES):
+            main_paths = ("/about",) if settings.vr_only else MAIN_ONLY_PATHS
+            main_prefixes = ("/admin",) if settings.vr_only else MAIN_ONLY_PREFIXES
+            if path in main_paths or path.startswith(main_prefixes):
                 return RedirectResponse(settings.base_url + path + query, status_code=301)
             if path == "/":
                 request.scope["path"] = "/vrchat"
@@ -206,7 +213,7 @@ def create_app(
     def site_area(request: Request) -> str:
         """どのサイトのページか: "vr" (青)・"ai" (赤)・"gamedev" (紫)・"main" (緑、Geaspec 本体)。"""
         path = request.url.path
-        if settings.vr_only and path not in ("/en",):  # VR だけを見せるときは、どのページも Geaspec VR の見た目にする
+        if settings.vr_only:  # VR だけを見せるときは、どのページも Geaspec VR の見た目にする
             return "vr"
         if (vr_host and request.url.hostname == vr_host) or path in ("/vrchat", "/en/vr") or path.startswith(VR_PREFIXES):
             return "vr"
@@ -365,7 +372,7 @@ def create_app(
     @app.get("/gpus")
     @app.get("/hosts")
     def hosts_moved():
-        return RedirectResponse("/ai", status_code=301)
+        return RedirectResponse("/" if settings.vr_only else "/ai", status_code=301)
 
     # 準備中のサービス (Geaspec AI・ゲーム開発)。それぞれ「頼む」「依頼一覧」「貸し出し」のページを持つ
     SERVICES = {"ai": "Geaspec AI", "gamedev": "Geaspec Studio"}
@@ -517,7 +524,10 @@ def create_app(
 
     @app.get("/en", response_class=HTMLResponse)
     def index_en(request: Request, db: Session = Depends(get_db)):
-        """英語の Geaspec 全体の紹介 (海外の人・会社向け)。"""
+        """英語のトップページ。VR_ONLY のときは Geaspec VR の英語紹介を出す。"""
+        if settings.vr_only:
+            slots = services.available_slots(db, clock.utcnow(), settings.hold_minutes)
+            return render(request, db, "vrchat_en.html", slot_count=len(slots), page_lang="en")
         return render(request, db, "index_en.html", page_lang="en")
 
     @app.get("/en/vr", response_class=HTMLResponse)
@@ -563,7 +573,7 @@ def create_app(
     def sitemap():
         if site_gated() or settings.is_staging:
             raise HTTPException(404)
-        urls = "".join(f"<url><loc>{public_address(p)}</loc></url>" for p in INDEXABLE_PATHS)
+        urls = "".join(f"<url><loc>{public_address(p)}</loc></url>" for p in active_indexable_paths)
         xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>'
         return Response(xml, media_type="application/xml")
 

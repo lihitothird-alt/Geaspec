@@ -23,7 +23,7 @@
 > リポジトリの `nixos/` は予約サイトのサーバーではなく、**貸し手 PC 用の OS（Geaspec OS 試作）** の設定です。
 > 予約サイトの本番サーバー自体は `server/deploy/setup-linux.sh` によって Ubuntu サーバー上の systemd サービス（`geaspec-site.service`）として動いています。
 
-> **人に試してもらうとき（pilot）**：`VR_ONLY=1`（トップを Geaspec VR に・AI/Studio を隠す・先行登録は小さく）と
+> **人に試してもらうとき（pilot）**：既定の `VR_ONLY=1`（トップを Geaspec VR に・AI/Studio を隠す・先行登録は小さく）と
 > `staging.py --reset --pilot`（ランダムなパスワードのアカウント・コワーキングの PC・今日〜明後日の枠）を使います。
 > 手順は [docs/pilot/README.md](pilot/README.md)。
 
