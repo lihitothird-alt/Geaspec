@@ -24,6 +24,7 @@ import time
 import uuid
 import weakref
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Protocol
 
@@ -558,6 +559,15 @@ BROWSER_EXCLUDED_NAMES: frozenset[str] = frozenset({
 BROWSER_BLOCKED_MESSAGE = "この PC ではブラウザは開けません"
 
 
+@dataclass(frozen=True)
+class BrowserProcess:
+    """検出したブラウザプロセスの識別情報 (PID 再利用による誤操作防止用)。"""
+
+    pid: int
+    name: str
+    create_time: float
+
+
 def is_blocked_browser_name(
     name: str,
     browser_names: Iterable[str] = BROWSER_PROCESS_NAMES,
@@ -576,8 +586,11 @@ def current_session_browser_procs(
     session_id_fn: Callable[[int], int | None] = pid_session_id,
     my_session_fn: Callable[[], int | None] = current_session_id,
     process_iter_fn: Callable = psutil.process_iter,
-) -> list[tuple[int, str]]:
-    """現在の Windows セッションで動いている対象ブラウザの (PID, プロセス名) 一覧を返す。"""
+) -> list[BrowserProcess]:
+    """現在の Windows セッションで動いている対象ブラウザの識別情報一覧を返す。
+
+    create_time を取得できないプロセスは PID 再利用の照合ができないためフェイルクローズで除外する。
+    """
     wanted = {str(n).strip().lower() for n in browser_names} - BROWSER_EXCLUDED_NAMES
     if not wanted:
         return []
@@ -585,35 +598,49 @@ def current_session_browser_procs(
     if my_sid is None:
         return []
     own_pid = os.getpid()
-    found: list[tuple[int, str]] = []
-    for proc in process_iter_fn(["pid", "name"]):
+    found: list[BrowserProcess] = []
+    for proc in process_iter_fn(["pid", "name", "create_time"]):
         try:
             info = getattr(proc, "info", proc)
             name = str(info.get("name") or "")
             pid = int(info.get("pid") or 0)
+            ct = info.get("create_time")
         except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
             continue
-        if not pid or pid == own_pid:
+        if not pid or pid == own_pid or ct is None:
+            continue
+        try:
+            create_time = float(ct)
+        except (TypeError, ValueError):
             continue
         low = name.strip().lower()
         if low not in wanted or low in BROWSER_EXCLUDED_NAMES:
             continue
         if session_id_fn(pid) == my_sid:
-            found.append((pid, name))
+            found.append(BrowserProcess(pid=pid, name=name, create_time=create_time))
     return found
 
 
 class BrowserBackend(Protocol):
     """ブラウザ検出・終了操作の差し替え口 (本番は WindowsBrowserBackend、テストはモック)。"""
 
-    def find_browsers(self) -> list[tuple[int, str]]: ...
-    def post_close(self, pids: list[int]) -> int: ...
-    def wait_exit(self, pids: list[int], timeout: float) -> list[int]: ...
-    def terminate_pids(self, pids: list[int], *, kill_timeout: float) -> tuple[list[int], list[int], list[str]]: ...
+    def find_browsers(self) -> list[BrowserProcess]: ...
+    def post_close(self, targets: list[BrowserProcess]) -> int: ...
+    def wait_exit(self, targets: list[BrowserProcess], timeout: float) -> list[BrowserProcess]: ...
+    def terminate_pids(
+        self, targets: list[BrowserProcess], *, kill_timeout: float
+    ) -> tuple[list[BrowserProcess], list[BrowserProcess], list[str]]: ...
 
 
 class WindowsBrowserBackend:
-    """Windows 実機向けの現在セッション限定ブラウザ終了バックエンド。"""
+    """Windows 実機向けの現在セッション限定ブラウザ終了バックエンド。
+
+    PID 再利用 (TOCTOU) で別プロセス・他セッション・msedgewebview2.exe 等を誤操作しないよう、
+    post_close / wait_exit / terminate / kill の各直前に必ず
+    「現在セッション ID 一致」「create_time 一致」「対象ブラウザ名一致」を再検証する (フェイルクローズ)。
+    """
+
+    CREATE_TIME_TOLERANCE_SEC = 1e-3
 
     def __init__(
         self,
@@ -622,13 +649,52 @@ class WindowsBrowserBackend:
         session_id_fn: Callable[[int], int | None] = pid_session_id,
         my_session_fn: Callable[[], int | None] = current_session_id,
         process_iter_fn: Callable = psutil.process_iter,
+        process_factory: Callable[[int], psutil.Process] = psutil.Process,
+        wait_procs_fn: Callable = psutil.wait_procs,
+        enum_windows_fn: Callable[[], list[tuple[int, int, bool]]] | None = None,
+        post_message_fn: Callable[[int], bool] | None = None,
     ) -> None:
         self.browser_names = tuple(browser_names)
         self._session_id_fn = session_id_fn
         self._my_session_fn = my_session_fn
         self._process_iter_fn = process_iter_fn
+        self._process_factory = process_factory
+        self._wait_procs_fn = wait_procs_fn
+        self._enum_windows_fn = enum_windows_fn
+        self._post_message_fn = post_message_fn
 
-    def find_browsers(self) -> list[tuple[int, str]]:
+    def _verify_live_process(self, target: BrowserProcess) -> tuple[psutil.Process | None, str]:
+        """target がいまも現在セッションの同一ブラウザプロセスかを再検証する。
+
+        返り値: (proc, "ok") / (None, "access_denied") / (None, "mismatch")。
+        """
+        my_sid = self._my_session_fn()
+        if my_sid is None or target.pid <= 0 or target.pid == os.getpid():
+            return None, "mismatch"
+        if self._session_id_fn(target.pid) != my_sid:
+            return None, "mismatch"
+        try:
+            proc = self._process_factory(target.pid)
+            actual_name = str(proc.name() or "")
+            actual_ct = proc.create_time()
+        except psutil.NoSuchProcess:
+            return None, "mismatch"
+        except psutil.AccessDenied:
+            return None, "access_denied"
+        except (OSError, ValueError, TypeError):
+            return None, "mismatch"
+        if actual_ct is None:
+            return None, "mismatch"
+        try:
+            if abs(float(actual_ct) - float(target.create_time)) > self.CREATE_TIME_TOLERANCE_SEC:
+                return None, "mismatch"
+        except (TypeError, ValueError):
+            return None, "mismatch"
+        if not is_blocked_browser_name(actual_name, self.browser_names):
+            return None, "mismatch"
+        return proc, "ok"
+
+    def find_browsers(self) -> list[BrowserProcess]:
         return current_session_browser_procs(
             self.browser_names,
             session_id_fn=self._session_id_fn,
@@ -636,97 +702,196 @@ class WindowsBrowserBackend:
             process_iter_fn=self._process_iter_fn,
         )
 
-    def post_close(self, pids: list[int]) -> int:
-        """現在のセッションの対象 PID が持つトップレベルウィンドウへ WM_CLOSE を送る。"""
-        if sys.platform != "win32" or not pids:
-            return 0
+    def _iter_visible_top_windows(self) -> list[tuple[int, int]]:
+        """可視トップレベルウィンドウの (hwnd, pid) 一覧を返す。"""
+        if self._enum_windows_fn is not None:
+            return [(int(hwnd), int(pid)) for hwnd, pid, visible in self._enum_windows_fn() if visible]
+        if sys.platform != "win32":
+            return []
         from ctypes import wintypes
 
-        wanted = set(pids)
-        my_sid = self._my_session_fn()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowVisible.restype = wintypes.BOOL
         user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        user32.PostMessageW.restype = wintypes.BOOL
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        sent = [0]
+        windows: list[tuple[int, int]] = []
 
         def visit(hwnd, _lparam):
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            p = int(pid.value)
-            if p in wanted:
-                if my_sid is not None and self._session_id_fn(p) != my_sid:
-                    return True
-                if user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
-                    sent[0] += 1
+            if user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    windows.append((int(hwnd), int(pid.value)))
             return True
 
         user32.EnumWindows(enum_proc(visit), 0)
-        return sent[0]
+        return windows
 
-    def wait_exit(self, pids: list[int], timeout: float) -> list[int]:
-        """pids が終了するまで最大 timeout 秒待ち、まだ生きている PID 一覧を返す。"""
-        procs: list[psutil.Process] = []
-        for pid in pids:
-            try:
-                procs.append(psutil.Process(pid))
-            except psutil.NoSuchProcess:
+    def _post_wm_close(self, hwnd: int) -> bool:
+        if self._post_message_fn is not None:
+            return bool(self._post_message_fn(hwnd))
+        if sys.platform != "win32":
+            return False
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.PostMessageW.restype = wintypes.BOOL
+        return bool(user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
+
+    def post_close(self, targets: list[BrowserProcess]) -> int:
+        """現在のセッションの対象ブラウザが持つ可視トップレベルウィンドウへ WM_CLOSE を送る。"""
+        if not targets:
+            return 0
+        if self._enum_windows_fn is None and sys.platform != "win32":
+            return 0
+        # my_sid が取得できない場合はフェイルクローズ
+        if self._my_session_fn() is None:
+            return 0
+        verified_by_pid: dict[int, BrowserProcess] = {}
+        for target in targets:
+            proc, _ = self._verify_live_process(target)
+            if proc is not None:
+                verified_by_pid[target.pid] = target
+        if not verified_by_pid:
+            return 0
+        sent = 0
+        for hwnd, pid in self._iter_visible_top_windows():
+            target = verified_by_pid.get(pid)
+            if target is None:
                 continue
+            # PostMessageW の直前にも PID 再利用・セッション一致を再検証する
+            proc, _ = self._verify_live_process(target)
+            if proc is None:
+                continue
+            if self._post_wm_close(hwnd):
+                sent += 1
+        return sent
+
+    def wait_exit(self, targets: list[BrowserProcess], timeout: float) -> list[BrowserProcess]:
+        """同一ブラウザプロセスが終了するまで最大 timeout 秒待ち、まだ生きている対象を返す。"""
+        if not targets:
+            return []
+        target_by_pid: dict[int, BrowserProcess] = {}
+        procs: list[psutil.Process] = []
+        for target in targets:
+            proc, _ = self._verify_live_process(target)
+            if proc is None:
+                continue
+            target_by_pid[target.pid] = target
+            procs.append(proc)
         if not procs:
             return []
-        _, alive = psutil.wait_procs(procs, timeout=max(0.0, timeout))
-        return [p.pid for p in alive]
+        _, alive_procs = self._wait_procs_fn(procs, timeout=max(0.0, timeout))
+        still_alive: list[BrowserProcess] = []
+        for proc in alive_procs:
+            target = target_by_pid.get(proc.pid)
+            if target is None:
+                continue
+            # wait_procs 後に PID 再利用が起きていれば元のブラウザは終了済みとみなす
+            verified, _ = self._verify_live_process(target)
+            if verified is not None:
+                still_alive.append(target)
+        return still_alive
 
-    def terminate_pids(self, pids: list[int], *, kill_timeout: float = 1.0) -> tuple[list[int], list[int], list[str]]:
-        """対象 PID を terminate -> 待機 -> kill する。(閉じた PID, 閉じられなかった PID, エラー) を返す。"""
-        closed: list[int] = []
-        failed: list[int] = []
+    def terminate_pids(
+        self, targets: list[BrowserProcess], *, kill_timeout: float = 1.0
+    ) -> tuple[list[BrowserProcess], list[BrowserProcess], list[str]]:
+        """検証済みの対象プロセスのみ terminate -> 待機 -> kill する。
+
+        返り値: (終了させた対象, 終了できなかった対象, エラー)。
+        PID 再利用・他セッション・除外プロセスは操作せず安全にスキップする。
+        """
+        closed: list[BrowserProcess] = []
+        failed: list[BrowserProcess] = []
         errors: list[str] = []
-        procs: list[psutil.Process] = []
-        for pid in pids:
-            try:
-                proc = psutil.Process(pid)
-                proc.terminate()
-                procs.append(proc)
-            except psutil.NoSuchProcess:
-                closed.append(pid)
-            except psutil.AccessDenied:
-                failed.append(pid)
-                errors.append(f"ブラウザ (pid={pid}) を閉じられませんでした (アクセス拒否・管理者権限で起動中の可能性)")
-            except Exception as exc:  # noqa: BLE001
-                failed.append(pid)
-                errors.append(f"ブラウザ (pid={pid}) を閉じられませんでした: {exc}")
+        terminated: dict[int, tuple[BrowserProcess, psutil.Process]] = {}
 
-        if not procs:
+        for target in targets:
+            proc, status = self._verify_live_process(target)
+            if status == "access_denied":
+                failed.append(target)
+                errors.append(
+                    f"ブラウザ (pid={target.pid}) を閉じられませんでした (アクセス拒否・管理者権限で起動中の可能性)"
+                )
+                continue
+            if proc is None:
+                # すでに終了済み、または PID 再利用・他セッションのため一切触らない
+                continue
+            try:
+                proc.terminate()
+                terminated[target.pid] = (target, proc)
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                failed.append(target)
+                errors.append(
+                    f"ブラウザ (pid={target.pid}) を閉じられませんでした (アクセス拒否・管理者権限で起動中の可能性)"
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed.append(target)
+                errors.append(f"ブラウザ (pid={target.pid}) を閉じられませんでした: {exc}")
+
+        if not terminated:
             return closed, failed, errors
 
-        gone, alive = psutil.wait_procs(procs, timeout=max(0.0, kill_timeout))
-        closed.extend(p.pid for p in gone)
+        gone, alive = self._wait_procs_fn([p for _, p in terminated.values()], timeout=max(0.0, kill_timeout))
+        for proc in gone:
+            entry = terminated.get(proc.pid)
+            if entry is not None:
+                closed.append(entry[0])
         if not alive:
             return closed, failed, errors
 
-        killed_procs: list[psutil.Process] = []
+        killed: dict[int, tuple[BrowserProcess, psutil.Process]] = {}
         for proc in alive:
+            entry = terminated.get(proc.pid)
+            if entry is None:
+                continue
+            target = entry[0]
+            # kill() 直前にも必ず再検証 (terminate -> wait 中の PID 再利用を防ぐ)
+            verified, status = self._verify_live_process(target)
+            if status == "access_denied":
+                failed.append(target)
+                errors.append(f"ブラウザ (pid={target.pid}) の強制終了が拒否されました")
+                continue
+            if verified is None:
+                closed.append(target)
+                continue
             try:
-                proc.kill()
-                killed_procs.append(proc)
+                verified.kill()
+                killed[target.pid] = (target, verified)
             except psutil.NoSuchProcess:
-                closed.append(proc.pid)
+                closed.append(target)
             except psutil.AccessDenied:
-                failed.append(proc.pid)
-                errors.append(f"ブラウザ (pid={proc.pid}) の強制終了が拒否されました")
+                failed.append(target)
+                errors.append(f"ブラウザ (pid={target.pid}) の強制終了が拒否されました")
             except Exception as exc:  # noqa: BLE001
-                failed.append(proc.pid)
-                errors.append(f"ブラウザ (pid={proc.pid}) の強制終了に失敗しました: {exc}")
+                failed.append(target)
+                errors.append(f"ブラウザ (pid={target.pid}) の強制終了に失敗しました: {exc}")
 
-        if killed_procs:
-            gone2, still_alive = psutil.wait_procs(killed_procs, timeout=min(max(0.0, kill_timeout), 1.0))
-            closed.extend(p.pid for p in gone2)
+        if killed:
+            gone2, still_alive = self._wait_procs_fn(
+                [p for _, p in killed.values()],
+                timeout=min(max(0.0, kill_timeout), 1.0),
+            )
+            for proc in gone2:
+                entry = killed.get(proc.pid)
+                if entry is not None:
+                    closed.append(entry[0])
             for proc in still_alive:
-                failed.append(proc.pid)
-                errors.append(f"ブラウザ (pid={proc.pid}) が終了しませんでした")
+                entry = killed.get(proc.pid)
+                if entry is None:
+                    continue
+                target = entry[0]
+                verified, _ = self._verify_live_process(target)
+                if verified is None:
+                    closed.append(target)
+                else:
+                    failed.append(target)
+                    errors.append(f"ブラウザ (pid={target.pid}) が終了しませんでした")
         return closed, failed, errors
 
 
@@ -739,6 +904,7 @@ class BrowserGuard:
       終わらないものだけ終了させる (借り手への通知は出さない)。
     - 監視中 (`start`〜`stop`) に新しくブラウザが起動したら即座に閉じ、`on_blocked` で
       借り手へ「この PC ではブラウザは開けません」と短く知らせる。
+    - `mark_released()` はロックを取らず即座に完了し、`terminate_pids()` や通知処理の完了を待たない。
     """
 
     def __init__(
@@ -765,35 +931,34 @@ class BrowserGuard:
         self.clock = clock
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
-        self._released = False
+        self._released_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_notify_at: float = -1e9
-        self._unclosable_pids: set[int] = set()
+        self._unclosable: set[tuple[int, float]] = set()
 
     def close_existing(self, *, abort_check: Callable[[], bool] | None = None) -> list[str]:
         """貸し出しの前から動いている現在セッションのブラウザを準備で閉じる (正規終了優先)。"""
-        if self._released or (abort_check is not None and abort_check()):
+        if self._released_event.is_set() or (abort_check is not None and abort_check()):
             return []
         found = self.backend.find_browsers()
         if not found:
             return []
-        names = sorted({name for _, name in found}, key=str.lower)
-        pids = [pid for pid, _ in found]
+        names = sorted({p.name for p in found}, key=str.lower)
         label = ", ".join(names)
         if self.dry_run:
-            log.info("[dry-run] 既に開いているブラウザを閉じます: %s (pids=%s)", label, pids)
+            log.info("[dry-run] 既に開いているブラウザを閉じます: %s (pids=%s)", label, [p.pid for p in found])
             return []
         try:
-            sent = self.backend.post_close(pids)
+            sent = self.backend.post_close(found)
         except Exception as exc:  # noqa: BLE001 - 合図に失敗してもフォールバックで閉じる
             log.warning("ブラウザへ閉じる合図を送れませんでした (%s): %s", label, exc)
             sent = 0
         log.info("貸し出しの準備のため、開いていたブラウザを閉じます (正規の終了・ウィンドウ %d 個に合図): %s", sent, label)
         wait_total = self.graceful_timeout if sent else min(self.graceful_timeout, 0.5)
-        alive = list(pids)
+        alive = list(found)
         deadline = self.clock() + wait_total
         while alive:
-            if self._released or (abort_check is not None and abort_check()):
+            if self._released_event.is_set() or (abort_check is not None and abort_check()):
                 return []
             remaining = deadline - self.clock()
             if remaining <= 0:
@@ -803,7 +968,7 @@ class BrowserGuard:
         if not alive:
             log.info("開いていたブラウザが自分で終わりました: %s", label)
             return []
-        if self._released or (abort_check is not None and abort_check()):
+        if self._released_event.is_set() or (abort_check is not None and abort_check()):
             return []
         log.warning("%.1f 秒待ってもブラウザが終わらないため終了します: %s", wait_total, label)
         _, _, errors = self.backend.terminate_pids(alive, kill_timeout=self.kill_timeout)
@@ -811,35 +976,38 @@ class BrowserGuard:
 
     def check_once(self) -> list[str]:
         """現在セッションで新しく起動したブラウザがあれば即座に閉じる。閉じたプロセス名一覧を返す。"""
-        cb: Callable[[list[str]], None] | None = None
-        closed_names: list[str] = []
+        if self._released_event.is_set():
+            return []
+        found = self.backend.find_browsers()
         with self._lock:
-            if self._released:
+            if self._released_event.is_set():
                 return []
-            found = self.backend.find_browsers()
-            live_pids = {pid for pid, _ in found}
-            self._unclosable_pids &= live_pids
-            actionable = [(pid, name) for pid, name in found if pid not in self._unclosable_pids]
-            if not actionable:
-                return []
-            pids = [pid for pid, _ in actionable]
-            names = sorted({name for _, name in actionable}, key=str.lower)
-            if self.dry_run:
-                log.info("[dry-run] 貸し出し中に起動されたブラウザを閉じます: %s", ", ".join(names))
-                return names
-            closed_pids, failed_pids, errors = self.backend.terminate_pids(pids, kill_timeout=self.fast_kill_timeout)
-            self._unclosable_pids.update(failed_pids)
-            for err in errors:
-                log.warning("%s", err)
-            closed_set = set(closed_pids)
-            closed_names = sorted({name for pid, name in actionable if pid in closed_set}, key=str.lower)
-            if closed_names:
+            live_keys = {(p.pid, p.create_time) for p in found}
+            self._unclosable &= live_keys
+            actionable = [p for p in found if (p.pid, p.create_time) not in self._unclosable]
+        if not actionable or self._released_event.is_set():
+            return []
+        names = sorted({p.name for p in actionable}, key=str.lower)
+        if self.dry_run:
+            log.info("[dry-run] 貸し出し中に起動されたブラウザを閉じます: %s", ", ".join(names))
+            return names
+        # terminate_pids はロック外で実行する (mark_released / stop を絶対に待たせない)
+        closed_targets, failed_targets, errors = self.backend.terminate_pids(
+            actionable, kill_timeout=self.fast_kill_timeout
+        )
+        for err in errors:
+            log.warning("%s", err)
+        cb: Callable[[list[str]], None] | None = None
+        closed_names = sorted({p.name for p in closed_targets}, key=str.lower)
+        with self._lock:
+            self._unclosable.update((p.pid, p.create_time) for p in failed_targets)
+            if closed_names and not self._released_event.is_set():
                 log.warning("貸し出し中にブラウザ（%s）が起動されたため閉じました", ", ".join(closed_names))
                 now = self.clock()
                 if now - self._last_notify_at >= self.notify_cooldown:
                     self._last_notify_at = now
                     cb = self.on_blocked
-        if cb is not None and not self._released:
+        if cb is not None and not self._released_event.is_set():
             try:
                 cb(closed_names)
             except Exception as exc:  # noqa: BLE001 - 通知に失敗しても監視は止めない
@@ -847,7 +1015,7 @@ class BrowserGuard:
         return closed_names
 
     def _run(self) -> None:
-        while not self._stop_event.is_set() and not self._released:
+        while not self._stop_event.is_set() and not self._released_event.is_set():
             try:
                 self.check_once()
             except Exception as exc:  # noqa: BLE001 - 監視スレッドを落とさない
@@ -858,8 +1026,8 @@ class BrowserGuard:
     def start(self) -> bool:
         """貸し出し中のブラウザ監視スレッドを開始する。"""
         with self._lock:
-            self._released = False
-            self._unclosable_pids.clear()
+            self._released_event.clear()
+            self._unclosable.clear()
             if self.dry_run:
                 return False
             if self._thread is not None and self._thread.is_alive():
@@ -875,35 +1043,34 @@ class BrowserGuard:
                 self._thread is not None
                 and self._thread.is_alive()
                 and not self._stop_event.is_set()
-                and not self._released
+                and not self._released_event.is_set()
             )
 
     def ensure_running(self) -> bool:
         """利用中に監視スレッドが止まっていれば再開する (解除宣言後は絶対に再開しない)。"""
         with self._lock:
-            if self._released or self._stop_event.is_set() or self.dry_run:
+            if self._released_event.is_set() or self._stop_event.is_set() or self.dry_run:
                 return False
             if self._thread is not None and self._thread.is_alive():
                 return True
             return self.start()
 
     def mark_released(self) -> None:
-        """非常停止・片づけ開始時に即座に監視を止め、以降ブラウザを閉じないようにする。"""
-        with self._lock:
-            self._released = True
-            self._stop_event.set()
+        """非常停止・片づけ開始時にロックなしで即座に監視を止め、以降ブラウザを閉じないようにする。"""
+        self._released_event.set()
+        self._stop_event.set()
 
     def stop(self, timeout: float = 2.0) -> None:
         """ブラウザ監視スレッドを安全に終了する。何度呼んでも・どのスレッドから呼んでも安全。"""
         self.mark_released()
         with self._lock:
             thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if thread is not None and thread is not threading.current_thread() and timeout > 0:
             thread.join(timeout=timeout)
         with self._lock:
             if self._thread is thread and (thread is None or not thread.is_alive()):
                 self._thread = None
-            self._unclosable_pids.clear()
+            self._unclosable.clear()
 
 
 # ---------------------------------------------------------------------------
