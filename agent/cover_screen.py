@@ -21,6 +21,8 @@ import os
 import sys
 import threading
 
+from lending_lockdown import TOUCH_ABSORB_MESSAGES, all_monitors_virtual_rect
+
 log = logging.getLogger(__name__)
 
 COVER_TEXT = "Geaspec：VRChat を準備しています…"
@@ -39,6 +41,11 @@ WM_MOUSEACTIVATE = 0x0021
 WM_DISPLAYCHANGE = 0x007E
 WM_SYSCOMMAND = 0x0112
 WM_TIMER = 0x0113
+# Virtual Desktop の "Use touch input" 経由で届くタッチ／ポインター入力を覆いで吸い取る
+WM_TOUCH = 0x0240
+WM_POINTERUPDATE = 0x0245
+WM_POINTERDOWN = 0x0246
+WM_POINTERUP = 0x0247
 WM_APP = 0x8000
 MSG_SHOW, MSG_HIDE, MSG_QUIT = WM_APP + 1, WM_APP + 2, WM_APP + 3
 SC_CLOSE = 0xF060
@@ -173,6 +180,15 @@ class CoverScreen:
         user32.RegisterClassW.restype = wintypes.ATOM
         user32.UnregisterClassW.argtypes = (wintypes.LPCWSTR, wintypes.HINSTANCE)
         user32.IsWindow.argtypes = (wintypes.HWND,)
+        try:
+            user32.RegisterTouchWindow.argtypes = (wintypes.HWND, wintypes.ULONG)
+            user32.RegisterTouchWindow.restype = wintypes.BOOL
+            user32.CloseTouchInputHandle.argtypes = (wintypes.HANDLE,)
+            user32.CloseTouchInputHandle.restype = wintypes.BOOL
+            user32.UnregisterTouchWindow.argtypes = (wintypes.HWND,)
+            user32.UnregisterTouchWindow.restype = wintypes.BOOL
+        except AttributeError:
+            pass
         user32.GetMessageW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT)
         user32.TranslateMessage.argtypes = (ctypes.c_void_p,)
         user32.DispatchMessageW.argtypes = (ctypes.c_void_p,)
@@ -210,9 +226,13 @@ class CoverScreen:
         black = gdi32.GetStockObject(BLACK_BRUSH)
 
         def cover_whole_desktop(hwnd) -> None:
-            # 全部のモニターを合わせた範囲 (VD の仮想モニターが後から増えても、ここで合わせ直す)
-            x, y = user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-            w, h = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN), user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            # 全部のモニターを合わせた物理座標 (DPI が混在する環境や VD 仮想モニター追加でもすき間を作らない)
+            rect = all_monitors_virtual_rect()
+            if rect is not None:
+                x, y, w, h = rect
+            else:
+                x, y = user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+                w, h = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN), user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
             user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
 
         def paint(hwnd) -> None:
@@ -269,6 +289,14 @@ class CoverScreen:
                 return 1  # サインアウト・シャットダウンは止めない (貸し手の非常時の止め方)
             if msg == WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE
+            if msg == WM_TOUCH:
+                try:
+                    user32.CloseTouchInputHandle(wintypes.HANDLE(lparam))
+                except Exception:  # noqa: BLE001
+                    pass
+                return 0
+            if msg in TOUCH_ABSORB_MESSAGES:
+                return 0
             if msg == WM_SETCURSOR:
                 user32.SetCursor(None)  # マウスのカーソルも隠す
                 return 1
@@ -300,6 +328,10 @@ class CoverScreen:
             )
             if not hwnd:
                 raise OSError(f"CreateWindowExW に失敗しました ({kernel32.GetLastError()})")
+            try:
+                user32.RegisterTouchWindow(hwnd, 0)
+            except Exception:  # noqa: BLE001
+                pass
             self._hwnd = hwnd
             self._thread_ready.set()
             msg = wintypes.MSG()
@@ -309,6 +341,10 @@ class CoverScreen:
         finally:
             self._hwnd = 0
             if hwnd and user32.IsWindow(hwnd):
+                try:
+                    user32.UnregisterTouchWindow(hwnd)
+                except Exception:  # noqa: BLE001
+                    pass
                 user32.DestroyWindow(hwnd)
             user32.UnregisterClassW(class_name, hinst)
             del wndproc_ref

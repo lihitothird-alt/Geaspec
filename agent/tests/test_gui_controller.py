@@ -256,6 +256,7 @@ class ReadinessTest(unittest.TestCase):
 
     def test_checklist_reports_each_condition(self):
         c = self.controller()
+        c.cfg.streamer_path = self.root / "missing_streamer.exe"
         steam = self.steam(with_vrchat=False)
         with mock.patch.object(h, "steam_root", return_value=steam), mock.patch.object(h, "is_admin_account", return_value=True):
             items = {label: (state, tip) for label, state, tip in c.readiness(now=0)}
@@ -271,9 +272,9 @@ class ReadinessTest(unittest.TestCase):
         h.STATUS.state, h.STATUS.last_poll_at, h.STATUS.host_state = "unreachable", self.NOW, "pending"
         (steam / "steamapps" / "appmanifest_438100.acf").write_text("")
         with mock.patch.object(h, "steam_root", return_value=steam), mock.patch.object(h, "is_admin_account", return_value=False):
-            cached = {label: state for label, state, _ in c.readiness(now=10)}
-            fresh = {label: state for label, state, _ in c.readiness(now=40)}
-        self.assertEqual(cached["VRChat が入っている"], "ng")  # ファイルは 30 秒ごとにだけ見直す
+            cached = {label: state for label, state, _ in c.readiness(now=2)}
+            fresh = {label: state for label, state, _ in c.readiness(now=6)}
+        self.assertEqual(cached["VRChat が入っている"], "ng")  # ファイルは 5 秒ごとにだけ見直す
         self.assertEqual(fresh["VRChat が入っている"], "ok")
         self.assertEqual((fresh["予約サイトにつながっている"], fresh["運営の承認"]), ("ng", "wait"))
 
@@ -313,6 +314,118 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(items_for(True, 0)[label][0], "ng")
         self.assertEqual(items_for(False, 100)[label], ("ok", ""))
         self.assertNotIn(label, items_for(None, 200))  # 判定できないときは ok にしない
+
+    def test_overlay_guide_image_is_bundled_and_readable(self):
+        from PIL import Image
+
+        path = g.STEAM_OVERLAY_GUIDE_IMAGE
+        self.assertTrue(path.is_file(), f"案内画像がありません: {path}")
+        with Image.open(path) as im:
+            self.assertGreater(im.width, 200)
+            self.assertGreater(im.height, 100)
+            self.assertEqual(im.format, "PNG")
+        self.assertEqual(len(g.STEAM_OVERLAY_STEPS), 3)
+        self.assertIn("Steam を一度終了", g.STEAM_OVERLAY_RESTART_NOTE)
+        self.assertIn("Steam を一度終了", g.STEAM_OVERLAY_CHECKLIST_NOTE)
+
+    def test_readiness_reuses_vdf_cache_until_file_changes_and_recheck_forces_reload(self):
+        c = self.controller()
+        steam = self.steam(with_vrchat=True)
+        (steam / "config").mkdir()
+        (steam / "config" / "loginusers.vdf").write_text(
+            '"users"\n{\n "76561198000000002"\n {\n  "AccountName" "geaspec_lend"\n  "MostRecent" "1"\n }\n}\n',
+            encoding="utf-8",
+        )
+        lc = steam / "userdata" / "39734274" / "config" / "localconfig.vdf"
+        lc.parent.mkdir(parents=True)
+        lc.write_text(
+            '"UserLocalConfigStore"\n{\n "system" { "EnableGameOverlay" "1" }\n "apps" { "438100" { "OverlayAppEnable" "1" } }\n}\n',
+            encoding="utf-8",
+        )
+        label = g.STEAM_OVERLAY_LABEL
+
+        with mock.patch.object(h, "steam_root", return_value=steam), \
+                mock.patch.object(g, "windows_ac_sleep_timeout_seconds", return_value=0), \
+                mock.patch.object(h, "vrchat_steam_overlay_enabled", wraps=h.vrchat_steam_overlay_enabled) as spy:
+            first = dict((lab, st) for lab, st, _ in c.readiness(now=0))
+            self.assertEqual(first[label], "ng")
+            self.assertEqual(spy.call_count, 1)
+
+            # 5 秒経っても localconfig.vdf が変わっていなければ再パースしない
+            second = dict((lab, st) for lab, st, _ in c.readiness(now=6))
+            self.assertEqual(second[label], "ng")
+            self.assertEqual(spy.call_count, 1)
+
+            # localconfig.vdf が更新されたら 5 秒後の確認で自動的に読み直す
+            lc.write_text(
+                '"UserLocalConfigStore"\n{\n "system" { "EnableGameOverlay" "1" }\n "apps" { "438100" { "OverlayAppEnable" "0" } }\n}\n ',
+                encoding="utf-8",
+            )
+            third = dict((lab, st) for lab, st, _ in c.readiness(now=12))
+            self.assertEqual(third[label], "ok")
+            self.assertEqual(spy.call_count, 2)
+
+            # 「もう一度確かめる」は 5 秒未満・ファイル未変更でも即座に読み直す
+            c.recheck_readiness(now=13)
+            self.assertEqual(spy.call_count, 3)
+
+    def test_booking_summary_warns_to_keep_agent_running(self):
+        c = self.controller()
+        ready = [("Steam", "ok", ""), ("VRChat", "ok", "")]
+        st = h.STATUS
+        st.state = "idle"
+        st.next_starts_at = self.NOW + dt.timedelta(minutes=58)
+        st.next_ends_at = self.NOW + dt.timedelta(hours=2)
+
+        for meta, vd_ready in (("", False), ("guest_a", False), ("guest_a", True)):
+            st.next_meta_username = meta
+            st.next_vd_ready = vd_ready
+            _, _, sub, _ = c.home_summary(ready, self.NOW)
+            self.assertIn("Geaspec Agent も起動したまま", sub)
+            self.assertIn("閉じると貸し出しが始まりません", sub)
+
+    def test_quit_confirmation_and_hide_to_tray_with_upcoming_booking(self):
+        self.assertIsNone(g.quit_confirmation_message(running=False, in_session=False))
+        msg_idle = g.quit_confirmation_message(running=True, in_session=False)
+        self.assertIn("予約を受け付けなくなります", msg_idle)
+        starts = self.NOW + dt.timedelta(minutes=45)
+        ends = self.NOW + dt.timedelta(hours=2)
+        msg_booked = g.quit_confirmation_message(running=True, in_session=False, next_starts_at=starts, next_ends_at=ends)
+        self.assertIn("次の貸し出し", msg_booked)
+        self.assertIn("貸し出しが始まりません", msg_booked)
+        msg_session = g.quit_confirmation_message(running=True, in_session=True, next_starts_at=starts, next_ends_at=ends)
+        self.assertIn("利用中です", msg_session)
+
+        # 予約があるときは 2 回目以降の「×」でも通知領域にしまったことを知らせる
+        win = g.AgentWindow.__new__(g.AgentWindow)
+        win.root = mock.Mock()
+        win.tray = mock.Mock()
+        win.told_about_tray = True
+        h.STATUS.next_starts_at = starts
+        win.hide_to_tray()
+        win.root.withdraw.assert_called_once()
+        win.tray.notify.assert_called_once()
+        self.assertIn("画面右下のアイコンにしまいました", win.tray.notify.call_args.args[0])
+
+    def test_sleep_warning_shows_when_windows_ac_sleep_is_short(self):
+        c = self.controller()
+        st = h.STATUS
+        st.state = "idle"
+        st.next_starts_at = self.NOW + dt.timedelta(minutes=50)
+        c._ac_sleep_seconds = 0
+        self.assertEqual(c.sleep_warning(self.NOW), "")
+        c._ac_sleep_seconds = 15 * 60
+        warn = c.sleep_warning(self.NOW)
+        self.assertIn("15分", warn)
+        self.assertIn("スリープ", warn)
+        # 利用中や予約なしでは出さない
+        st.state = "session"
+        self.assertEqual(c.sleep_warning(self.NOW), "")
+        st.state = "idle"
+        st.next_starts_at = None
+        self.assertEqual(c.sleep_warning(self.NOW), "")
+        self.assertEqual(g.format_sleep_timeout(3600), "1時間")
+        self.assertEqual(g.format_sleep_timeout(5400), "1時間30分")
 
     def test_home_summary_says_one_thing_at_a_time(self):
         c = self.controller()

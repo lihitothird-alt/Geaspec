@@ -48,10 +48,13 @@
   </div>
 
   {% if booking.launch_problem and booking.status in ("confirmed", "active", "completed") %}
-  <div class="flash error" role="alert">
+  {% set is_browser_notice = "ブラウザは開けません" in booking.launch_problem %}
+  {% if not is_browser_notice or booking.status in live_states %}
+  <div class="flash {{ 'warn' if is_browser_notice else 'error' }}" role="alert">
     <strong>PC からのお知らせ：{{ booking.launch_problem }}</strong>
-    {% if booking.status in live_states %}<br>PC が自動でやり直しています。数分たっても VRChat が映らないときは、運営に連絡してください。{% else %}<br>ご不便をおかけしました。運営が確認して、ご連絡します。{% endif %}
+    {% if is_browser_notice %}<br>安全のため、貸し出し中は PC のブラウザを自動で閉じています。VRChat はそのまま続けて遊べます。{% elif booking.status in live_states and "Tailscale" in booking.launch_problem %}<br>Tailscale がオフのままだと音が大きく遅れたり途切れたりすることがあります。Quest の Tailscale をオンにして Virtual Desktop をつなぎ直すと、このお知らせは消えます。{% elif booking.status in live_states and "予約ページの「VRChat を起動」" in booking.launch_problem %}<br>自動でやり直せませんでした。下の「VRChat を起動」を押すか、運営に連絡してください。{% elif booking.status in live_states %}<br>PC が自動でやり直しています。数分たっても VRChat が映らないときは、運営に連絡してください。{% else %}<br>ご不便をおかけしました。運営が確認して、ご連絡します。{% endif %}
   </div>
+  {% endif %}
   {% endif %}
 
   {% if booking.status in live_states and booking.borrower_meta_username %}

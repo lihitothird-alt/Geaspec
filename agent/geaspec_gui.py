@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 
 import host_agent as h
+import lending_lockdown as ll
 import tray
 
 POLL_INTERVAL_DEFAULT = 15.0
@@ -75,6 +76,110 @@ STEAM_ACCOUNT_STEPS = (
     "VRChat のプロパティで「ゲーム中に Steam オーバーレイを有効にする」をオフにする",
     "この PC の Steam に、貸し出し専用のアカウントでログインする",
 )
+
+STEAM_OVERLAY_LABEL = "VRChat の Steam オーバーレイを止めている"
+STEAM_OVERLAY_GUIDE_IMAGE = Path(__file__).resolve().parent / "guides" / "vrchat_steam_overlay.png"
+STEAM_OVERLAY_STEPS = (
+    "Steam の「ライブラリ」で VRChat を右クリック",
+    "「プロパティ」を開く",
+    "「一般」の一番上にある「ゲーム中に Steam オーバーレイを有効にする」のスイッチをオフにする",
+)
+STEAM_OVERLAY_RESTART_NOTE = (
+    "オフにしたのに「!」が消えないときは、Steam を一度終了して立ち上げ直してください。"
+)
+STEAM_OVERLAY_CHECKLIST_NOTE = (
+    "オフにしたのに変わらないときは Steam を一度終了して立ち上げ直す"
+)
+
+VD_TOUCH_INPUT_LABEL = "Virtual Desktop の「Use touch input」をオフにしている"
+VD_TOUCH_GUIDE_IMAGE = Path(__file__).resolve().parent / "guides" / "vd_use_touch_input.png"
+VD_TOUCH_STEPS = (
+    "Virtual Desktop Streamer を開く",
+    "上の「OPTIONS」タブを開く",
+    "「Use touch input」のチェックを外す（オフにする）",
+)
+VD_TOUCH_NOTE = (
+    "同じ画面の下にある「Videos」→「Change location...」で空のフォルダを選ぶと、"
+    "Quest の VIDEOS タブに PC の動画が出なくなります（個人ファイルは動きません）。"
+)
+
+
+def windows_ac_sleep_timeout_seconds() -> int | None:
+    """Windows の電源接続（AC）時のスリープまでの秒数を返す（0 はスリープしない）。取得できなければ None。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        def _guid(text: str) -> _GUID:
+            u = uuid.UUID(text)
+            return _GUID(u.fields[0], u.fields[1], u.fields[2], (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+
+        powrprof = ctypes.windll.powrprof
+        scheme_ptr = ctypes.POINTER(_GUID)()
+        if powrprof.PowerGetActiveScheme(None, ctypes.byref(scheme_ptr)) != 0 or not scheme_ptr:
+            return None
+        try:
+            sub_sleep = _guid("238c9fa8-0aad-41ed-83f4-97be242c8f20")
+            standby = _guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da")
+            value = wintypes.DWORD()
+            rc = powrprof.PowerReadACValueIndex(
+                None, scheme_ptr, ctypes.byref(sub_sleep), ctypes.byref(standby), ctypes.byref(value)
+            )
+            return int(value.value) if rc == 0 else None
+        finally:
+            ctypes.windll.kernel32.LocalFree(scheme_ptr)
+    except Exception:  # noqa: BLE001 - 環境差で失敗しても画面は止めない
+        return None
+
+
+def format_sleep_timeout(seconds: int) -> str:
+    """スリープまでの秒数を「15分」「1時間」のように読みやすくする。"""
+    minutes = max(1, (int(seconds) + 59) // 60)
+    if minutes >= 60:
+        hours, rem = divmod(minutes, 60)
+        return f"{hours}時間{rem}分" if rem else f"{hours}時間"
+    return f"{minutes}分"
+
+
+def quit_confirmation_message(
+    running: bool,
+    in_session: bool,
+    next_starts_at: dt.datetime | None = None,
+    next_ends_at: dt.datetime | None = None,
+) -> str | None:
+    """アプリを終了するときの確認文。確認が不要なら None。"""
+    if in_session:
+        return "利用中です。終了すると今のセッションを終了し、PC のデータを削除します。\n終了しますか？"
+    if not running:
+        return None
+    if next_starts_at is not None:
+        end = f"{next_ends_at:%H:%M}" if next_ends_at else ""
+        return (
+            f"次の貸し出し（{day_label(next_starts_at)} {next_starts_at:%H:%M}〜{end}）が予定されています。\n"
+            "Geaspec Agent を終了すると貸し出しが始まりません。\n本当に終了しますか？"
+        )
+    return "Agent を終了すると、予約を受け付けなくなります。\n終了しますか？"
+
+
+def _file_stat_sig(path: Path | None) -> tuple[str, int, int] | None:
+    """ファイルの更新時刻とサイズ (キャッシュ判定用)。読めなければ None。"""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def nbsp(text: str) -> str:
@@ -199,6 +304,205 @@ def open_steam_account(root, controller, on_done=None) -> None:
     top.grab_set()
 
 
+def _load_guide_photo(path: Path, max_width: int = 560):
+    """案内用の PNG 画像を読み込み、tk 用の画像オブジェクトを返す。読めなければ None。"""
+    if not path.is_file():
+        return None
+    try:
+        from PIL import Image, ImageTk
+
+        with Image.open(path) as img:
+            if img.width > max_width:
+                height = max(1, round(img.height * max_width / img.width))
+                img = img.resize((max_width, height), Image.LANCZOS)
+            else:
+                img = img.copy()
+        return ImageTk.PhotoImage(img)
+    except Exception:  # noqa: BLE001 - PIL や画像読み込みの失敗時は文章だけで開く
+        try:
+            import tkinter as tk
+
+            return tk.PhotoImage(file=str(path))
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def open_steam_overlay_guide(root, on_recheck=None):
+    """VRChat の Steam オーバーレイをオフにする場所を、画像と 3 ステップの小さな窓で案内する。"""
+    import tkinter as tk
+    from tkinter import ttk
+
+    family = pick_font_family(root)
+    top = tk.Toplevel(root)
+    top.title("VRChat の Steam オーバーレイをオフにする")
+    top.configure(bg=COLORS["bg"])
+    top.transient(root)
+    top.resizable(False, False)
+    body = tk.Frame(top, bg=COLORS["bg"])
+    body.pack(fill="both", expand=True, padx=22, pady=18)
+    tk.Label(
+        body,
+        text="VRChat の Steam オーバーレイをオフにする",
+        font=(family, 13, "bold"),
+        fg=COLORS["ink"],
+        bg=COLORS["bg"],
+        anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        body,
+        text=nbsp("VRChat の購入画面が開かないようにするため、赤い枠のスイッチをオフにします。"),
+        font=(family, 10),
+        fg=COLORS["muted"],
+        bg=COLORS["bg"],
+        anchor="w",
+        justify="left",
+        wraplength=560,
+    ).pack(fill="x", pady=(4, 10))
+
+    photo = _load_guide_photo(STEAM_OVERLAY_GUIDE_IMAGE, max_width=560)
+    if photo is not None:
+        top._guide_photo = photo  # type: ignore[attr-defined]  # GC 防止
+        img_box = tk.Frame(body, bg=COLORS["line"], padx=1, pady=1)
+        img_box.pack(fill="x", pady=(0, 12))
+        tk.Label(img_box, image=photo, bg="#1b222a", bd=0).pack()
+
+    steps = tk.Frame(body, bg=COLORS["card"], highlightbackground=COLORS["line"], highlightthickness=1)
+    steps.pack(fill="x")
+    for n, line in enumerate(STEAM_OVERLAY_STEPS, 1):
+        row = tk.Frame(steps, bg=COLORS["card"])
+        row.pack(fill="x", padx=14, pady=(10 if n == 1 else 5, 10 if n == len(STEAM_OVERLAY_STEPS) else 0))
+        tk.Label(
+            row, text=str(n), width=2, font=(family, 10, "bold"), fg=COLORS["on_mint"], bg=COLORS["mint"]
+        ).pack(side="left", anchor="n")
+        tk.Label(
+            row, text=nbsp(line), font=(family, 10), fg=COLORS["ink"], bg=COLORS["card"],
+            anchor="w", justify="left", wraplength=490,
+        ).pack(side="left", padx=(10, 0), fill="x")
+
+    note = tk.Frame(body, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+    note.pack(fill="x", pady=(10, 0))
+    tk.Label(
+        note,
+        text=nbsp(f"※ {STEAM_OVERLAY_RESTART_NOTE}"),
+        font=(family, 9),
+        fg=COLORS["ink"],
+        bg=COLORS["warn_bg"],
+        anchor="w",
+        justify="left",
+        wraplength=536,
+    ).pack(fill="x", padx=12, pady=8)
+
+    buttons = tk.Frame(body, bg=COLORS["bg"])
+    buttons.pack(fill="x", pady=(14, 0))
+    if on_recheck is not None:
+        status_var = tk.StringVar(value="")
+
+        def recheck() -> None:
+            on_recheck()
+            status_var.set("確かめ直しました")
+
+        ttk.Button(buttons, text="もう一度確かめる", style="Primary.TButton", command=recheck).pack(side="left")
+        ttk.Button(buttons, text="閉じる", command=top.destroy).pack(side="left", padx=10)
+        tk.Label(buttons, textvariable=status_var, font=(family, 9), fg=COLORS["ok"], bg=COLORS["bg"]).pack(
+            side="left", padx=(4, 0)
+        )
+    else:
+        ttk.Button(buttons, text="閉じる", style="Primary.TButton", command=top.destroy).pack(side="left")
+    place_center(top, over=root)
+    top.grab_set()
+    return top
+
+
+def open_vd_touch_guide(root, on_recheck=None, on_open_streamer=None):
+    """Virtual Desktop Streamer の「Use touch input」をオフにする場所を、画像と 3 ステップで案内する。"""
+    import tkinter as tk
+    from tkinter import ttk
+
+    family = pick_font_family(root)
+    top = tk.Toplevel(root)
+    top.title("Virtual Desktop の「Use touch input」をオフにする")
+    top.configure(bg=COLORS["bg"])
+    top.transient(root)
+    top.resizable(False, False)
+    body = tk.Frame(top, bg=COLORS["bg"])
+    body.pack(fill="both", expand=True, padx=22, pady=18)
+    tk.Label(
+        body,
+        text="Virtual Desktop の「Use touch input」をオフにする",
+        font=(family, 13, "bold"),
+        fg=COLORS["ink"],
+        bg=COLORS["bg"],
+        anchor="w",
+    ).pack(fill="x")
+    tk.Label(
+        body,
+        text=nbsp("借り手のスワイプ操作が Windows のタッチ入力として通り抜けるのを防ぐため、チェックを外します。"),
+        font=(family, 10),
+        fg=COLORS["muted"],
+        bg=COLORS["bg"],
+        anchor="w",
+        justify="left",
+        wraplength=560,
+    ).pack(fill="x", pady=(4, 10))
+
+    photo = _load_guide_photo(VD_TOUCH_GUIDE_IMAGE, max_width=560)
+    if photo is not None:
+        top._guide_photo = photo  # type: ignore[attr-defined]  # GC 防止
+        img_box = tk.Frame(body, bg=COLORS["line"], padx=1, pady=1)
+        img_box.pack(fill="x", pady=(0, 12))
+        tk.Label(img_box, image=photo, bg="#181a1e", bd=0).pack()
+
+    steps = tk.Frame(body, bg=COLORS["card"], highlightbackground=COLORS["line"], highlightthickness=1)
+    steps.pack(fill="x")
+    for n, line in enumerate(VD_TOUCH_STEPS, 1):
+        row = tk.Frame(steps, bg=COLORS["card"])
+        row.pack(fill="x", padx=14, pady=(10 if n == 1 else 5, 10 if n == len(VD_TOUCH_STEPS) else 0))
+        tk.Label(
+            row, text=str(n), width=2, font=(family, 10, "bold"), fg=COLORS["on_mint"], bg=COLORS["mint"]
+        ).pack(side="left", anchor="n")
+        tk.Label(
+            row, text=nbsp(line), font=(family, 10), fg=COLORS["ink"], bg=COLORS["card"],
+            anchor="w", justify="left", wraplength=490,
+        ).pack(side="left", padx=(10, 0), fill="x")
+
+    note = tk.Frame(body, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+    note.pack(fill="x", pady=(10, 0))
+    tk.Label(
+        note,
+        text=nbsp(f"※ {VD_TOUCH_NOTE}"),
+        font=(family, 9),
+        fg=COLORS["ink"],
+        bg=COLORS["warn_bg"],
+        anchor="w",
+        justify="left",
+        wraplength=536,
+    ).pack(fill="x", padx=12, pady=8)
+
+    buttons = tk.Frame(body, bg=COLORS["bg"])
+    buttons.pack(fill="x", pady=(14, 0))
+    if on_open_streamer is not None:
+        ttk.Button(buttons, text="Streamer を開く", style="Card.TButton", command=on_open_streamer).pack(
+            side="left", padx=(0, 8)
+        )
+    if on_recheck is not None:
+        status_var = tk.StringVar(value="")
+
+        def recheck() -> None:
+            on_recheck()
+            status_var.set("確かめ直しました")
+
+        ttk.Button(buttons, text="もう一度確かめる", style="Primary.TButton", command=recheck).pack(side="left")
+        ttk.Button(buttons, text="閉じる", command=top.destroy).pack(side="left", padx=10)
+        tk.Label(buttons, textvariable=status_var, font=(family, 9), fg=COLORS["ok"], bg=COLORS["bg"]).pack(
+            side="left", padx=(4, 0)
+        )
+    else:
+        ttk.Button(buttons, text="閉じる", style="Primary.TButton", command=top.destroy).pack(side="left")
+    place_center(top, over=root)
+    top.grab_set()
+    return top
+
+
 def validate_settings(server: str, token: str) -> str | None:
     if not server.startswith(("https://", "http://")):
         return "予約サイトの URL は http:// か https:// で始めてください"
@@ -216,6 +520,15 @@ class AgentController:
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.cleanup_thread: threading.Thread | None = None
+        self._disk_checked_at = -1e9
+        self._login_cache_sig: tuple[str, int, int] | None = None
+        self._login_cache_account: str | None = None
+        self._login_cache_localconfig: Path | None = None
+        self._overlay_cache_sig: tuple[str, int, int] | None = None
+        self._overlay_cache_value: bool | None = None
+        self._vd_touch_cache_sig: tuple[str, int, int] | None = None
+        self._vd_touch_cache_value: bool | None = None
+        self._ac_sleep_seconds: int | None = None
         self.reload()
 
     # --- 設定 -----------------------------------------------------------
@@ -321,7 +634,14 @@ class AgentController:
         data = {**h.load_config_file(self.config_path), "lending_steam_account": account}
         h.save_config_file(self.config_path, data)
         self.reload()
-        self._disk_checked_at = -1e9  # すぐに確かめ直す
+        self.invalidate_disk_cache()
+
+    def invalidate_disk_cache(self) -> None:
+        """次回 readiness() 呼び出し時に、Steam 等のファイルを必ず読み直す。"""
+        self._disk_checked_at = -1e9
+        self._login_cache_sig = None
+        self._overlay_cache_sig = None
+        self._vd_touch_cache_sig = None
 
     def lending_summary(self) -> str:
         return h.lending_user_summary(self.cfg.wipe_targets)
@@ -386,22 +706,62 @@ class AgentController:
 
     # --- 貸し出せる状態かのチェックリスト ---------------------------------
 
-    DISK_CHECK_SEC = 30.0
+    DISK_CHECK_SEC = 5.0
 
-    def readiness(self, now: float | None = None) -> list[tuple[str, str, str]]:
+    def _refresh_disk(self, force: bool = False) -> None:
+        """Steam や Streamer の状態を確かめる。VDF ファイルは更新時刻・サイズが変わったときだけ読み直す。"""
+        root = h.steam_root()
+        streamer_ok = self.cfg.streamer_path.is_file()
+        steam_ok = root is not None
+        vrchat_ok = h.is_steam_app_installed(root)
+
+        login_path = (root / "config" / "loginusers.vdf") if root is not None else None
+        login_sig = _file_stat_sig(login_path)
+        if not force and login_sig is not None and login_sig == self._login_cache_sig:
+            steam_account = self._login_cache_account
+            localconfig_path = self._login_cache_localconfig
+        else:
+            steam_account = h.steam_logged_in_account(root)
+            localconfig_path = h.steam_localconfig_path(root)
+            self._login_cache_sig = login_sig
+            self._login_cache_account = steam_account
+            self._login_cache_localconfig = localconfig_path
+
+        lc_sig = _file_stat_sig(localconfig_path)
+        if not force and lc_sig is not None and lc_sig == self._overlay_cache_sig:
+            overlay_on = self._overlay_cache_value
+        else:
+            overlay_on = h.vrchat_steam_overlay_enabled(root)
+            self._overlay_cache_sig = lc_sig
+            self._overlay_cache_value = overlay_on
+
+        vd_sig = _file_stat_sig(ll.VD_STREAMER_SETTINGS_DEFAULT)
+        if not force and vd_sig is not None and vd_sig == self._vd_touch_cache_sig:
+            vd_touch_on = self._vd_touch_cache_value
+        else:
+            vd_touch_on = h.vd_touch_input_enabled()
+            self._vd_touch_cache_sig = vd_sig
+            self._vd_touch_cache_value = vd_touch_on
+
+        self._ac_sleep_seconds = windows_ac_sleep_timeout_seconds()
+        self._disk = (streamer_ok, steam_ok, vrchat_ok, steam_account, overlay_on, vd_touch_on)
+
+    def recheck_readiness(self, now: float | None = None) -> list[tuple[str, str, str]]:
+        """「もう一度確かめる」用。キャッシュを捨てて今すぐファイルを読み直す。"""
+        self.invalidate_disk_cache()
+        return self.readiness(now=now, force=True)
+
+    def readiness(self, now: float | None = None, force: bool = False) -> list[tuple[str, str, str]]:
         """貸し出せる状態かのチェックリスト [(項目, ok / ng / wait, できていないときのひとこと)]。すべて自動で確かめる。
 
         ログインと貸し出し専用ユーザーは、できていなければホームではなく設定の画面が出るので、ここには入れない。
-        ファイルを見る項目 (Steam など) は 30 秒ごとにだけ確かめ直す (画面は 0.5 秒ごとに呼ぶため)。
+        ファイルを見る項目 (Steam など) は 5 秒ごとに確かめ直し、VDF は更新時刻が変わったときだけ読み直す。
         """
         now = time.monotonic() if now is None else now
-        if now - getattr(self, "_disk_checked_at", -1e9) >= self.DISK_CHECK_SEC:
-            root = h.steam_root()
-            self._disk = (self.cfg.streamer_path.is_file(), root is not None, h.is_steam_app_installed(root),
-                          h.is_admin_account(), h.steam_logged_in_account(root),
-                          h.vrchat_steam_overlay_enabled(root))
+        if force or now - getattr(self, "_disk_checked_at", -1e9) >= self.DISK_CHECK_SEC:
+            self._refresh_disk(force=force)
             self._disk_checked_at = now
-        streamer_ok, steam_ok, vrchat_ok, admin, steam_account, overlay_on = self._disk
+        streamer_ok, steam_ok, vrchat_ok, steam_account, overlay_on, vd_touch_on = self._disk
         st = h.STATUS
         items = []
         site = "予約サイトにつながっている"
@@ -437,10 +797,39 @@ class AgentController:
             items.append((label, "ok", ""))
         # VRChat の購入 (VRChat+・クレジット) の確認は Steam オーバーレイに出る。止めておくと購入を完了できない
         if steam_ok and vrchat_ok and overlay_on is not None:
-            items.append(("VRChat の Steam オーバーレイを止めている", "ng" if overlay_on else "ok",
-                          "VRChat の「プロパティ」で「Steam オーバーレイ」をオフ" if overlay_on else ""))
+            items.append((STEAM_OVERLAY_LABEL, "ng" if overlay_on else "ok",
+                          "オフにする" if overlay_on else ""))
+        # Virtual Desktop の Use touch input がオンだとスワイプがタッチ入力として WH_MOUSE_LL をすり抜ける (読み取りのみ)
+        if self.cfg.streamer == "vd" and streamer_ok and vd_touch_on is not None:
+            items.append((VD_TOUCH_INPUT_LABEL, "ng" if vd_touch_on else "ok",
+                          "オフにする" if vd_touch_on else ""))
         # 貸し出し用の標準ユーザーの確認は、試作のあいだは外している (始めやすくするため)
         return items
+
+    def session_warning(self) -> str:
+        """利用中の注意 (Tailscale 未接続など)。なければ空。"""
+        st = h.STATUS
+        if st.state != "session":
+            return ""
+        return str(st.session_warning or "").strip()
+
+    def sleep_warning(self, now: dt.datetime | None = None) -> str:
+        """予約の前に PC のスリープ設定が短いときの注意文。問題なければ空。"""
+        st = h.STATUS
+        if self.in_session() or st.next_starts_at is None:
+            return ""
+        timeout = self._ac_sleep_seconds
+        if timeout is None or timeout <= 0:
+            return ""
+        now = now or dt.datetime.now()
+        until = max(0.0, (st.next_starts_at - now).total_seconds())
+        # 1 時間以内、または次の予約開始より短い時間でスリープする設定なら注意を出す
+        if timeout <= 3600 or timeout <= until:
+            return (
+                f"この PC は {format_sleep_timeout(timeout)} でスリープする設定です。"
+                "スリープすると貸し出しが始まらないため、Windows の「電源とスリープ」で「なし」にしておくのがおすすめです"
+            )
+        return ""
 
     def home_summary(self, items: list[tuple[str, str, str]], now: dt.datetime) -> tuple[str, str, str, str]:
         """ホームのいちばん上に出す (見出しの上の小さな文字, 見出し, 説明, 色)。ほかの場所と同じことは書かない。"""
@@ -468,14 +857,15 @@ class AgentController:
             end = f"{st.next_ends_at:%H:%M}" if st.next_ends_at else ""
             left = (st.next_starts_at - now).total_seconds()
             when = f"あと {until_text(left)}で" if left > 60 else "まもなく"
+            keep_open = "PC をつけたまま、この Geaspec Agent も起動したままにしてください（閉じると貸し出しが始まりません）"
             if st.next_meta_username and not st.next_vd_ready:
                 return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
-                        f"{when}自動で始まります。下の Meta ユーザー名を Streamer に貼ってください", "warn")
+                        f"{when}自動で始まります。下の Meta ユーザー名を Streamer に貼ってください。\n{keep_open}", "warn")
             if st.next_meta_username and st.next_vd_ready:
                 return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
-                        f"{when}自動で始まります（Streamer 準備済み）。PC はつけたままにしてください", "ok")
+                        f"{when}自動で始まります（Streamer 準備済み）。\n{keep_open}", "ok")
             return ("次の貸し出し", f"{day_label(st.next_starts_at)} {st.next_starts_at:%H:%M}〜{end}",
-                    f"{when}自動で始まります。PC はつけたままにしてください", "ok")
+                    f"{when}自動で始まります。\n{keep_open}", "ok")
         return "いまの状態", "貸し出しの準備ができています", "Web サイトで貸し出す時間を決めると、予約を受けられます", "ok"
 
     # --- 次の借り手の Meta ユーザー名 (Virtual Desktop Streamer 手動設定ガイド) ---
@@ -672,14 +1062,19 @@ def draw_logo(canvas, cx: float, cy: float, width: float, color: str, bg: str) -
         canvas.create_oval(*pt(hx - 4.2, hy - 4.2), *pt(hx + 4.2, hy + 4.2), fill=bg, outline="")
 
 
-def should_cover(state: str) -> bool:
-    """利用中と後片付け中は、パソコンの画面 (デスクトップ) を覆って見せない。"""
+def should_cover(state: str, emergency: bool = False) -> bool:
+    """利用中と後片付け中は、パソコンの画面 (デスクトップ) を覆って見せない (非常停止時は即消す)。"""
+    if emergency:
+        return False
     return state in ("session", "cleaning")
 
 
 def virtual_screen(root) -> tuple[int, int, int, int]:
-    """すべてのモニターを合わせた範囲 (x, y, 幅, 高さ)。"""
+    """すべてのモニターを合わせた物理座標の範囲 (x, y, 幅, 高さ)。DPI 混在環境でもすき間を作らない。"""
     if sys.platform == "win32":
+        rect = ll.all_monitors_virtual_rect()
+        if rect is not None:
+            return rect
         try:
             import ctypes
 
@@ -709,19 +1104,22 @@ def countdown_text(seconds: float) -> str:
 
 
 def cover_content(state: str, ends_at: dt.datetime | None, total_seconds: float,
-                  now: dt.datetime, dots: int = 3) -> dict:
+                  now: dt.datetime, dots: int = 3, warning: str = "") -> dict:
     """幕に出す文言と色 (デザイン案: 利用中 / 残り 5 分 / 片づけ中)。"""
+    warn = str(warning or "").strip()
     if state == "cleaning":
         return {
             "mode": "cleaning", "pill": "貸し出しは終了しました", "pill_bg": COVER["mint"], "pill_fg": COVER["bg"],
             "big": "データを片づけています" + "." * dots, "lines": ("ご利用ありがとうございました", "ふつうは数分で終わります"),
             "footer": "片づけが終わると、この画面は自動で消えます。電源は切らないでください",
+            "warning": "",
         }
     if ends_at is None:
         return {
             "mode": "preparing", "pill": "Geaspec で貸し出し中", "pill_bg": COVER["primary"], "pill_fg": COVER["bg"],
             "big": "準備しています" + "." * dots, "lines": ("まもなく始まります", ""),
             "footer": "このパソコンは利用中のため操作できません",
+            "warning": warn,
         }
     left = (ends_at - now).total_seconds()
     progress = max(0.0, min(1.0, left / total_seconds)) if total_seconds > 0 else 0.0
@@ -736,6 +1134,7 @@ def cover_content(state: str, ends_at: dt.datetime | None, total_seconds: float,
         "lines": ("写真の撮り忘れはありませんか？", "終わる時間になると、自動で終了します") if ending else
                  ("ゲームはそのまま続いています", "デスクトップ表示を閉じると、VR に戻れます"),
         "footer": f"このパソコンは貸し出し中です。{ends_at:%H:%M} に自動で元に戻ります",
+        "warning": warn,
     }
 
 
@@ -766,20 +1165,67 @@ class CoverWindow:
         self.size = (0, 0)
         self.rect: tuple[int, int, int, int] | None = None
         self.dots = 0
+        self._hwnd = 0
+        self._touch_shield = ll.WindowTouchShield()
+        self._canvas_touch_shield = ll.WindowTouchShield()
+
+    def cleanup(self) -> None:
+        """root.destroy() の前に明示的に WndProc を元に戻してから解放する (WM_DESTROY 中の解放によるクラッシュ防止)。"""
+        self._canvas_touch_shield.uninstall()
+        self._touch_shield.uninstall()
 
     def _no_activate(self) -> None:
-        """幕を出しても VRChat から入力を奪わないようにし、Alt+Tab の一覧にも出さない (Windows のみ)。"""
+        """幕を出しても VRChat から入力を奪わず、Alt+Tab に出さず、親と子 Canvas の両方でタッチを吸い取る (Windows)。"""
         if self.styled or sys.platform != "win32":
             return
         self.styled = True
         try:
             import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetParent.argtypes = (wintypes.HWND,)
+            user32.GetParent.restype = wintypes.HWND
+            get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            get_long.argtypes = (wintypes.HWND, ctypes.c_int)
+            get_long.restype = ctypes.c_ssize_t
+            set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+            set_long.restype = ctypes.c_ssize_t
+
+            top_id = int(self.top.winfo_id())
+            parent_hwnd = int(user32.GetParent(wintypes.HWND(top_id)) or 0)
+            hwnd = parent_hwnd or top_id
+            self._hwnd = hwnd
+            GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = -20, 0x80, 0x08000000
+            style = int(get_long(wintypes.HWND(hwnd), GWL_EXSTYLE))
+            set_long(wintypes.HWND(hwnd), GWL_EXSTYLE, ctypes.c_ssize_t(style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+            # 親の Toplevel だけでなく、画面全体を覆う子の Canvas HWND にも RegisterTouchWindow + サブクラス化を入れる
+            self._touch_shield.install(hwnd)
+            canvas_hwnd = int(self.canvas.winfo_id())
+            if canvas_hwnd and canvas_hwnd != hwnd:
+                self._canvas_touch_shield.install(canvas_hwnd)
+        except (AttributeError, OSError):
+            pass
+
+    def _apply_physical_bounds(self, x: int, y: int, w: int, hgt: int) -> None:
+        """DPI が異なるモニター混在時でも Tk の座標変換に引きずられず物理座標いっぱいに覆う。"""
+        if sys.platform != "win32" or not getattr(self, "_hwnd", 0):
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
 
             user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.top.winfo_id()) or self.top.winfo_id()
-            GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = -20, 0x80, 0x08000000
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+            user32.SetWindowPos.argtypes = (
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+            )
+            HWND_TOPMOST = -1
+            SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0010, 0x0040
+            user32.SetWindowPos(
+                wintypes.HWND(self._hwnd), wintypes.HWND(HWND_TOPMOST),
+                int(x), int(y), int(w), int(hgt), SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
         except (AttributeError, OSError):
             pass
 
@@ -836,9 +1282,13 @@ class CoverWindow:
             y += 32 * k * 1.5
         if second:
             c.create_text(cx, y + 13 * k, text=second, font=font(24), fill=COVER["muted"])
+            y += 24 * k * 1.5
+        if content.get("warning"):
+            y += 16 * k
+            c.create_text(cx, y + 16 * k, text=f"⚠ {content['warning']}", font=font(30, True), fill=COVER["yellow"])
         c.create_text(cx, hgt - 64 * k, text=content["footer"], font=font(28), fill=COVER["foot"])
 
-    def show(self, state: str, ends_at: dt.datetime | None, total_seconds: float) -> None:
+    def show(self, state: str, ends_at: dt.datetime | None, total_seconds: float, warning: str = "") -> None:
         # 毎回 (0.5 秒ごと) 全部のモニターの範囲を測り直す。借り手が Virtual Desktop でつながると、
         # VD の仮想モニター (Virtual Desktop Monitor) が増えることがあり、最初の大きさのままだと
         # 増えたモニターにデスクトップが見えてしまう (2026-12-08 のテストで見えていた)
@@ -852,10 +1302,11 @@ class CoverWindow:
             self._no_activate()
             self.visible = True
         self.dots = self.dots % 3 + 1
-        self._draw(cover_content(state, ends_at, total_seconds, dt.datetime.now(), self.dots))
-        # ほかのウィンドウが前に出ても、毎回いちばん前に戻す
+        self._draw(cover_content(state, ends_at, total_seconds, dt.datetime.now(), self.dots, warning=warning))
+        # ほかのウィンドウが前に出ても、毎回いちばん前に戻す (DPI 混在でも物理座標で隙間なく覆う)
         self.top.attributes("-topmost", True)
         self.top.lift()
+        self._apply_physical_bounds(*rect)
 
     def hide(self) -> None:
         if self.visible:
@@ -924,6 +1375,11 @@ class AgentWindow:
                         focuscolor=COLORS["mint"])
         style.map("Card.TButton", background=[("disabled", COLORS["bg"]), ("active", COLORS["hover"])],
                   foreground=[("disabled", COLORS["muted"])], bordercolor=[("focus", COLORS["mint"])])
+        style.configure("Small.TButton", font=self.font_small, padding=(8, 2), background=COLORS["bg"], foreground=COLORS["primary"],
+                        bordercolor=COLORS["line"], lightcolor=COLORS["line"], darkcolor=COLORS["line"], borderwidth=1, relief="solid",
+                        focuscolor=COLORS["mint"])
+        style.map("Small.TButton", background=[("disabled", COLORS["bg"]), ("active", COLORS["hover"])],
+                  foreground=[("disabled", COLORS["muted"])], bordercolor=[("focus", COLORS["mint"])])
         for name, size, pad in (("Primary.TButton", 10, (14, 6)), ("Big.TButton", 12, (20, 10))):
             style.configure(name, font=(family, size, "bold"), padding=pad, background=COLORS["mint"],
                             foreground=COLORS["on_mint"], bordercolor=COLORS["mint"], lightcolor=COLORS["mint"],
@@ -967,7 +1423,10 @@ class AgentWindow:
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.cover = CoverWindow(self)
+        # 非常停止 (Ctrl+Alt+Shift+F12) が押されたら 500ms の tick を待たず即座に GUI の幕を消す
+        h.STATUS.on_emergency_ui = self._on_emergency_ui
         self.seen_new_bookings = h.STATUS.new_bookings
+        self.seen_session_warning = ""
         # 画面右下 (通知領域) のアイコン。ふだんはウィンドウを閉じて、ここで動き続ける
         self.tray = tray.Tray()
         self.told_about_tray = False
@@ -1026,7 +1485,7 @@ class AgentWindow:
 
     def tick(self) -> None:
         self.update_cover()
-        if self.home is not None:
+        if self.home is not None and not self.hidden():
             self.home.update_status()
         self.handle_tray()
         if h.STATUS.new_bookings != self.seen_new_bookings:
@@ -1038,8 +1497,15 @@ class AgentWindow:
                 if h.STATUS.next_meta_username and not h.STATUS.next_vd_ready:
                     self.tray.notify(note)
                 self.bring_to_front()
+        session_warn = self.c.session_warning()
+        if session_warn != self.seen_session_warning:
+            self.seen_session_warning = session_warn
+            if session_warn:
+                self.tray.notify(session_warn)
         self.drain_logs()
         if self.closing and not self.c.running():
+            h.STATUS.on_emergency_ui = None
+            self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
             return
@@ -1071,15 +1537,25 @@ class AgentWindow:
 
     def hide_to_tray(self) -> None:
         self.root.withdraw()
-        if not self.told_about_tray:
+        has_booking = h.STATUS.next_starts_at is not None
+        if has_booking or not self.told_about_tray:
             self.told_about_tray = True
-            self.tray.notify("Geaspec は画面右下のアイコンで動き続けます。終了するときは、アイコンを右クリック →「終了」")
+            if has_booking:
+                self.tray.notify(
+                    "画面右下のアイコンにしまいました。予約の時間までこのまま動き続けます（終了すると貸し出しが始まりません）"
+                )
+            else:
+                self.tray.notify(
+                    "画面右下のアイコンにしまいました。Geaspec はこのまま動き続けます。終了するときは、アイコンを右クリック →「終了」"
+                )
 
     def show_window(self) -> None:
         try:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+            if self.home is not None:
+                self.home.update_status()
         except self.tk.TclError:
             pass
 
@@ -1090,13 +1566,20 @@ class AgentWindow:
         if self.c.server:
             webbrowser.open(f"{self.c.server}/lend#schedule")
 
+    def _on_emergency_ui(self) -> None:
+        """非常停止スレッドから呼ばれる。Tk の UI スレッドへ即座に幕消去を投げる。"""
+        try:
+            self.root.after(0, self.cover.hide)
+        except Exception:  # noqa: BLE001
+            pass
+
     def update_cover(self) -> None:
         st = h.STATUS
-        if not should_cover(st.state):
+        if not should_cover(st.state, st.emergency):
             self.cover.hide()
             return
         try:
-            self.cover.show(st.state, st.session_ends_at, st.session_total_seconds)
+            self.cover.show(st.state, st.session_ends_at, st.session_total_seconds, warning=self.c.session_warning())
         except self.tk.TclError:
             pass
 
@@ -1177,11 +1660,16 @@ class AgentWindow:
 
         if self.closing:
             return
-        if self.c.in_session():
-            message = "利用中です。終了すると今のセッションを終了し、PC のデータを削除します。\n終了しますか？"
-        elif self.c.running():
-            message = "Agent を終了すると、予約を受け付けなくなります。\n終了しますか？"
-        else:
+        st = h.STATUS
+        message = quit_confirmation_message(
+            running=self.c.running(),
+            in_session=self.c.in_session(),
+            next_starts_at=st.next_starts_at,
+            next_ends_at=st.next_ends_at,
+        )
+        if message is None:
+            h.STATUS.on_emergency_ui = None
+            self.cover.cleanup()
             self.tray.stop()
             self.root.destroy()
             return
@@ -1189,7 +1677,7 @@ class AgentWindow:
             return
         self.closing = True
         if self.home is not None:
-            self.home.status_title.configure(text="終了しています…")
+            self.home.headline.configure(text="終了しています…")
         self.c.request_stop()  # 後片付けが終わると tick() がウィンドウを閉じる
 
 
@@ -1379,8 +1867,9 @@ class HomeView:
 
     MARKS = {"ok": ("✓", "ok"), "ng": ("!", "bad"), "wait": ("…", "muted")}
     GUARDS = (
-        "キーボードとマウスの操作を止めます（VR の操作はそのまま使えます）",
-        "画面を幕でかくして、パソコンの中を見せません",
+        "キーボードとマウスの操作（Win キー・Alt+Tab・Ctrl+Esc を含む）を止めます（VR の操作はそのまま使えます）",
+        "貸し出し中はタスクバーとスタートメニュー（explorer.exe）と通知を止め、終わったら自動で戻します",
+        "画面を幕でかくして、パソコンの中を見せません（非常停止 Ctrl+Alt+Shift+F12 で即座に元に戻ります）",
         "終わったら VRChat から自動でログアウトして、借りた人のデータを消します",
         "借りる人は、標準ユーザーの外（あなたのファイル）には入れません",
         "VR の中の Steam のメニューを止めます。VRChat 以外のゲームが起動されたら閉じます",
@@ -1417,8 +1906,26 @@ class HomeView:
                                  anchor="w")
         self.headline.pack(side="left", fill="x")
         self.sub = tk.Label(hero, text="", font=window.font, fg=COLORS["muted"], bg=COLORS["card"], anchor="w",
-                            justify="left", wraplength=520)
+                            justify="left", wraplength=560)
         self.sub.pack(fill="x", padx=(40, 18), pady=(2, 16))
+        self.sleep_warn_frame = tk.Frame(hero, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+        self.sleep_warn_label = tk.Label(
+            self.sleep_warn_frame, text="", font=window.font_small, fg=COLORS["ink"], bg=COLORS["warn_bg"],
+            anchor="w", justify="left", wraplength=480,
+        )
+        self.sleep_warn_label.pack(fill="x", padx=10, pady=(6, 2))
+        self.sleep_warn_link = tk.Label(
+            self.sleep_warn_frame, text="Windows の電源とスリープ設定を開く", font=window.font_small + ("underline",),
+            fg=COLORS["primary"], bg=COLORS["warn_bg"], anchor="w", cursor="hand2",
+        )
+        self.sleep_warn_link.pack(fill="x", padx=10, pady=(0, 6))
+        self.sleep_warn_link.bind("<Button-1>", lambda e: open_uri("ms-settings:powersleep"))
+        self.session_warn_frame = tk.Frame(hero, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+        self.session_warn_label = tk.Label(
+            self.session_warn_frame, text="", font=window.font_bold, fg=COLORS["ink"], bg=COLORS["warn_bg"],
+            anchor="w", justify="left", wraplength=480,
+        )
+        self.session_warn_label.pack(fill="x", padx=10, pady=8)
 
         # --- 次の人の Meta ユーザー名 (予約があるときだけ出す。Streamer の設定ファイル等は書き換えない) ---
         vd = self.vd_card = tk.Frame(self.main, bg=COLORS["card"], highlightbackground=COLORS["warn"],
@@ -1463,18 +1970,25 @@ class HomeView:
         self.check_head.bind("<Button-1>", lambda e: self.toggle_checks())
         self.check_open: bool | None = None  # None: 自動 (問題があるときだけ開く)
         self.check_body = tk.Frame(checks, bg=COLORS["card"])
+        self.check_rows_box = tk.Frame(self.check_body, bg=COLORS["card"])
+        self.check_rows_box.pack(fill="x")
         self.check_rows: list[tuple] = []
-        for _ in range(len(window.c.readiness())):
-            r = tk.Frame(self.check_body, bg=COLORS["card"])
-            r.pack(fill="x", padx=18, pady=1)
-            mark = tk.Label(r, text="", width=2, font=window.font_bold, bg=COLORS["card"])
-            mark.pack(side="left")
-            name = tk.Label(r, text="", font=window.font, fg=COLORS["ink"], bg=COLORS["card"], anchor="w")
-            name.pack(side="left")
-            hint = tk.Label(r, text="", font=window.font_small, fg=COLORS["bad"], bg=COLORS["card"], anchor="e")
-            hint.pack(side="right")
-            self.check_rows.append((mark, name, hint))
-        tk.Frame(self.check_body, height=12, bg=COLORS["card"]).pack()
+        self._ensure_check_rows(len(window.c.readiness()))
+        check_foot = tk.Frame(self.check_body, bg=COLORS["card"])
+        check_foot.pack(fill="x", padx=18, pady=(8, 12))
+        self.recheck_button = ttk.Button(
+            check_foot, text="もう一度確かめる", style="Small.TButton", command=self.recheck_now
+        )
+        self.recheck_button.pack(side="left")
+        self.recheck_msg = tk.Label(
+            check_foot,
+            text="画面を開いているあいだは 5 秒ごとに自動確認します",
+            font=window.font_small,
+            fg=COLORS["muted"],
+            bg=COLORS["card"],
+            anchor="w",
+        )
+        self.recheck_msg.pack(side="left", padx=(10, 0))
 
         # --- 貸し出し中の守り (いつも自動で行う約束なので、チェックとは別の印。ふだんはたたむ) ---
         guard = self.guard_card = self.card(self.main)
@@ -1536,6 +2050,37 @@ class HomeView:
                 fill="x", padx=18, pady=(12, 6))
         return box
 
+    def _ensure_check_rows(self, count: int) -> None:
+        tk = self.w.tk
+        from tkinter import ttk
+
+        while len(self.check_rows) < count:
+            wrap = tk.Frame(self.check_rows_box, bg=COLORS["card"])
+            r = tk.Frame(wrap, bg=COLORS["card"])
+            r.pack(fill="x", padx=18, pady=1)
+            mark = tk.Label(r, text="", width=2, font=self.w.font_bold, bg=COLORS["card"])
+            mark.pack(side="left")
+            name = tk.Label(r, text="", font=self.w.font, fg=COLORS["ink"], bg=COLORS["card"], anchor="w")
+            name.pack(side="left")
+            guide_btn = ttk.Button(
+                r,
+                text="画像で見る",
+                style="Small.TButton",
+                command=lambda: open_steam_overlay_guide(self.w.root, on_recheck=self.recheck_now),
+            )
+            hint = tk.Label(r, text="", font=self.w.font_small, fg=COLORS["bad"], bg=COLORS["card"], anchor="e")
+            hint.pack(side="right")
+            sub_note = tk.Label(
+                wrap, text="", font=self.w.font_small, fg=COLORS["muted"], bg=COLORS["card"],
+                anchor="w", justify="left", wraplength=560,
+            )
+            self.check_rows.append((wrap, mark, name, guide_btn, hint, sub_note))
+
+    def recheck_now(self) -> None:
+        self.w.c.recheck_readiness()
+        self.recheck_msg.configure(text=f"いま確かめました（{dt.datetime.now():%H:%M:%S}）", fg=COLORS["ok"])
+        self.update_status()
+
     def update_status(self) -> None:
         c = self.w.c
         now = dt.datetime.now()
@@ -1544,8 +2089,22 @@ class HomeView:
         self.kicker.configure(text=kicker)
         self.clock.configure(text=f"現在 {day_label(now)} {now:%H:%M:%S}")
         self.headline.configure(text=headline)
-        self.sub.configure(text=sub)
+        self.sub.configure(text=nbsp(sub))
         self.dot.itemconfigure(self.dot_item, fill=COLORS.get(tone, COLORS["muted"]))
+        sleep_warn = c.sleep_warning(now)
+        if sleep_warn:
+            self.sleep_warn_label.configure(text=nbsp("⚠ " + sleep_warn))
+            if not self.sleep_warn_frame.winfo_ismapped():
+                self.sleep_warn_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
+        elif self.sleep_warn_frame.winfo_ismapped():
+            self.sleep_warn_frame.pack_forget()
+        session_warn = c.session_warning()
+        if session_warn:
+            self.session_warn_label.configure(text=nbsp("⚠ " + session_warn))
+            if not self.session_warn_frame.winfo_ismapped():
+                self.session_warn_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
+        elif self.session_warn_frame.winfo_ismapped():
+            self.session_warn_frame.pack_forget()
         self.menu.entryconfigure(self.cleanup_index, state="disabled" if c.in_session() else "normal")
         busy = h.STATUS.state in ("session", "cleaning")
         self.web_button.configure(text="予約を Web で見る" if busy else "貸し出す時間を決める（Web サイト）",
@@ -1589,16 +2148,49 @@ class HomeView:
                 self.checks_card.pack_forget()
             else:
                 self.checks_card.pack(fill="x", padx=18, pady=(0, 12), before=self.guard_card)
-        for (mark, name, hint), (label, state, tip) in zip(self.check_rows, items):
+        self._ensure_check_rows(len(items))
+        for idx, (wrap, mark, name, guide_btn, hint, sub_note) in enumerate(self.check_rows):
+            if idx >= len(items):
+                if wrap.winfo_ismapped():
+                    wrap.pack_forget()
+                continue
+            if not wrap.winfo_ismapped():
+                wrap.pack(fill="x")
+            label, state, tip = items[idx]
             symbol, color = self.MARKS[state]
             mark.configure(text=symbol, fg=COLORS[color])
             name.configure(text=label)
+            is_overlay_ng = label == STEAM_OVERLAY_LABEL and state == "ng"
+            is_vd_touch_ng = label == VD_TOUCH_INPUT_LABEL and state == "ng"
+            if is_overlay_ng or is_vd_touch_ng:
+                if is_overlay_ng:
+                    guide_btn.configure(command=lambda: open_steam_overlay_guide(self.w.root, on_recheck=self.recheck_now))
+                else:
+                    guide_btn.configure(
+                        command=lambda: open_vd_touch_guide(
+                            self.w.root, on_recheck=self.recheck_now, on_open_streamer=self.open_streamer
+                        )
+                    )
+                if not guide_btn.winfo_ismapped():
+                    guide_btn.pack(side="right", padx=(8, 0), before=hint)
+            elif guide_btn.winfo_ismapped():
+                guide_btn.pack_forget()
             hint.configure(text="" if state == "ok" else tip, fg=COLORS["bad" if state == "ng" else "muted"])
             action = self.fix_action(label) if state == "ng" else None
             hint.configure(cursor="hand2" if action else "", font=self.w.font_small + (("underline",) if action else ()))
             hint.unbind("<Button-1>")
             if action:
                 hint.bind("<Button-1>", lambda e, run=action: run())
+            if is_overlay_ng:
+                sub_note.configure(text=nbsp(f"※ {STEAM_OVERLAY_CHECKLIST_NOTE}"))
+                if not sub_note.winfo_ismapped():
+                    sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
+            elif is_vd_touch_ng:
+                sub_note.configure(text=nbsp("※ オフにしたら VD Streamer を閉じずにそのままでも反映されます"))
+                if not sub_note.winfo_ismapped():
+                    sub_note.pack(fill="x", padx=(40, 18), pady=(0, 4))
+            elif sub_note.winfo_ismapped():
+                sub_note.pack_forget()
         all_ok = all(state == "ok" for _, state, _ in items)
         opened = (not all_ok) if self.check_open is None else self.check_open
         arrow = "▾" if opened else "▸"
@@ -1694,6 +2286,12 @@ class HomeView:
             return lambda: open_user_settings(self.w.root)
         if label.startswith("貸し出し専用の Steam"):
             return lambda: open_steam_account(self.w.root, self.w.c, self.update_status)
+        if label == STEAM_OVERLAY_LABEL:
+            return lambda: open_steam_overlay_guide(self.w.root, on_recheck=self.recheck_now)
+        if label == VD_TOUCH_INPUT_LABEL:
+            return lambda: open_vd_touch_guide(
+                self.w.root, on_recheck=self.recheck_now, on_open_streamer=self.open_streamer
+            )
         if label.startswith("VRChat"):
             return lambda: open_uri("steam://store/438100")
         return None
@@ -1942,14 +2540,12 @@ def main() -> int:
         messagebox.showinfo("Geaspec Agent", "Geaspec Agent はすでに起動しています。画面右下のアイコンを確認してください。")
         return 0
     if sys.platform == "win32":
-        try:  # 高解像度の画面で文字がぼやけないようにする
-            import ctypes
-
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:  # noqa: BLE001
-            pass
+        # 異なる DPI のモニター混在 (本体 150% + VD 仮想モニター 100% 等) でも覆いにすき間を作らない
+        ll.enable_per_monitor_dpi_awareness()
     controller = AgentController()
     h.setup_logging(controller.home, dry_run=False)
+    for problem in h.recover_lockdown(controller.home):
+        h.log.warning("起動時のデスクトップ回復で問題: %s", problem)
     register_url_protocol()
     log_queue: "queue.Queue[str]" = queue.Queue()
     h.log.addHandler(QueueLogHandler(log_queue))
