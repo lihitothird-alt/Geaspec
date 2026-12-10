@@ -83,7 +83,7 @@ jobs:
           Invoke-WebRequest "https://www.python.org/ftp/python/$env:EMBED_PYTHON/python-$env:EMBED_PYTHON-embed-amd64.zip" -OutFile $zip
           Expand-Archive $zip "$out\python"
           python -m pip install psutil openvr pillow pystray six pycaw==20240210 comtypes --only-binary=:all: --python-version 3.12 --platform win_amd64 --target "$out\lib"
-          Copy-Item host_agent.py, geaspec_gui.py, vr_timer.py, tray.py, cover_screen.py, lending_lockdown.py $out
+          Copy-Item host_agent.py, geaspec_gui.py, vr_timer.py, tray.py, cover_screen.py, lending_lockdown.py, dedicated_user.py, browser_blocked.py $out
           # 予約サイトのアドレスが決まっていれば組み込む (貸し手はログインするだけでよくなる)
           if (Test-Path server_url.txt) { Copy-Item server_url.txt $out; Write-Host "予約サイト: $(Get-Content server_url.txt)" }
           Copy-Item packaging\GeaspecAgent.cmd $out
@@ -118,8 +118,11 @@ jobs:
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import tkinter, geaspec_gui, pystray; print('tcl', tkinter.Tcl().eval('info patchlevel'))"
           if ($LASTEXITCODE -ne 0) { throw "tkinter / GUI import failed" }
           # 案内画像が同梱されていて読み込めること
-          & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import geaspec_gui; from PIL import Image; [print('guide ok', p.name, Image.open(p).size) for p in (geaspec_gui.STEAM_OVERLAY_GUIDE_IMAGE, geaspec_gui.VD_TOUCH_GUIDE_IMAGE)]"
+          & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import geaspec_gui; from PIL import Image; [print('guide ok', p.name, Image.open(p).size) for p in (geaspec_gui.STEAM_OVERLAY_GUIDE_IMAGE, geaspec_gui.VD_TOUCH_GUIDE_IMAGE, geaspec_gui.DEFAULT_APPS_GUIDE_IMAGE)]"
           if ($LASTEXITCODE -ne 0) { throw "guide image check failed" }
+          # 貸し出し専用ユーザー向け部品 (同梱されていて読み込めること)
+          & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import dedicated_user, browser_blocked; assert dedicated_user.BROWSER_BLOCK_PROGID == 'GeaspecNoBrowserURL'; print('dedicated_user ok')"
+          if ($LASTEXITCODE -ne 0) { throw "dedicated_user import failed" }
           # VR の中のタイマーの部品 (SteamVR がなくても読み込めること・文字の画像を作れること)
           & "$out\python\python.exe" -c "import sys; sys.path.insert(0, r'$out'); import openvr, vr_timer, pathlib, tempfile; p = vr_timer.render('残り 42分', vr_timer.WATCH_SIZE, pathlib.Path(tempfile.gettempdir()) / 'w.png'); print('vr timer ok', p)"
           if ($LASTEXITCODE -ne 0) { throw "VR timer import failed" }
