@@ -62,7 +62,7 @@ else:  # テスト・dry-run 用に Windows 以外でも import できるよう�
     winreg = None  # type: ignore[assignment]
 
 AGENT_NAME = "GeaspecAgent"
-AGENT_VERSION = "0.7.57"
+AGENT_VERSION = "0.7.58"
 VD_MAX_USERNAMES = 4
 log = logging.getLogger(AGENT_NAME)
 

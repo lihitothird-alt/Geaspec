@@ -383,22 +383,27 @@ def create_app(
         if settings.vr_only:
             raise HTTPException(404)
 
+    def to_top_when_vr_only() -> None:
+        """隠した画面の古い住所を開いた人は、404 ではなくトップ (Geaspec VR) へ送る。API は上の 404 のまま。"""
+        if settings.vr_only:
+            raise HTTPException(303, headers={"Location": "/"})
+
     @app.get("/ai", response_class=HTMLResponse)
     def ai_page(request: Request, db: Session = Depends(get_db)):
         """Geaspec AI: AI の仕事を、何台ものパソコンに分けて頼む (準備中)。"""
-        hidden_when_vr_only()
+        to_top_when_vr_only()
         return render(request, db, "ai.html", tiers=VRAM_TIERS, service="ai")
 
     @app.get("/gamedev", response_class=HTMLResponse)
     def gamedev_page(request: Request, db: Session = Depends(get_db)):
         """Geaspec Studio: ゲーム作りの作業を、役割を分けた AI のチームに頼む (準備中)。"""
-        hidden_when_vr_only()
+        to_top_when_vr_only()
         return render(request, db, "gamedev.html", service="gamedev")
 
     def service_page(service: str, page: str):
         """依頼一覧 (requests) と貸し出し (host) のページ。どちらも準備中で、始まったら知らせる登録だけ。"""
         def handler(request: Request, db: Session = Depends(get_db)):
-            hidden_when_vr_only()
+            to_top_when_vr_only()
             return render(request, db, "service_soon.html", service=service, page=page)
         return handler
 
@@ -1769,7 +1774,7 @@ def create_app(
 
     @app.get("/ai/chat", response_class=HTMLResponse)
     def ai_chat_page(request: Request, c: int = 0, db: Session = Depends(get_db)):
-        hidden_when_vr_only()
+        to_top_when_vr_only()
         user = require_user(request, db)
         convs = db.scalars(select(AIConversation).where(AIConversation.user_id == user.id)
                            .order_by(AIConversation.updated_at.desc()).limit(50)).all()

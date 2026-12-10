@@ -90,7 +90,7 @@ def test_production_default_both_hosts_are_vr_booking_first_and_hide_ai_studio(t
             # 旧 AI / Studio URL は 500 にならない
             for path in ("/ai", "/gamedev", "/ai/requests", "/ai/host", "/gamedev/requests", "/gamedev/host", "/ai/chat"):
                 resp = client.get(path, follow_redirects=False)
-                assert resp.status_code == 404, (name, path, resp.status_code)
+                assert resp.status_code == 303 and resp.headers["location"] == "/", (name, path, resp.status_code)
             for path in ("/gpus", "/hosts"):
                 resp = client.get(path, follow_redirects=False)
                 assert resp.status_code == 301 and resp.headers["location"] == "/", (name, path)
@@ -138,7 +138,9 @@ def test_vr_only_top_is_vr_and_hides_ai_studio(tmp_path):
         assert 'class="staging-bar"' not in r.text
         assert 'class="staging-badge"' in r.text
         for path in ("/ai", "/gamedev", "/ai/requests", "/ai/host", "/gamedev/host", "/ai/chat"):
-            assert client.get(path).status_code == 404, path
+            resp = client.get(path, follow_redirects=False)
+            assert resp.status_code == 303 and resp.headers["location"] == "/", path
+        assert client.get("/ai/chat/jobs/1").status_code == 404  # API は 404 のまま
 
 
 def test_pilot_seed_creates_accounts_host_and_slots(tmp_path):
