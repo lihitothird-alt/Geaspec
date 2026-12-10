@@ -1,12 +1,15 @@
 """予約サイト一式の版。agent/host_agent.py の AGENT_VERSION と同じにする (リリースは同じタグで出る)。"""
 
-VERSION = "0.7.57"
+VERSION = "0.7.58"
 RELEASE_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/tag/agent-v{VERSION}"
 # 貸す人の Windows アプリ (サイトと同じ版のもの)
 AGENT_SETUP_URL = f"https://github.com/lihitothird-alt/Geaspec/releases/download/agent-v{VERSION}/GeaspecAgent-Setup-{VERSION}.exe"
 
 # Discord の「更新情報」に書く変更点 (テスターと運営が読む)。新しい版を出すときに足す
 CHANGES: dict[str, list[str]] = {
+    "0.7.58": [
+        "予約サイトを Geaspec VR の予約が中心の画面にし、AI・Studio のページは出さないようにしました（古い住所はトップに移ります）",
+    ],
     "0.7.57": [
         "貸し出しアプリが、借り手の Quest がつながってから VRChat を VR モードで起動するようにしました（SteamVR だけを先に起動しない）",
         "VRChat のログで VR になったか確かめ、デスクトップのまま起動していたら、SteamVR が Quest を認識してから VR モードで起動し直すようにしました",

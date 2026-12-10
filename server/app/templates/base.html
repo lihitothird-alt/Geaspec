@@ -16,7 +16,7 @@
   <meta name="robots" content="noindex, nofollow">
   {% endif %}
   <title>{% if settings.is_staging %}[{{ "TEST" if en else "テスト環境" }}] {% endif %}{% block title %}{{ settings.service_name }} | みんなで使う、みんなのパソコン{% endblock %}</title>
-  <meta name="description" content="{% block description %}{% if vr_only %}ゲーミングPCがなくても、Quest で PC版VRChat を。だれかのゲーミングPCに、遊びたい時間だけつなげます。{% else %}使っていない時間のパソコンを、必要な人と分け合う。AI・ゲーム開発・VR に使えるパソコンのシェアサービスです。{% endif %}{% endblock %}">
+  <meta name="description" content="{% block description %}{% if vr_only or vr_area %}ゲーミングPCがなくても、Quest で PC版VRChat を。だれかのゲーミングPCに、遊びたい時間だけつなげます。{% else %}使っていない時間のパソコンを、必要な人と分け合う。AI・ゲーム開発・VR に使えるパソコンのシェアサービスです。{% endif %}{% endblock %}">
   <meta property="og:site_name" content="{{ settings.service_name }}">
   <meta property="og:type" content="website">
   <meta property="og:url" content="{{ page_url(request) }}">
@@ -98,7 +98,7 @@
 
       {#- サイトごとのメニュー: 予約する・一覧・貸し出し -#}
       {%- if vr_area -%}
-        {%- set site_nav = [("/slots" if (en or vr_only) else vr_home ~ "#register", "Book" if en else ("予約する" if vr_only else "先行登録"), "#i-calendar", true),
+        {%- set site_nav = [("/slots", "Book" if en else "予約する", "#i-calendar", true),
                             ("/bookings", "My bookings" if en else "自分の予約", "#i-list", user),
                             ("/lend", "Lend" if en else "貸し出し", "#i-pc", user)] -%}
       {%- elif area in ("ai", "gamedev") -%}
@@ -125,8 +125,8 @@
       </nav>
 
       <div class="nav-mobile">
-        {% if vr_only %}{% if path != "/slots" %}<a class="btn small" href="/slots">{{ "Book" if en else "予約する" }}</a>{% endif %}
-        {% elif vr_area and path not in ("/slots", "/vrchat", "/en/vr") %}<a class="btn small" href="{{ '/slots' if en else '/vrchat#register' }}">{{ "Book" if en else "先行登録" }}</a>{% endif %}
+        {% if not user and path != "/login" %}<a class="btn small ghost nav-mobile-login" href="/login">{{ "Log in" if en else "ログイン" }}</a>
+        {% elif user and vr_area and path != "/slots" %}<a class="btn small" href="/slots">{{ "Book" if en else "予約する" }}</a>{% endif %}
         <details class="menu">
           <summary><svg class="i ic-open"><use href="#i-menu"/></svg><svg class="i ic-close"><use href="#i-close"/></svg><span class="visually-hidden">メニュー</span></summary>
           <nav class="menu-panel" aria-label="メニュー">

@@ -1,5 +1,6 @@
 """VRChat に「Steam でログイン」(貸し手の Steam アカウント) で入られたら、閉じて起動し直すことのテスト。"""
 
+import os
 import sys
 import tempfile
 import time
@@ -88,6 +89,7 @@ class SteamLoginFlowTest(unittest.TestCase):
         self.logs = self.root / "LocalLow" / "VRChat" / "VRChat"
         self.logs.mkdir(parents=True)
         self.running, self.opened, self.problems, self.registry = set(), [], [], []
+        self._log_seq = 0
 
         def fake_open(target):
             self.opened.append(target)
@@ -120,8 +122,13 @@ class SteamLoginFlowTest(unittest.TestCase):
 
     def _log(self, *lines, name=None):
         self.logs.mkdir(parents=True, exist_ok=True)
-        name = name or f"output_log_{time.time_ns()}.txt"
-        (self.logs / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._log_seq += 1
+        name = name or f"output_log_{time.time_ns()}_{self._log_seq}.txt"
+        path = self.logs / name
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Windows の時計刻み (~15.6ms) 内で連続作成したログも別名・新しい mtime にする
+        t = time.time() + self._log_seq * 0.01
+        os.utime(path, (t, t))
         (self.logs / "Cookies").write_text("auth=secret")
         return name
 

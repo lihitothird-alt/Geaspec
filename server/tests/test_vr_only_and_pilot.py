@@ -28,22 +28,98 @@ def _settings(tmp_path: Path, **kw) -> Settings:
     return Settings(**base)
 
 
-def test_vr_only_is_off_by_default_and_from_env(monkeypatch):
+def test_vr_only_is_on_by_default_and_can_be_disabled_from_env(monkeypatch):
     monkeypatch.delenv("VR_ONLY", raising=False)
     monkeypatch.setenv("SECRET_KEY", "x")
+    assert Settings.from_env().vr_only is True
+    monkeypatch.setenv("VR_ONLY", "0")
+    assert Settings.from_env().vr_only is False
+    monkeypatch.setenv("VR_ONLY", "false")
     assert Settings.from_env().vr_only is False
     monkeypatch.setenv("VR_ONLY", "1")
     assert Settings.from_env().vr_only is True
 
 
-def test_production_top_keeps_ai_and_studio(tmp_path):
-    with TestClient(create_app(_settings(tmp_path))) as client:
+def test_vr_only_off_restores_ai_and_studio_while_vrchat_stays_booking_first(tmp_path):
+    with TestClient(create_app(_settings(tmp_path, vr_only=False))) as client:
         r = client.get("/")
         assert r.status_code == 200
         assert 'href="/ai"' in r.text and 'href="/gamedev"' in r.text
         assert client.get("/ai").status_code == 200
         assert client.get("/gamedev").status_code == 200
         assert client.get("/ai/host").status_code == 200
+        # VR_ONLY=0 でも VR ページ自体は予約ファーストのまま
+        vr = client.get("/vrchat")
+        assert vr.status_code == 200
+        assert "空き枠を見て予約する" in vr.text and "試し方を見る" in vr.text
+        assert "準備中" not in vr.text
+        assert "いまは空き枠がありません。次の枠はここに出ます。" in vr.text
+        assert 'class="section flush-top prereg-small"' in vr.text
+
+
+def test_production_default_both_hosts_are_vr_booking_first_and_hide_ai_studio(tmp_path):
+    settings = _settings(
+        tmp_path,
+        app_env="production",
+        base_url="https://geaspec.test",
+        vr_base_url="https://vr.geaspec.test",
+    )
+    assert settings.vr_only is True
+    app = create_app(settings)
+    with (
+        TestClient(app, base_url="https://geaspec.test") as main_client,
+        TestClient(app, base_url="https://vr.geaspec.test") as vr_client,
+    ):
+        for name, client in (("main", main_client), ("vr", vr_client)):
+            r = client.get("/")
+            assert r.status_code == 200, name
+            assert "PC版VRChat" in r.text, name
+            assert "空き枠を見て予約する" in r.text and "試し方を見る" in r.text, name
+            assert "いまは空き枠がありません。次の枠はここに出ます。" in r.text, name
+            assert "準備中" not in r.text, name
+            assert "Geaspec AI" not in r.text and "Geaspec Studio" not in r.text, name
+            assert 'href="/ai"' not in r.text and 'href="/gamedev"' not in r.text, name
+            assert 'class="staging-badge"' not in r.text, name
+            assert 'class="section flush-top prereg-small"' in r.text, name
+            assert 'class="section register-sec"' not in r.text, name
+            # PC ヘッダー右 (.nav-desktop) と 390px スマホヘッダー右 (.nav-mobile のメニュー外) の両方にログインがある
+            nav_desktop = r.text.split('<nav class="nav-desktop"', 1)[1].split("</nav>", 1)[0]
+            assert 'href="/login"' in nav_desktop and "ログイン" in nav_desktop, name
+            nav_mobile_before_menu = r.text.split('<div class="nav-mobile">', 1)[1].split('<details class="menu">', 1)[0]
+            assert 'href="/login"' in nav_mobile_before_menu and "ログイン" in nav_mobile_before_menu, name
+            # 旧 AI / Studio URL は 500 にならない
+            for path in ("/ai", "/gamedev", "/ai/requests", "/ai/host", "/gamedev/requests", "/gamedev/host", "/ai/chat"):
+                resp = client.get(path, follow_redirects=False)
+                assert resp.status_code == 303 and resp.headers["location"] == "/", (name, path, resp.status_code)
+            for path in ("/gpus", "/hosts"):
+                resp = client.get(path, follow_redirects=False)
+                assert resp.status_code == 301 and resp.headers["location"] == "/", (name, path)
+            # 英語ページも VR のみ
+            en = client.get("/en")
+            assert en.status_code == 200 and "Play VRChat in <mark" in en.text, name
+            assert "AI organization" not in en.text and "Geaspec AI" not in en.text, name
+
+        sitemap = main_client.get("/sitemap.xml")
+        assert sitemap.status_code == 200
+        assert "/ai</loc>" not in sitemap.text and "/gamedev</loc>" not in sitemap.text
+
+        # 空き枠が 1 件あるときは件数が出て、0 件メッセージは消える
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        with app.state.Session() as db:
+            host = Host(name="Test PC", token_hash="h" * 64, active=True, pending=False)
+            db.add(host)
+            db.flush()
+            db.add(Slot(
+                host_id=host.id,
+                start_at=now + dt.timedelta(hours=2),
+                end_at=now + dt.timedelta(hours=3),
+                price_yen=0,
+            ))
+            db.commit()
+        for name, client in (("main", main_client), ("vr", vr_client)):
+            r = client.get("/")
+            assert "空き枠を見て予約する（1 件）" in r.text, name
+            assert "いまは空き枠がありません" not in r.text, name
 
 
 def test_vr_only_top_is_vr_and_hides_ai_studio(tmp_path):
@@ -62,7 +138,9 @@ def test_vr_only_top_is_vr_and_hides_ai_studio(tmp_path):
         assert 'class="staging-bar"' not in r.text
         assert 'class="staging-badge"' in r.text
         for path in ("/ai", "/gamedev", "/ai/requests", "/ai/host", "/gamedev/host", "/ai/chat"):
-            assert client.get(path).status_code == 404, path
+            resp = client.get(path, follow_redirects=False)
+            assert resp.status_code == 303 and resp.headers["location"] == "/", path
+        assert client.get("/ai/chat/jobs/1").status_code == 404  # API は 404 のまま
 
 
 def test_pilot_seed_creates_accounts_host_and_slots(tmp_path):
