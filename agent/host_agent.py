@@ -60,9 +60,13 @@ from cover_screen import COVER_TEXT, CoverScreen
 from dedicated_user import steam_auto_login_user, vd_videos_path_check
 from lending_lockdown import (
     ALT_VKS,
+    BROWSER_BLOCKED_MESSAGE,
+    BROWSER_EXCLUDED_NAMES,
+    BROWSER_PROCESS_NAMES,
     CTRL_VKS,
     SHIFT_VKS,
     WIN_VKS,
+    BrowserGuard,
     ExplorerLock,
     ToastGuard,
     close_current_session_task_manager,
@@ -216,6 +220,9 @@ VRCHAT_REGISTRY_KEY = r"Software\VRChat\VRChat"
 FOLDERID_LOCAL_APPDATA_LOW = "{A520A1A4-1780-4FF6-BD18-167343C5AF16}"
 FOLDERID_PICTURES = "{33E28130-4E1E-4676-835A-98395C3BC3BB}"
 
+# 借り手の予約ページへ出す「この PC ではブラウザは開けません」を自動で消すまでの秒数
+BROWSER_NOTICE_PAGE_SECONDS = 60.0
+
 # 残り時間をアナウンスするタイミング (秒)
 ANNOUNCE_AT = (30 * 60, 10 * 60, 5 * 60, 60)
 # 終わりの片づけの間、覆いの画面の真ん中に出す文字
@@ -238,6 +245,8 @@ class AgentConfig:
     block_input: bool = True
     # 貸し出しの準備から片づけまで、explorer.exe (タスクバー・スタートメニュー) を止めて終わったら戻す
     lock_explorer: bool = True
+    # 貸し出しの準備から片づけまで、ブラウザを閉じて新しい起動もすぐ閉じる (msedgewebview2 は対象外)
+    block_browser: bool = True
     # 貸し出しの準備から VRChat が VR で立ち上がるまで (と片づけの間)、デスクトップを黒い覆いで隠す
     cover_screen: bool = True
     launch_delay_sec: float = 2.0
@@ -2378,8 +2387,13 @@ class HostAgent:
         self._lockdown_lock = threading.RLock()
         self._lockdown_released = False
         self._recovery_armed = False
+        self._problem_lock = threading.RLock()
+        self._problem_send_lock = threading.Lock()
+        self._problem_seq = 0
+        self._browser_notice_until: float = 0.0
         self.explorer_lock = ExplorerLock(self.home)
         self.toast_guard = ToastGuard(self.home)
+        self.browser_guard = BrowserGuard(on_blocked=self._on_browser_blocked, dry_run=cfg.dry_run)
         self.steamvr_lock = SteamVRLock(self.home)
         self.audio_guard = AudioGuard(self.home)
         # 借り手に貸し手のデスクトップが見えないようにする覆い (Windows の本番だけ、本物の画面を出す)
@@ -2483,6 +2497,94 @@ class HostAgent:
                 self.warnings += close_current_session_task_manager(dry_run=self.cfg.dry_run)
                 self.warnings += self.toast_guard.apply()
 
+    def _start_browser_guard(self) -> None:
+        """_lockdown_lock 内で解除済みでないことを確かめてからブラウザ監視を始める。"""
+        with self._lockdown_lock:
+            if self._aborting() or not self._guards_browser():
+                return
+            self.browser_guard.start()
+
+    def _add_warning(self, message: str) -> None:
+        if not message:
+            return
+        with self._problem_lock:
+            if message not in self.warnings:
+                self.warnings.append(message)
+
+    def _borrower_active(self) -> bool:
+        """セッション開始済みで、借り手が接続または VRChat が起動済みか (準備中の誤通知を防ぐ)。"""
+        return self.started_at is not None and (
+            bool(self._vr.get("headset_seen"))
+            or bool(self._vr.get("seen"))
+            or self._vrchat_launched_at is not None
+        )
+
+    def _send_problem_async(self, message: str, seq: int, cb: Callable[[str], None]) -> None:
+        """ブラウザ遮断の予約ページ通知を別スレッドで送信する (BrowserGuard 監視と非常停止を絶対に止めない)。"""
+        def _worker() -> None:
+            with self._problem_send_lock:
+                with self._problem_lock:
+                    if self._problem_seq != seq or self._aborting():
+                        return
+                try:
+                    cb(message)
+                except Exception as exc:  # noqa: BLE001 - 知らせられなくても利用は続ける
+                    log.warning("起動の問題を予約サイトに知らせられませんでした: %s", exc)
+
+        threading.Thread(target=_worker, name="geaspec-problem-notify", daemon=True).start()
+
+    def _on_browser_blocked(self, names: list[str]) -> None:
+        """貸し出し中にブラウザが起動されて閉じたとき、記録を残し借り手へ短く知らせる。
+
+        - BrowserGuard 監視スレッド上で HTTP I/O を行わない (予約ページ送信は別スレッドへ逃がす)。
+        - 借り手接続前 (準備中の Edge Startup Boost 等) は静かに閉じるだけで予約ページへは通知しない。
+        - Tailscale 未接続や VRChat 起動失敗など他の重要な警告が出ているときは予約ページの表示を上書きしない。
+        """
+        if self._aborting():
+            return
+        names_text = ", ".join(names)
+        self._add_warning(f"貸し出し中にブラウザ（{names_text}）が起動されたため閉じました")
+        if not self._borrower_active():
+            return
+        self._show_vr_message(BROWSER_BLOCKED_MESSAGE, seconds=10.0)
+        cb: Callable[[str], None] | None = None
+        seq = 0
+        with self._problem_lock:
+            # 他の重要な警告 (Tailscale・起動失敗・Steam ログイン・ショップ等) は絶対に上書きしない
+            if self._tailscale_warned or (self.problem and self._problem_kind != "browser"):
+                return
+            self._browser_notice_until = time.monotonic() + BROWSER_NOTICE_PAGE_SECONDS
+            if self.problem == BROWSER_BLOCKED_MESSAGE:
+                return
+            self.problem = BROWSER_BLOCKED_MESSAGE
+            self._problem_is_launch = False
+            self._problem_kind = "browser"
+            self._problem_seq += 1
+            seq = self._problem_seq
+            cb = self.on_problem
+        if cb is not None:
+            self._send_problem_async(BROWSER_BLOCKED_MESSAGE, seq, cb)
+
+    def _clear_browser_notice_local(self) -> None:
+        """終了処理・レポート生成用: 一時的なブラウザ遮断お知らせが終了後の起動エラーとして残らないように消す。"""
+        with self._problem_lock:
+            if self._problem_kind == "browser":
+                self.problem = ""
+                self._problem_kind = ""
+                self._problem_is_launch = False
+                self._browser_notice_until = 0.0
+                self._problem_seq += 1
+
+    def _expire_browser_notice(self) -> None:
+        """一定時間たったら予約ページの「この PC ではブラウザは開けません」を自動で消す。"""
+        with self._problem_lock:
+            if self._problem_kind != "browser" or not self._browser_notice_until:
+                return
+            if time.monotonic() < self._browser_notice_until:
+                return
+            self._browser_notice_until = 0.0
+        self._clear_launch_problem()
+
     def _maintain_lockdown(self) -> None:
         """利用中の定期見張り (片づけ・非常停止が始まったら絶対に再停止・再装着しない)。"""
         with self._lockdown_lock:
@@ -2490,19 +2592,24 @@ class HostAgent:
                 return
             if self._guards_explorer():
                 self.explorer_lock.ensure_stopped()
+            if self._guards_browser():
+                self.browser_guard.ensure_running()
             if self._input_started:
                 self.input_blocker.ensure_running()
 
     def _release_lockdown_immediately(self) -> None:
-        """非常停止時に通信・終了処理・写真送信を待たず、入力・タスクマネージャー・explorer・通知・覆いを即戻す。"""
+        """非常停止時に通信・終了処理・写真送信を待たず、ブラウザ監視・入力・タスクマネージャー・explorer・通知・覆いを即戻す。"""
         problems: list[str] = []
         had_recovery = self._recovery_armed or self.explorer_lock.is_locked() or self.toast_guard.backup.exists()
+        # ブラウザ監視はロックなしで即停止宣言し、thread.join で入力・explorer・覆い復帰を絶対に遅らせない
         for step in (
+            self.browser_guard.mark_released,
             self.input_blocker.stop,
             lambda: problems.extend(set_task_manager_locked(False, self.cfg.dry_run)),
             lambda: problems.extend(self.explorer_lock.restore(clear_runonce=False)),
             lambda: problems.extend(self.toast_guard.restore()),
             self.cover.close,
+            lambda: self.browser_guard.stop(timeout=0.0),
         ):
             try:
                 step()
@@ -2536,6 +2643,14 @@ class HostAgent:
         if self._aborting():
             return
         self._apply_hkcu_guards(lock_task_manager=False)
+        if self._aborting():
+            return
+        # 貸し出しの前から動いているブラウザを準備で閉じ、利用中に新しく起動したらすぐ閉じる
+        if self._guards_browser():
+            self.warnings += self.browser_guard.close_existing(abort_check=self._aborting)
+            if self._aborting():
+                return
+            self._start_browser_guard()
         if self._aborting():
             return
         previous = self._read_state()
@@ -2597,6 +2712,11 @@ class HostAgent:
         # 非常停止 (Ctrl+Alt+Shift+F12) が効く状態を作ってから explorer.exe を止める (prepare_session を飛ばした場合用)
         self._start_input_blocker()
         self._apply_explorer_lock()
+        if self._guards_browser() and not self.browser_guard.is_running():
+            self.warnings += self.browser_guard.close_existing(abort_check=self._aborting)
+            if self._aborting():
+                return
+            self._start_browser_guard()
         if self._aborting():
             return
         self.cover.show("VD Streamer の起動の前", COVER_TEXT)
@@ -2902,7 +3022,9 @@ class HostAgent:
         may_launch_now = headset_now or requested_now or (self._vr["seen"] and not self._vr["headset_seen"])
 
         # 「Steam を再起動して起動し直しています」の案内を消す (Tailscale 警告中ならそちらへ戻す)
-        if self._problem_kind == "steam_launch":
+        with self._problem_lock:
+            is_steam_launch = self._problem_kind == "steam_launch"
+        if is_steam_launch:
             self._clear_launch_problem()
 
         if self._aborting() or (self._deadline is not None and time.monotonic() >= self._deadline):
@@ -2968,7 +3090,9 @@ class HostAgent:
                 log.info("借り手の Quest が Tailscale 経由でつながり直しました (%s)", ", ".join(peers))
                 self._tailscale_warned = False
                 STATUS.session_warning = ""
-                if self._problem_kind == "tailscale":
+                with self._problem_lock:
+                    is_ts_problem = self._problem_kind == "tailscale"
+                if is_ts_problem:
                     self._report_problem("")
             elif peer_tuple != self._tailscale_last_peers:
                 log.info("借り手の Quest が Tailscale 経由でつながりました (%s)", ", ".join(peers))
@@ -2985,8 +3109,11 @@ class HostAgent:
             STATUS.session_warning = TAILSCALE_WARNING
             self._show_vr_message(TAILSCALE_WARNING)
             self._report_problem(TAILSCALE_WARNING, launch=False, kind="tailscale")
-        elif not self.problem:
-            self._report_problem(TAILSCALE_WARNING, launch=False, kind="tailscale")
+        else:
+            with self._problem_lock:
+                can_show_ts = not self.problem or self._problem_kind == "browser"
+            if can_show_ts:
+                self._report_problem(TAILSCALE_WARNING, launch=False, kind="tailscale")
 
     def _headset_connected(self) -> bool:
         """借り手の Quest がストリーマーにつながっているか (つながると動き出すプロセスで見る)。"""
@@ -3013,20 +3140,30 @@ class HostAgent:
         """起動の問題を記録し、予約サイト (予約ページと管理画面) に知らせる。空文字は「直った」。
 
         launch=False は、ほかのアプリを閉じたなどの知らせ (VRChat が動いても消さない)。
-        kind="steam" / "shop" は再開やメールログイン成功で消せる警告。
+        kind="steam" / "shop" / "browser" は再開やメールログイン成功で消せる警告。
         """
-        if message == self.problem:
-            return
-        self.problem = message
-        self._problem_is_launch = bool(message) and launch
-        self._problem_kind = kind if message else ""
-        if message and message not in self.warnings:
-            self.warnings.append(message)
-        if self.on_problem:
-            try:
-                self.on_problem(message)
-            except Exception as exc:  # noqa: BLE001 - 知らせられなくても利用は続ける
-                log.warning("起動の問題を予約サイトに知らせられませんでした: %s", exc)
+        with self._problem_lock:
+            if message == self.problem:
+                return
+            self.problem = message
+            self._problem_is_launch = bool(message) and launch
+            self._problem_kind = kind if message else ""
+            if kind != "browser":
+                self._browser_notice_until = 0.0
+            self._problem_seq += 1
+            seq = self._problem_seq
+            if message and message not in self.warnings:
+                self.warnings.append(message)
+            cb = self.on_problem
+        if cb:
+            with self._problem_send_lock:
+                with self._problem_lock:
+                    if self._problem_seq != seq:
+                        return
+                try:
+                    cb(message)
+                except Exception as exc:  # noqa: BLE001 - 知らせられなくても利用は続ける
+                    log.warning("起動の問題を予約サイトに知らせられませんでした: %s", exc)
 
     def _watch_streamer(self, state: dict) -> None:
         """利用中にストリーマー (Virtual Desktop Streamer) が止まったら起動し直す。"""
@@ -3127,6 +3264,7 @@ class HostAgent:
                     return
                 if self.cfg.streamer_watch:
                     self._watch_streamer(streamer_state)
+                self._expire_browser_notice()
                 self._check_vrchat()
             # 覆いは貸し出し中ずっと出し、真ん中の文字だけ変える (閉じられたら 1 秒のうちに「準備しています」)
             self._update_cover()
@@ -3161,7 +3299,9 @@ class HostAgent:
             self._steam.update(count=0, hold=False)
             self._shop.update(count=0, hold=False)
             self._steam_launch.update(restarts=0, failed=False, waiting_prev_at=None)
-            if self._problem_kind in ("steam", "shop", "steam_launch"):
+            with self._problem_lock:
+                clearable = self._problem_kind in ("steam", "shop", "steam_launch", "browser")
+            if clearable:
                 self._clear_launch_problem()
             log.info("借り手が予約ページで「VRChat を起動」を押しました")
         headset = self._headset_connected()
@@ -3177,7 +3317,9 @@ class HostAgent:
             was_seen = st["seen"]
             st["seen"], st["gone_at"] = True, None
             self._steam_launch.update(awaiting=False, restarts=0, failed=False, waiting_prev_at=None)
-            if self._problem_kind == "steam_launch":
+            with self._problem_lock:
+                is_steam_launch = self._problem_kind == "steam_launch"
+            if is_steam_launch:
                 self._clear_launch_problem()
             if not was_seen and self._guards_steam():
                 self._ensure_vrchat_audio()
@@ -3196,7 +3338,9 @@ class HostAgent:
                     self.cover.show("VRChat が VR で立ち上がりました", COVER_TEXT_LENDING)
                 if self._guards_steam():
                     self._ensure_vrchat_audio()
-                if self._problem_is_launch:
+                with self._problem_lock:
+                    is_launch_prob = self._problem_is_launch
+                if is_launch_prob:
                     self._clear_launch_problem()
             elif result == "fail":
                 # SteamVR がヘッドセットを認識してから起動し直す (準備中に起動しても、また VR にならない)
@@ -3265,9 +3409,11 @@ class HostAgent:
         """VRChat のログの新しい行を読み、ショップでの購入・Steam でのログインを見つけたら対応する。閉じたら True。"""
         if not self._vrchat_launched_wall:
             return False
+        with self._problem_lock:
+            pkind = self._problem_kind
         if not (self.cfg.shop_block and self._shop_patterns) and \
                 not (self.cfg.steam_login_block and self._steam_patterns) and \
-                self._problem_kind not in ("steam", "shop"):
+                pkind not in ("steam", "shop"):
             return False
         sl = self._steam
         path = _newest_new_log_path(self._vrchat_log_dir(), self._vrchat_launched_wall, self._vrchat_logs_before)
@@ -3319,17 +3465,21 @@ class HostAgent:
         sl = self._steam
         block_steam = bool(self.cfg.steam_login_block and self._steam_patterns)
         # steam_login_block が無効でも、メールログイン後にショップ等の警告を消せるよう email ログは確認する
-        if not block_steam and self._problem_kind not in ("steam", "shop"):
+        with self._problem_lock:
+            pkind = self._problem_kind
+        if not block_steam and pkind not in ("steam", "shop"):
             return False
         kind = vrchat_login_kind(text, self._steam_patterns if block_steam else ())
         if kind is None:
             return False
         if kind[0] == "email":
-            if sl["count"] or self._problem_kind in ("steam", "shop"):
+            with self._problem_lock:
+                is_steam_or_shop = self._problem_kind in ("steam", "shop")
+            if sl["count"] or is_steam_or_shop:
                 log.info("借り手がメールアドレス (VRChat アカウント) でログインしました")
                 sl["count"] = 0
-                if self._problem_kind in ("steam", "shop"):
-                    self._report_problem("")
+                if is_steam_or_shop:
+                    self._clear_launch_problem()
             return False
         if not block_steam:
             return False
@@ -3410,6 +3560,10 @@ class HostAgent:
         """貸し出し中に explorer.exe (タスクバー・スタートメニュー) を止めるか。Windows の本番だけ。"""
         return self.cfg.lock_explorer and self._guards_steam()
 
+    def _guards_browser(self) -> bool:
+        """貸し出し中にブラウザの起動を止めるか。Windows の本番だけ。"""
+        return self.cfg.block_browser and self._guards_steam()
+
     def _recover_vd_steamvr_driver(self) -> None:
         """Virtual Desktop の利用時、SteamVR のセーフモード等で無効化されたドライバを有効に戻す。"""
         if not self._guards_steam() or self.cfg.streamer != "vd":
@@ -3463,11 +3617,12 @@ class HostAgent:
             try:
                 self._cleanup_steps()
             finally:
-                # 片づけの途中で失敗しても、キーボードとマウス・タスクマネージャー・explorer.exe・通知は戻し、覆いは必ず消す
+                # 片づけの途中で失敗しても、ブラウザ監視・キーボードとマウス・タスクマネージャー・explorer.exe・通知は戻し、覆いは必ず消す
                 self._input_started = False
                 had_recovery = self._recovery_armed or self.explorer_lock.is_locked() or self.toast_guard.backup.exists()
                 restore_problems: list[str] = []
-                for step in (self.input_blocker.stop,
+                for step in (self.browser_guard.stop,
+                             self.input_blocker.stop,
                              lambda: restore_problems.extend(set_task_manager_locked(False, self.cfg.dry_run)),
                              lambda: restore_problems.extend(self.explorer_lock.restore(clear_runonce=False)),
                              lambda: restore_problems.extend(self.toast_guard.restore()),
@@ -3498,8 +3653,10 @@ class HostAgent:
         # VRChat を閉じる前に、VRChat の音声セッションを消音解除しておく (Windows が消音状態を保存し続けるのを防ぐ)
         if self._guards_steam():
             self._ensure_vrchat_audio(vd_only=False)
-        # VD Streamer を閉じてから、キーボードとマウス・explorer.exe・通知を戻す (借り手がつながっている間は止めたまま)
+        # VD Streamer を閉じてから、ブラウザ監視・キーボードとマウス・explorer.exe・通知を戻す (借り手がつながっている間は止めたまま)
         self._terminate_all()
+        self.browser_guard.stop()
+        self._clear_browser_notice_local()
         self._input_started = False
         self.input_blocker.stop()
         had_recovery = self._recovery_armed or self.explorer_lock.is_locked() or self.toast_guard.backup.exists()
@@ -3571,6 +3728,7 @@ class HostAgent:
             self._input_started = False
             self.input_blocker.mark_stopping()
             self.explorer_lock.mark_released()
+            self.browser_guard.mark_released()
         STATUS.set_emergency(True)
         msg = f"貸し手が非常停止しました（{EMERGENCY_KEYS_LABEL}）"
         if msg not in self.warnings:
@@ -3663,6 +3821,9 @@ class HostAgent:
             log.warning("状態ファイルを書けません: %s", exc)
 
     def build_report(self) -> dict:
+        with self._problem_lock:
+            problem = "" if self._problem_kind == "browser" else self.problem
+            warnings = list(self.warnings)
         return {
             "session_id": self.session_id,
             "host": os.environ.get("COMPUTERNAME", ""),
@@ -3673,9 +3834,9 @@ class HostAgent:
             "streamer": self.cfg.streamer,
             "clean": not self.errors,
             "errors": self.errors,
-            "warnings": self.warnings,
+            "warnings": warnings,
             # 起動の問題 (なければ空)。予約ページと管理画面に出す
-            "problem": self.problem,
+            "problem": problem,
             "dry_run": self.cfg.dry_run,
         }
 
@@ -4457,6 +4618,8 @@ CONFIG_KEYS = {
     "shop_patterns": list,
     # 貸し出し中に explorer.exe (タスクバー・スタートメニュー) を止めるか (既定: True)
     "lock_explorer": bool,
+    # 貸し出し中にブラウザの起動を止めるか (既定: True)
+    "block_browser": bool,
 }
 
 
@@ -4772,6 +4935,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.shop_block = bool(file.get("shop_block", True))
     args.shop_patterns = [str(p) for p in file.get("shop_patterns", []) if str(p).strip()]
     args.lock_explorer = bool(file.get("lock_explorer", True))
+    args.block_browser = bool(file.get("block_browser", True))
 
     # 何も指定されなければ、設定ファイルの予約サイトに接続する (ダブルクリック起動)
     if not (args.duration or args.cleanup_only or args.server or args.setup
@@ -4802,6 +4966,7 @@ def config_from_args(args: argparse.Namespace) -> AgentConfig:
         shop_block=bool(getattr(args, "shop_block", True)),
         shop_patterns=list(getattr(args, "shop_patterns", None) or []),
         lock_explorer=bool(getattr(args, "lock_explorer", True)),
+        block_browser=bool(getattr(args, "block_browser", True)),
         kill_timeout_sec=args.kill_timeout,
         vpn_interface=args.vpn_interface,
         registry_baseline=args.registry_baseline,

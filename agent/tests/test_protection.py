@@ -248,6 +248,8 @@ class SteamGuardTest(unittest.TestCase):
                 mock.patch.object(agent.explorer_lock, "apply", return_value=[]), \
                 mock.patch.object(agent.explorer_lock, "ensure_recovery_armed"), \
                 mock.patch.object(agent.toast_guard, "apply", return_value=[]), \
+                mock.patch.object(agent.browser_guard, "close_existing", return_value=[]), \
+                mock.patch.object(agent.browser_guard, "start", return_value=True), \
                 mock.patch.object(h, "close_current_session_task_manager", return_value=[]), \
                 mock.patch.object(agent, "_terminate_all"), \
                 mock.patch.object(agent.audio_guard, "restore", return_value=[]), \
@@ -272,6 +274,8 @@ class SteamGuardTest(unittest.TestCase):
                 mock.patch.object(alvr_agent.explorer_lock, "apply", return_value=[]), \
                 mock.patch.object(alvr_agent.explorer_lock, "ensure_recovery_armed"), \
                 mock.patch.object(alvr_agent.toast_guard, "apply", return_value=[]), \
+                mock.patch.object(alvr_agent.browser_guard, "close_existing", return_value=[]), \
+                mock.patch.object(alvr_agent.browser_guard, "start", return_value=True), \
                 mock.patch.object(h, "close_current_session_task_manager", return_value=[]), \
                 mock.patch.object(alvr_agent, "_terminate_all"), \
                 mock.patch.object(alvr_agent.audio_guard, "restore", return_value=[]), \
