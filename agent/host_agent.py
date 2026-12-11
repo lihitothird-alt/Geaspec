@@ -2376,6 +2376,8 @@ class HostAgent:
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.started_at: dt.datetime | None = None
+        # この時刻より後にできた写真だけを「今回の写真」として送る・消す
+        self.photos_since: float | None = None
         self.ended_at: dt.datetime | None = None
         self.end_reason = "unknown"
         self._cleanup_lock = threading.Lock()
@@ -2745,6 +2747,7 @@ class HostAgent:
         log.info("借り手の Quest がつながるのを待っています (つながったら VR モードで VRChat を起動します)")
 
         self.started_at = dt.datetime.now()
+        self.photos_since = time.time()
         self._write_state("running")
 
     def _launch_vrchat(self) -> None:
@@ -3772,7 +3775,47 @@ class HostAgent:
             if msg not in self.warnings:
                 self.warnings.append(msg)
 
+    def photo_window(self, same_session: bool = False) -> tuple[float, float | None] | None:
+        """今回の写真とみなす時間の範囲 (開始, 終わり)。分からなければ None (写真は送らないし消さない)。
+
+        Agent が落ちたあとの片付けでは、状態ファイルに残した範囲を使う。
+        """
+        if self.photos_since is not None:
+            return self.photos_since, self._photos_until()
+        state = self._read_state()
+        if state.get("status") != "running" or (same_session and state.get("session_id") != self.session_id):
+            return None
+        since, until = state.get("photos_since"), state.get("photos_until")
+        return (since, until) if since else None
+
+    def _photos_until(self) -> float | None:
+        """利用時間の終わり (後片付けの分の 5 分を足す)。後から貸し手が撮った写真を混ぜないため。"""
+        if self.photos_since is None or self.cfg.duration_min is None:
+            return None
+        return self.photos_since + self.cfg.duration_min * 60 + 300
+
+    def _wipe_photos(self, directory: Path) -> list[str]:
+        """写真フォルダは丸ごと消さず、今回の写真だけを消す (貸し手の前からの写真は残す)。"""
+        window = self.photo_window()
+        if window is None:
+            log.info("今回の写真はないため、写真フォルダは消しません: %s", directory)
+            return []
+        errors: list[str] = []
+        for f in session_photos(directory, *window):
+            if self.cfg.dry_run:
+                log.info("[dry-run] 削除対象: %s", f)
+                continue
+            try:
+                f.chmod(stat.S_IWRITE | stat.S_IREAD)
+                f.unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(f"写真を削除できませんでした: {f}: {exc}")
+                log.error(errors[-1])
+        return errors
+
     def _wipe_all(self) -> None:
+        pics = pictures_dir()
+        photo_dirs = {d for d in (screenshot_dir(self.cfg), pics / "VRChat" if pics else None) if d}
         for target in self.cfg.wipe_targets:
             synced = cloud_sync_root_of(target)
             if synced:
@@ -3786,6 +3829,9 @@ class HostAgent:
                     self.errors.append(msg)
                 else:
                     log.info("クラウド同期フォルダの中ですが、存在しないためスキップ: %s", target)
+                continue
+            if target in photo_dirs:
+                self.errors += self._wipe_photos(target)
                 continue
             self.errors += wipe_directory(target, dry_run=self.cfg.dry_run)
         self.errors += delete_registry_tree(VRCHAT_REGISTRY_KEY, self.cfg.dry_run)
@@ -3812,6 +3858,8 @@ class HostAgent:
                         "session_id": self.session_id,
                         "status": status,
                         "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+                        **({"photos_since": self.photos_since, "photos_until": self._photos_until()}
+                           if status == "running" else {}),
                     },
                     ensure_ascii=False,
                 ),
@@ -3866,7 +3914,9 @@ class HostAgent:
 # ---------------------------------------------------------------------------
 
 SCREENSHOT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-SCREENSHOT_MAX_BYTES = 200 * 1024 * 1024
+# 予約サイトの手前 (Cloudflare) が大きい送信を 413 で断るので、1 回分はこれ以下にする。
+# サーバーは送り直すと前の zip を置き換えるので、分割はせず、入らない写真は送らない
+SCREENSHOT_MAX_BYTES = 25 * 1000 * 1000
 
 
 def screenshot_dir(cfg: AgentConfig) -> Path | None:
@@ -3876,18 +3926,38 @@ def screenshot_dir(cfg: AgentConfig) -> Path | None:
     return pics / "VRChat" if pics else None
 
 
-def collect_screenshots(directory: Path, max_bytes: int = SCREENSHOT_MAX_BYTES) -> tuple[bytes | None, int, list[str]]:
-    """フォルダ内の画像を zip にまとめる。(zip, 枚数, 警告) を返す。
+def _file_created_at(st: os.stat_result) -> float:
+    return getattr(st, "st_birthtime", st.st_ctime)
 
-    セッション開始時に前の借り手の写真は削除済みなので、ここにあるのは今回の写真だけ。
+
+def session_photos(directory: Path, since: float, until: float | None = None) -> list[Path]:
+    """今回の利用中にできた画像だけを返す。
+
+    作成日時と更新日時の両方が範囲内のもの (前からある写真を編集・コピーしたものは含めない)。
     """
-    warnings: list[str] = []
     if not directory.is_dir():
-        return None, 0, warnings
-    files = sorted(
-        (f for f in directory.rglob("*") if f.is_file() and f.suffix.lower() in SCREENSHOT_EXTENSIONS),
-        key=lambda f: f.stat().st_mtime,
-    )
+        return []
+    end = float("inf") if until is None else until
+    found: list[tuple[float, Path]] = []
+    for f in directory.rglob("*"):
+        if f.suffix.lower() not in SCREENSHOT_EXTENSIONS:
+            continue
+        try:
+            if not f.is_file():
+                continue
+            st = f.stat()
+        except OSError:
+            continue
+        if all(since <= t <= end for t in (_file_created_at(st), st.st_mtime)):
+            found.append((st.st_mtime, f))
+    return [f for _, f in sorted(found)]
+
+
+def collect_screenshots(directory: Path, since: float, until: float | None = None,
+                        max_bytes: int = SCREENSHOT_MAX_BYTES) -> tuple[bytes | None, int, list[str]]:
+    """今回の写真を zip にまとめる。(zip, 枚数, 警告) を返す。"""
+    warnings: list[str] = []
+    files = session_photos(directory, since, until)
     if not files:
         return None, 0, warnings
     buf = io.BytesIO()
@@ -3898,11 +3968,13 @@ def collect_screenshots(directory: Path, max_bytes: int = SCREENSHOT_MAX_BYTES) 
         for f in files:
             size = f.stat().st_size
             if total + size > max_bytes:
-                warnings.append(f"容量の上限を超えたため {len(files) - count} 枚は送信しませんでした")
-                break
+                log.warning("容量の上限を超えるため送信しません: %s (%d KB)", f.name, size // 1024)
+                continue
             zf.write(f, arcname=f.relative_to(directory).as_posix())
             total += size
             count += 1
+    if count < len(files):
+        warnings.append(f"容量の上限を超えたため {len(files) - count} 枚は送信しませんでした")
     return (buf.getvalue() if count else None), count, warnings
 
 
@@ -3913,7 +3985,11 @@ def deliver_screenshots(agent: "HostAgent", client: "ServerClient", booking_id: 
     directory = screenshot_dir(agent.cfg)
     if not directory:
         return
-    data, count, warnings = collect_screenshots(directory)
+    window = agent.photo_window(same_session=True)
+    if window is None:
+        log.info("利用が始まった記録がないため、写真は送りません")
+        return
+    data, count, warnings = collect_screenshots(directory, *window)
     agent.warnings += warnings
     if not data:
         log.info("送信するスクリーンショットはありません")
@@ -4197,6 +4273,8 @@ class ServerClient:
                     detail = {}
                 if isinstance(detail, dict):
                     return {"error": str(detail.get("error") or detail.get("detail") or f"エラー {exc.code}")}
+            if exc.code == 413:
+                return {"too_large": True}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("サーバーに接続できません: %s", exc)
         return None
@@ -4271,7 +4349,8 @@ class ServerClient:
                 raw=data, content_type="application/zip", timeout=300,
             )
             if resp is not None:
-                return True
+                # 大きすぎる (413) ときは、送り直しても同じなのでやめる
+                return not resp.get("too_large")
             if attempt < 2:
                 time.sleep(delay)
                 delay *= 2

@@ -1953,7 +1953,7 @@ class AgentWindow:
         from tkinter import messagebox
 
         if not messagebox.askyesno(
-            "今すぐ削除", "VRChat などを閉じて、ログインの情報・一時ファイル・写真を消します。\nよろしいですか？",
+            "今すぐ削除", "VRChat などを閉じて、ログインの情報・一時ファイル・利用中に撮った写真を消します。\nよろしいですか？",
             icon="warning", default="no", parent=self.root,
         ):
             return
