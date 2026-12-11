@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from dataclasses import replace
@@ -966,17 +967,89 @@ class ScreenshotDeliveryTest(unittest.TestCase):
 
     def _agent(self, **kw):
         cfg = AgentConfig(duration_min=None, wipe_targets=[self.shots], screenshot_dir=self.shots, **kw)
-        return HostAgent(cfg, home=self.root / "agent")
+        agent = HostAgent(cfg, home=self.root / "agent")
+        agent.photos_since = time.time() - 60
+        return agent
+
+    def _make_old(self, *names):
+        for name in names:
+            os.utime(self.shots / "2026-10" / name, (time.time() - 86400,) * 2)
+
+    def _deliver_and_wipe(self, agent):
+        client = FakeClient([])
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7)
+        agent.cleanup_session()
+        return getattr(client, "uploads", [])
+
+    def test_no_photos_sends_nothing(self):
+        for f in (self.shots / "2026-10").iterdir():
+            f.unlink()
+        with self.assertLogs(host_agent.log, "INFO") as logs:
+            self.assertEqual(self._deliver_and_wipe(self._agent()), [])
+        self.assertTrue(any("送信するスクリーンショットはありません" in m for m in logs.output))
+
+    def test_old_photos_only_are_not_sent_or_deleted(self):
+        self._make_old("VRChat_1.png", "VRChat_2.jpg")
+        self.assertEqual(self._deliver_and_wipe(self._agent()), [])
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertTrue((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+
+    def test_mix_sends_and_deletes_only_new_photos(self):
+        self._make_old("VRChat_1.png")
+        uploads = self._deliver_and_wipe(self._agent())
+        with zipfile.ZipFile(io.BytesIO(uploads[0][1])) as zf:
+            self.assertEqual(zf.namelist(), ["2026-10/VRChat_2.jpg"])
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertFalse((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+
+    def test_file_created_before_session_is_not_sent_even_if_modified(self):
+        with mock.patch.object(host_agent, "_file_created_at", return_value=0.0):
+            self.assertEqual(self._deliver_and_wipe(self._agent()), [])
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+
+    def test_session_never_started_sends_and_deletes_nothing(self):
+        agent = self._agent()
+        agent.photos_since = None
+        self.assertEqual(self._deliver_and_wipe(agent), [])
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+
+    def test_cleanup_after_crash_uses_saved_window(self):
+        self._make_old("VRChat_1.png")
+        first = self._agent()
+        first.session_id = "booking-7"
+        first._write_state("running")
+        later = self._agent()
+        later.session_id, later.photos_since = "booking-7", None
+        self.assertEqual(self._deliver_and_wipe(later)[0][2], 1)
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+
+    def test_photos_after_session_end_are_not_collected(self):
+        self.assertEqual(host_agent.collect_screenshots(self.shots, time.time() - 600, time.time() - 300)[1], 0)
+
+    def test_oversized_set_skips_files_that_do_not_fit(self):
+        (self.shots / "2026-10" / "VRChat_big.png").write_bytes(b"x" * 100)
+        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=20)
+        self.assertEqual((count, len(warnings)), (2, 1))
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            self.assertNotIn("2026-10/VRChat_big.png", zf.namelist())
+        self.assertEqual(host_agent.collect_screenshots(self.shots, 0, max_bytes=1)[:2], (None, 0))
+
+    def test_413_is_not_retried(self):
+        client = host_agent.ServerClient("https://example.invalid", "t")
+        error = urllib.error.HTTPError("u", 413, "too large", {}, None)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=error) as urlopen:
+            self.assertFalse(client.upload_screenshots(7, b"zip", 1))
+        self.assertEqual(urlopen.call_count, 1)
 
     def test_collect_zips_only_images(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots)
+        data, count, warnings = host_agent.collect_screenshots(self.shots, 0)
         self.assertEqual(count, 2)
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             self.assertEqual(sorted(zf.namelist()), ["2026-10/VRChat_1.png", "2026-10/VRChat_2.jpg"])
         self.assertEqual(warnings, [])
 
     def test_collect_respects_size_limit(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots, max_bytes=5)
+        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=5)
         self.assertEqual(count, 1)
         self.assertEqual(len(warnings), 1)
 
@@ -987,7 +1060,7 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         agent.cleanup_session()
         self.assertEqual(client.uploads[0][0], 7)
         self.assertEqual(client.uploads[0][2], 2)
-        self.assertFalse(self.shots.exists())  # 送信のあと PC からは消える
+        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())  # 送信のあと PC からは消える
 
     def test_failed_upload_still_deletes_and_warns(self):
         agent = self._agent()
@@ -995,14 +1068,14 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         client.upload_ok = False
         agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7)
         agent.cleanup_session()
-        self.assertFalse(self.shots.exists())
+        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
         self.assertTrue(any("送信できませんでした" in w for w in agent.warnings))
 
     def test_crash_in_delivery_does_not_block_wipe(self):
         agent = self._agent()
         agent.before_wipe = mock.Mock(side_effect=RuntimeError("boom"))
         agent.cleanup_session()
-        self.assertFalse(self.shots.exists())
+        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
 
     def test_keep_screenshots_skips_upload(self):
         agent = self._agent(keep_screenshots=True)
