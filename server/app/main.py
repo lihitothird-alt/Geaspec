@@ -15,7 +15,6 @@ import hashlib
 import hmac
 import re
 import secrets
-import weakref
 import zipfile
 from pathlib import Path
 from typing import Iterator
@@ -100,7 +99,6 @@ def create_app(
     vr_host = urlsplit(settings.vr_base_url).hostname if settings.vr_base_url else None
     # パスワードの再設定メールを最後に送った時刻 (ユーザー番号ごと)
     reset_sent: dict[int, float] = {}
-    screenshot_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
     @app.middleware("http")
     async def force_https(request: Request, call_next):
@@ -2075,6 +2073,16 @@ def create_app(
                 f"{settings.base_url}/lenders/{lender.id}",
             )
 
+    @contextlib.asynccontextmanager
+    async def booking_screenshot_guard(booking_id: int):
+        """同一予約へのスクリーンショット更新・完了処理をプロセス内外で直列化する。"""
+        file_lock = services.ScreenshotFileLock(media_root, booking_id)
+        await asyncio.to_thread(file_lock.acquire)
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(file_lock.release)
+
     @app.post("/api/agent/bookings/{booking_id}/screenshots")
     async def agent_screenshots(
         booking_id: int,
@@ -2085,8 +2093,11 @@ def create_app(
         """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。
 
         append=1 のときは既存の zip に追加する (上限を超える分を分割して送るため)。
+        利用開始済みかつ /finished 前の予約だけ受け付ける。
         """
         booking = agent_booking(booking_id, ctx)
+        if not services.booking_accepts_screenshots(booking):
+            raise HTTPException(409, "booking is not accepting screenshots")
         db = ctx[1]
         limit = settings.screenshot_max_mb * 1024 * 1024
         incoming_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
@@ -2102,19 +2113,24 @@ def create_app(
                         raise HTTPException(413, "too large")
                     f.write(chunk)
             entries = await asyncio.to_thread(services.validate_screenshot_zip, incoming_path)
-            lock = screenshot_locks.get(booking.id)
-            if lock is None:
-                lock = asyncio.Lock()
-                screenshot_locks[booking.id] = lock
-            async with lock:
-                db.refresh(booking)
+            async with booking_screenshot_guard(booking_id):
+                # 他ワーカーのコミットを確実に読むためトランザクションを切り直してから再取得する
+                db.rollback()
+                booking = db.get(Booking, booking_id)
+                if not services.booking_accepts_screenshots(booking):
+                    raise HTTPException(409, "booking is not accepting screenshots")
                 old_file = booking.screenshots_file
                 old_path = (media_root / old_file) if old_file else None
                 if append and old_path and old_path.is_file():
                     merged_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
                     merged_path = media_root / merged_name
                     _, final_count, created_new = await asyncio.to_thread(
-                        services.merge_screenshot_zips, old_path, incoming_path, merged_path, limit
+                        services.merge_screenshot_zips,
+                        old_path,
+                        incoming_path,
+                        merged_path,
+                        limit,
+                        entries,
                     )
                     final_name = merged_name if created_new else old_file
                     incoming_path.unlink(missing_ok=True)
@@ -2225,8 +2241,14 @@ def create_app(
                 raise ValueError
         except ValueError:
             raise HTTPException(400, "report must be a JSON object")
-        was = booking.status
-        services.mark_finished(ctx[1], booking, report, request.app.state.vpn, clock.utcnow())
+        db = ctx[1]
+        async with booking_screenshot_guard(booking_id):
+            db.rollback()
+            booking = db.get(Booking, booking_id)
+            if not booking:
+                raise HTTPException(404)
+            was = booking.status
+            services.mark_finished(db, booking, report, request.app.state.vpn, clock.utcnow())
         if was == BookingStatus.ACTIVE and booking.status == BookingStatus.COMPLETED:
             send_mail(
                 booking.user.email,

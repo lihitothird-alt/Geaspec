@@ -5,10 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import os
 import shutil
+import sys
+import time
 import zipfile
 import zlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -555,12 +558,86 @@ class ScreenshotUploadError(Exception):
 
 
 def _valid_screenshot_member(name: str) -> bool:
-    if not name or name.startswith(("/", "\\")):
+    if not name or name.startswith(("/", "\\")) or ":" in name or "\x00" in name:
         return False
-    parts = PurePosixPath(name.replace("\\", "/")).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
+    # PurePosixPath は "." や "//" を正規化して消してしまうため、生の分割片で検査する
+    raw_parts = name.replace("\\", "/").split("/")
+    if not raw_parts or any(part in ("", ".", "..") for part in raw_parts):
         return False
     return name.lower().endswith(SCREENSHOT_IMAGE_EXTENSIONS)
+
+
+def booking_accepts_screenshots(booking: Booking | None) -> bool:
+    """スクリーンショットのアップロード・追記を受け付けられる予約か。
+
+    利用開始済み (ACTIVE、または借り手途中終了後の COMPLETED) かつ /finished 前の予約だけ許可する。
+    未開始・終了済み・キャンセル済み・期限切れは拒否する。
+    """
+    return bool(
+        booking is not None
+        and booking.finished_at is None
+        and booking.status in (BookingStatus.ACTIVE, BookingStatus.COMPLETED)
+    )
+
+
+class ScreenshotFileLock:
+    """複数ワーカー・複数スレッドをまたいで同じ予約のスクリーンショット更新を直列化するロック。"""
+
+    def __init__(self, media_root: Path, booking_id: int, timeout: float = 60.0) -> None:
+        lock_dir = media_root / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        self.path = lock_dir / f"booking-{booking_id}.lock"
+        self.timeout = timeout
+        self._fp = None
+
+    def acquire(self) -> None:
+        fp = self.path.open("a+b")
+        try:
+            fp.seek(0, os.SEEK_END)
+            if fp.tell() == 0:
+                fp.write(b"\0")
+                fp.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        fp.seek(0)
+                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fp = fp
+                    return
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise ScreenshotUploadError(503, "screenshot lock busy")
+                    time.sleep(0.02)
+        except BaseException:
+            fp.close()
+            raise
+
+    def release(self) -> None:
+        fp = self._fp
+        self._fp = None
+        if fp is None:
+            return
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            fp.close()
 
 
 def validate_screenshot_zip(path: Path) -> list[zipfile.ZipInfo]:
@@ -582,6 +659,7 @@ def merge_screenshot_zips(
     incoming_path: Path,
     merged_path: Path,
     limit: int,
+    incoming_entries: list[zipfile.ZipInfo] | None = None,
 ) -> tuple[Path, int, bool]:
     """既存の zip に新しい zip の画像を追加した zip を作る。
 
@@ -589,7 +667,7 @@ def merge_screenshot_zips(
     同名の画像がすでに入っている場合は重複追加しない (リトライ時のべき等性)。
     上限を超える場合は merged_path を消して 413 エラーを投げる (existing_path は壊さない)。
     """
-    entries = validate_screenshot_zip(incoming_path)
+    entries = incoming_entries if incoming_entries is not None else validate_screenshot_zip(incoming_path)
     try:
         with zipfile.ZipFile(existing_path) as existing_zf:
             existing_names = {info.filename for info in existing_zf.infolist() if not info.is_dir()}
@@ -645,8 +723,14 @@ def merge_screenshot_zips(
 
 
 def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) -> bool:
+    """借り手がスクリーンショット zip をダウンロードできる状態か。
+
+    /finished 完了後 (finished_at あり) のみ公開することで、分割送信中の不完全な zip 公開と
+    マージ時の旧ファイル削除との競合を防ぐ。
+    """
     return bool(
-        booking.screenshots_file
+        booking.finished_at is not None
+        and booking.screenshots_file
         and booking.screenshots_expires_at
         and booking.screenshots_expires_at > now
         and (media_root / booking.screenshots_file).is_file()

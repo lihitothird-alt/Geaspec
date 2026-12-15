@@ -649,8 +649,81 @@ def test_screenshot_upload_rejects_non_images_and_other_hosts(setup, now, tmp_pa
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["evil.exe"])).status_code == 400
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["../evil.png"])).status_code == 400
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["/abs.png"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["C:/evil.png"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["C:\\evil.png"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a/./b.png"])).status_code == 400
     assert list((tmp_path / "media" / "screenshots").iterdir()) == []
     assert TestClient(app).post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 401
+
+    # 別の貸し手トークン (PC-2) は PC-1 の予約にアップロードも append もできない (404)
+    admin = TestClient(app)
+    admin.post("/login", data={"email": "admin@example.com", "password": "password123"})
+    r = admin.post("/admin/hosts", data={"name": "PC-2", "vpn_address": "100.64.0.2", "vpn_borrower_tag": "tag:borrower-pc2"})
+    other_token = re.search(r"pcvr_[\w-]+", r.text).group(0)
+    other_agent = TestClient(app, headers={"Authorization": f"Bearer {other_token}"})
+    assert other_agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 404
+    assert other_agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["a.png"])).status_code == 404
+    assert list((tmp_path / "media" / "screenshots").iterdir()) == []
+
+
+def test_screenshot_upload_rejects_unstarted_finished_cancelled_and_expired_bookings(setup, now, tmp_path):
+    app, vpn, user, agent = setup
+    user.post("/slots/1/book")
+    # 未開始 (CONFIRMED) にはアップロードできない
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 409
+    assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["a.png"])).status_code == 409
+
+    # 開始後は OK。/finished 完了後は上書きも append も 409 で拒否され、既存 zip と期限は変わらない
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.post("/api/agent/bookings/1/started")
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 200
+    assert agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"}).status_code == 200
+    before = db(app).get(Booking, 1)
+    before_file, before_exp = before.screenshots_file, before.screenshots_expires_at
+
+    now["t"] = dt.datetime(2026, 10, 11, 4, 0)
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["overwrite.png"])).status_code == 409
+    assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["extra.png"])).status_code == 409
+    after = db(app).get(Booking, 1)
+    assert (after.screenshots_file, after.screenshots_count, after.screenshots_expires_at) == (before_file, 1, before_exp)
+
+    # キャンセル済み / 期限切れ / 支払い待ちも 409
+    for st in (BookingStatus.CANCELLED, BookingStatus.EXPIRED, BookingStatus.PENDING_PAYMENT):
+        with db(app) as s:
+            b = s.get(Booking, 1)
+            b.status = st
+            b.finished_at = None
+            s.commit()
+        assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["x.png"])).status_code == 409
+        assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["x.png"])).status_code == 409
+
+
+def test_screenshots_allowed_after_borrower_end_now_and_hidden_until_finished(setup, now, tmp_path):
+    app, vpn, user, agent = setup
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.post("/api/agent/bookings/1/started")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 20)
+    # 借り手が「いま終わる」を押すと status=COMPLETED, finished_at=None になる
+    assert user.post("/bookings/1/end", follow_redirects=False).status_code == 303
+    assert db(app).get(Booking, 1).status == BookingStatus.COMPLETED
+    assert db(app).get(Booking, 1).finished_at is None
+
+    # 分割送信中 (/finished 前) はアップロードできるが、借り手からはまだ見えず 404
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["p1.png"])).status_code == 200
+    assert user.get("/bookings/1/screenshots").status_code == 404
+    assert "ダウンロード（zip）" not in user.get("/bookings/1").text
+
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["p2.png"])).status_code == 200
+    assert user.get("/bookings/1/screenshots").status_code == 404
+
+    # /finished 後に全枚数が 1 つの zip として公開される
+    assert agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "borrower_ended"}).status_code == 200
+    assert "スクリーンショット 2 枚をダウンロード" in user.get("/bookings/1").text
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        assert zf.namelist() == ["p1.png", "p2.png"]
 
 
 def test_screenshot_upload_size_limit(tmp_path, now):
@@ -660,6 +733,7 @@ def test_screenshot_upload_size_limit(tmp_path, now):
     signup(user, "u@example.com")
     user.post("/slots/1/book")
     agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+    agent.post("/api/agent/bookings/1/started")
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 413
     assert list((tmp_path / "media" / "screenshots").iterdir()) == []
 
@@ -672,6 +746,9 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
 
     r1 = agent.post("/api/agent/bookings/1/screenshots?count=2", content=part1)
     assert r1.status_code == 200 and r1.json() == {"ok": True, "count": 2}
+    # 分割送信途中は借り手には公開しない
+    assert user.get("/bookings/1/screenshots").status_code == 404
+
     r2 = agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2)
     assert r2.status_code == 200 and r2.json() == {"ok": True, "count": 4}
     # 同じバッチの再送 (通信タイムアウト後のリトライ) でも重複追加しない
@@ -683,6 +760,13 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
     # 中間ファイルは消され、最新の 1 ファイルだけが残る
     files = list((tmp_path / "media" / "screenshots").iterdir())
     assert len(files) == 1
+
+    # /finished 前の append=0 (既定) は置き換え、再度全バッチを入れて /finished する
+    r_replace = agent.post("/api/agent/bookings/1/screenshots?count=2", content=part1)
+    assert r_replace.status_code == 200 and r_replace.json() == {"ok": True, "count": 2}
+    assert agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2).status_code == 200
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part3).status_code == 200
+    assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
 
     agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
     assert "スクリーンショット 5 枚をダウンロード" in user.get("/bookings/1").text
@@ -701,46 +785,46 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
         for name in expected:
             assert zf.read(name) == b"\x89PNG fake " + name.encode()
 
-    # append=0 (既定) は従来どおり置き換える
-    r_replace = agent.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["fresh.png"]))
-    assert r_replace.status_code == 200 and r_replace.json() == {"ok": True, "count": 1}
-    assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
-    with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
-        assert zf.namelist() == ["fresh.png"]
-
 
 def test_screenshots_append_without_existing_zip_creates_new(setup, now, tmp_path):
     app, user, agent = finish_session(setup, now)
     r = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["only_part2.png"]))
     assert r.status_code == 200 and r.json() == {"ok": True, "count": 1}
+    agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
     with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
         assert zf.namelist() == ["only_part2.png"]
 
 
-def test_screenshots_append_413_and_400_preserve_existing_zip(tmp_path, now):
+def test_screenshots_append_413_400_and_zip_bomb_preserve_existing_zip(tmp_path, now):
     app, _ = make_app(tmp_path, screenshot_max_mb=1)
     token = admin_setup(TestClient(app))
     user = TestClient(app)
     signup(user, "u@example.com")
     user.post("/slots/1/book")
     agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+    agent.post("/api/agent/bookings/1/started")
 
-    def make_sized_zip(name: str, payload: bytes) -> bytes:
+    def make_sized_zip(name: str, payload: bytes, compression=zipfile.ZIP_STORED) -> bytes:
         buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        with zipfile.ZipFile(buf, "w", compression=compression) as zf:
             zf.writestr(name, payload)
         return buf.getvalue()
 
     part1 = make_sized_zip("p1.png", b"a" * (600 * 1024))
     part2 = make_sized_zip("p2.png", b"b" * (600 * 1024))  # 合計 1.2 MB > 1 MB
+    # 送信サイズは数 KB でも展開すると 2 MB になる高圧縮 zip (zip bomb 相当)
+    deflated_bomb = make_sized_zip("bomb.png", b"\x00" * (2 * 1024 * 1024), compression=zipfile.ZIP_DEFLATED)
+    assert len(deflated_bomb) < 50 * 1024
 
     assert agent.post("/api/agent/bookings/1/screenshots?count=1", content=part1).status_code == 200
     assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part2).status_code == 413
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=deflated_bomb).status_code == 413
     assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["bad.exe"])).status_code == 400
     assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=b"not a zip").status_code == 400
 
-    # 失敗しても一時ファイルは残らず、最初のバッチがそのままダウンロードできる
+    # 失敗しても一時ファイルは残らず、/finished 後に最初のバッチがそのままダウンロードできる
     assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
+    agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
     dl = user.get("/bookings/1/screenshots")
     assert dl.status_code == 200
     with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
@@ -748,9 +832,49 @@ def test_screenshots_append_413_and_400_preserve_existing_zip(tmp_path, now):
         assert zf.read("p1.png") == b"a" * (600 * 1024)
 
 
-def test_end_to_end_agent_deliver_splits_and_server_merges(setup, now, tmp_path):
+def test_screenshots_concurrent_append_across_multiple_app_instances(tmp_path, now):
+    """別アプリインスタンス (複数ワーカー相当) からの並列 append=1 でもロストアップデートしない。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    app1, _ = make_app(tmp_path)
+    token = admin_setup(TestClient(app1))
+    user = TestClient(app1)
+    signup(user, "u@example.com")
+    user.post("/slots/1/book")
+    agent1 = TestClient(app1, headers={"Authorization": f"Bearer {token}"})
+    agent1.post("/api/agent/bookings/1/started")
+    assert agent1.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["base.png"])).status_code == 200
+
+    # 同じ DB・同じ media_dir を共有する別アプリインスタンス (= 別ワーカー) を作って並列 append
+    app2, _ = make_app(tmp_path)
+
+    def send_batch(idx: int) -> int:
+        target_app = app1 if idx % 2 == 0 else app2
+        with TestClient(target_app, headers={"Authorization": f"Bearer {token}"}) as client:
+            r = client.post(
+                f"/api/agent/bookings/1/screenshots?count=1&append=1",
+                content=make_zip([f"2026-10/p_{idx}.png"]),
+            )
+            return r.status_code
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codes = list(pool.map(send_batch, range(6)))
+    assert codes == [200] * 6
+
+    agent1.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        assert set(zf.namelist()) == {"base.png", *(f"2026-10/p_{i}.png" for i in range(6))}
+    assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
+
+
+def test_end_to_end_agent_deliver_splits_and_server_merges(setup, now, tmp_path, monkeypatch):
     pytest.importorskip("psutil")
     PIL = pytest.importorskip("PIL.Image")
+    import urllib.error
+    from urllib.parse import urlsplit
+
     agent_dir = str(Path(__file__).resolve().parents[2] / "agent")
     if agent_dir not in sys.path:
         sys.path.insert(0, agent_dir)
@@ -767,39 +891,60 @@ def test_end_to_end_agent_deliver_splits_and_server_merges(setup, now, tmp_path)
     PIL.frombytes("RGB", (256, 256), pixels).save(big_png, format="PNG", compress_level=0)
     assert big_png.stat().st_size > 150_000
 
-    class BridgeClient:
-        def __init__(self):
-            self.calls = []
-            self.last_upload_too_large = False
+    # 本物の ServerClient.upload_screenshots を通し、urllib.request.urlopen だけを TestClient へ橋渡しする
+    calls = []
 
-        def upload_screenshots(self, booking_id: int, data: bytes, count: int, append: bool = False) -> bool:
-            self.last_upload_too_large = False
-            assert len(data) <= 45_000
-            query = f"count={count}&append=1" if append else f"count={count}"
-            resp = agent_http.post(
-                f"/api/agent/bookings/{booking_id}/screenshots?{query}",
-                content=data,
-                headers={"Content-Type": "application/zip"},
+    class FakeHttpResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        parts = urlsplit(req.full_url)
+        path_and_query = parts.path + (f"?{parts.query}" if parts.query else "")
+        body = req.data or b""
+        if "/screenshots" in parts.path:
+            assert len(body) <= 45_000
+        resp = agent_http.request(
+            req.get_method(),
+            path_and_query,
+            content=body,
+            headers=dict(req.header_items()),
+        )
+        calls.append((path_and_query, len(body), resp.status_code))
+        if resp.status_code >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, resp.status_code, "error", {}, io.BytesIO(resp.content)
             )
-            self.calls.append((append, count, len(data), resp.status_code))
-            if resp.status_code == 413:
-                self.last_upload_too_large = True
-                return False
-            return resp.status_code == 200
+        return FakeHttpResponse(resp.content)
+
+    monkeypatch.setattr(host_agent.urllib.request, "urlopen", fake_urlopen)
+    token = agent_http.headers["Authorization"].removeprefix("Bearer ")
+    real_client = host_agent.ServerClient("http://testserver", token)
 
     cfg = host_agent.AgentConfig(duration_min=None, wipe_targets=[shots], screenshot_dir=shots)
     agent = host_agent.HostAgent(cfg, home=tmp_path / "agent_home")
     agent.photos_since = 0.0
-    bridge = BridgeClient()
-    host_agent.deliver_screenshots(agent, bridge, 1, max_bytes=45_000)
+    host_agent.deliver_screenshots(agent, real_client, 1, max_bytes=45_000)
 
-    # 複数回に分けて送られ、初回 append=False、2 回目以降 append=True
-    assert len(bridge.calls) >= 3
-    assert bridge.calls[0][0] is False
-    assert all(call[0] is True for call in bridge.calls[1:])
-    assert all(call[3] == 200 for call in bridge.calls)
+    # 複数回に分けて送られ、初回 append なし、2 回目以降 append=1
+    assert len(calls) >= 3
+    assert "append=1" not in calls[0][0]
+    assert all("append=1" in c[0] for c in calls[1:])
+    assert all(c[2] == 200 for c in calls)
+    # 送れた 4 枚すべてが delivered_photos に記録されている
+    assert len(agent.delivered_photos) == 4
 
-    # サーバー側で 1 つの zip にまとまり、4 枚すべて借り手がダウンロードできる
+    # /finished 前はダウンロード不可、/finished 後に 4 枚すべて 1 つの zip でダウンロードできる
+    assert user.get("/bookings/1/screenshots").status_code == 404
     agent_http.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
     assert app.state.mailer.enabled is False  # 実際のメール送信は行わない
     assert "スクリーンショット 4 枚をダウンロード" in user.get("/bookings/1").text
