@@ -2378,6 +2378,8 @@ class HostAgent:
         self.started_at: dt.datetime | None = None
         # この時刻より後にできた写真だけを「今回の写真」として送る・消す
         self.photos_since: float | None = None
+        # 写真送信を行った場合、送信成功した写真のパス集合。None は未実施 (CLI 単体実行など)
+        self.delivered_photos: set[Path] | None = None
         self.ended_at: dt.datetime | None = None
         self.end_reason = "unknown"
         self._cleanup_lock = threading.Lock()
@@ -2671,6 +2673,7 @@ class HostAgent:
         self._recover_vd_steamvr_driver()
         if self._aborting():
             return
+        purge_expired_unsent_photos(self.home, dry_run=self.cfg.dry_run)
         self._wipe_all()
         self._write_state("prepared")
         if self._aborting():
@@ -3680,9 +3683,11 @@ class HostAgent:
         if self.before_wipe:
             try:
                 self.before_wipe()
-            except Exception as exc:  # noqa: BLE001 - 送信に失敗しても削除は必ず行う
+            except Exception as exc:  # noqa: BLE001 - 送信に失敗しても他の削除は必ず行う
                 log.exception("削除前の処理に失敗")
                 self.warnings.append(f"削除前の処理に失敗: {exc}")
+                if self.delivered_photos is None:
+                    self.delivered_photos = set()
         self._wipe_all()
         self.ended_at = dt.datetime.now()
         self._write_state("completed" if not self.errors else "completed_with_errors")
@@ -3795,13 +3800,28 @@ class HostAgent:
         return self.photos_since + self.cfg.duration_min * 60 + 300
 
     def _wipe_photos(self, directory: Path) -> list[str]:
-        """写真フォルダは丸ごと消さず、今回の写真だけを消す (貸し手の前からの写真は残す)。"""
+        """写真フォルダは丸ごと消さず、今回の写真のうち削除対象だけを消す (貸し手の前からの写真は残す)。
+
+        写真送信を行った場合は、送信に成功した写真だけを削除し、
+        送信失敗・413 打ち切り・圧縮不能スキップの写真は端末に残す。
+        """
         window = self.photo_window()
         if window is None:
             log.info("今回の写真はないため、写真フォルダは消しません: %s", directory)
             return []
+        candidates = session_photos(directory, *window)
+        if self.delivered_photos is not None:
+            delivered = {p.resolve() for p in self.delivered_photos}
+            targets = [f for f in candidates if f.resolve() in delivered]
+            kept_files = [f for f in candidates if f.resolve() not in delivered]
+            if kept_files:
+                log.warning("未送信またはスキップされた写真 %d 枚は削除せず残します: %s", len(kept_files), directory)
+                if not self.cfg.dry_run:
+                    record_unsent_photos(self.home, kept_files, session_id=self.session_id)
+        else:
+            targets = candidates
         errors: list[str] = []
-        for f in session_photos(directory, *window):
+        for f in targets:
             if self.cfg.dry_run:
                 log.info("[dry-run] 削除対象: %s", f)
                 continue
@@ -3914,9 +3934,395 @@ class HostAgent:
 # ---------------------------------------------------------------------------
 
 SCREENSHOT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-# 予約サイトの手前 (Cloudflare) が大きい送信を 413 で断るので、1 回分はこれ以下にする。
-# サーバーは送り直すと前の zip を置き換えるので、分割はせず、入らない写真は送らない
+# 予約サイトの手前 (Cloudflare) やメール/送信制限で 413 にならないよう、1 通の zip は 25 MB 以内に分ける
 SCREENSHOT_MAX_BYTES = 25 * 1000 * 1000
+_ZIP_EOCD_BYTES = 22
+# 65,535 件以上で ZIP64 EOCD (+76 バイト) が付与されるのを避けるための 1 バッチ上限
+_ZIP_MAX_ENTRIES_NO_ZIP64 = 65534
+UNSENT_PHOTOS_FILE = "unsent_photos.json"
+UNSENT_PHOTO_RETENTION_DAYS = 7
+PENDING_FINISHED_FILE = "pending_finished.json"
+PENDING_FINISHED_TTL_DAYS = 7
+PENDING_FINISHED_BACKOFF_INITIAL_SEC = 30.0
+PENDING_FINISHED_BACKOFF_MAX_SEC = 3600.0
+
+
+def _write_json_atomic(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _file_created_at_ns(st: os.stat_result) -> int:
+    return getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+
+
+def _load_unsent_photo_records(home: Path) -> list[dict]:
+    path = home / UNSENT_PHOTOS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("未送信写真の記録を読めません: %s", exc)
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict) and isinstance(item.get("path"), str)]
+
+
+def _save_unsent_photo_records(home: Path, records: list[dict]) -> None:
+    path = home / UNSENT_PHOTOS_FILE
+    if not records:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        _write_json_atomic(path, records)
+    except OSError as exc:
+        log.warning("未送信写真の記録を保存できません: %s", exc)
+
+
+def _unsent_entry_matches(entry: dict, path: Path, *, allow_cloud_sync: bool = False) -> bool:
+    """記録しておいた「その貸し出しで撮られた写真」と厳密に一致するか。迷う写真は False。"""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        if path.suffix.lower() not in SCREENSHOT_EXTENSIONS:
+            return False
+        if not allow_cloud_sync and cloud_sync_root_of(path):
+            return False
+        st = path.stat()
+        return (
+            st.st_size == int(entry["size"])
+            and st.st_mtime_ns == int(entry["mtime_ns"])
+            and _file_created_at_ns(st) == int(entry["ctime_ns"])
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def record_unsent_photos(
+    home: Path,
+    paths: Iterable[Path],
+    session_id: str,
+    now: float | None = None,
+    retention_days: int = UNSENT_PHOTO_RETENTION_DAYS,
+) -> int:
+    """送れずに残った「この貸し出しの写真」だけを指紋付きで記録する (7 日後に自動削除するため)。"""
+    ts = time.time() if now is None else now
+    expires_at = ts + retention_days * 86400
+    records = _load_unsent_photo_records(home)
+    existing_keys = {
+        (str(r.get("path", "")).lower(), r.get("size"), r.get("mtime_ns"), r.get("ctime_ns"))
+        for r in records
+    }
+    added = 0
+    for p in paths:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            if p.suffix.lower() not in SCREENSHOT_EXTENSIONS:
+                continue
+            resolved = str(p.resolve())
+            st = p.stat()
+        except OSError:
+            continue
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        ctime_ns = _file_created_at_ns(st)
+        key = (resolved.lower(), size, mtime_ns, ctime_ns)
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        records.append({
+            "path": resolved,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "ctime_ns": ctime_ns,
+            "session_id": session_id,
+            "recorded_at": ts,
+            "expires_at": expires_at,
+        })
+        added += 1
+    if added:
+        _save_unsent_photo_records(home, records)
+    return added
+
+
+def purge_expired_unsent_photos(home: Path, now: float | None = None, dry_run: bool = False) -> int:
+    """記録しておいた未送信写真のうち、7 日を過ぎたものだけを安全に削除する。
+
+    サイズ・更新時刻・作成時刻が記録と完全一致する通常画像だけを対象にし、
+    書き換え・差し替え・シンボリックリンク・クラウド同期フォルダ等、迷う写真は絶対に消さない。
+    """
+    path = home / UNSENT_PHOTOS_FILE
+    if not path.exists():
+        return 0
+    records = _load_unsent_photo_records(home)
+    if not records:
+        path.unlink(missing_ok=True)
+        return 0
+    ts = time.time() if now is None else now
+    kept: list[dict] = []
+    deleted = 0
+    changed = False
+    for entry in records:
+        p = Path(entry["path"])
+        try:
+            expires_at = float(entry["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            changed = True
+            continue
+        if not p.exists():
+            changed = True
+            continue
+        if ts >= expires_at:
+            if not _unsent_entry_matches(entry, p, allow_cloud_sync=False):
+                log.info("記録と一致しないか削除対象外のため残します (記録のみ解除): %s", p.name)
+                changed = True
+                continue
+            if dry_run:
+                log.info("[dry-run] 期限切れの未送信写真を削除対象: %s", p)
+                kept.append(entry)
+                continue
+            try:
+                p.chmod(stat.S_IWRITE | stat.S_IREAD)
+                p.unlink(missing_ok=True)
+                deleted += 1
+                changed = True
+            except OSError as exc:
+                log.warning("期限切れの未送信写真を削除できませんでした: %s: %s", p.name, exc)
+                kept.append(entry)
+        else:
+            if _unsent_entry_matches(entry, p, allow_cloud_sync=True):
+                kept.append(entry)
+            else:
+                changed = True
+    if changed:
+        _save_unsent_photo_records(home, kept)
+    if deleted:
+        log.info("保存期限を過ぎた未送信写真を %d 枚削除しました", deleted)
+    return deleted
+
+
+def unsent_photos_summary(home: Path, now: float | None = None) -> dict:
+    """PC に残っている未送信写真の枚数と自動削除予定日を返す (ファイル名・中身は返さない)。"""
+    records = _load_unsent_photo_records(home)
+    if not records:
+        return {"count": 0, "earliest_expires_at": None, "latest_expires_at": None}
+    valid_expires: list[float] = []
+    for entry in records:
+        p = Path(entry["path"])
+        if not _unsent_entry_matches(entry, p, allow_cloud_sync=True):
+            continue
+        try:
+            valid_expires.append(float(entry["expires_at"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not valid_expires:
+        return {"count": 0, "earliest_expires_at": None, "latest_expires_at": None}
+    return {
+        "count": len(valid_expires),
+        "earliest_expires_at": min(valid_expires),
+        "latest_expires_at": max(valid_expires),
+    }
+
+
+def _normalize_server_url(url: str) -> str:
+    """比較用にサーバー URL を正規化する (トークンや認証情報は含めない)。"""
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parts = urllib.parse.urlsplit(raw)
+    if not parts.scheme or not parts.netloc:
+        return ""
+    host = (parts.hostname or "").lower()
+    if not host:
+        return ""
+    try:
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return ""
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme.lower()}://{host}{port}{path}"
+
+
+def _pending_finished_backoff(retry_count: int) -> float:
+    exp = max(0, retry_count - 1)
+    return min(PENDING_FINISHED_BACKOFF_MAX_SEC, PENDING_FINISHED_BACKOFF_INITIAL_SEC * (2 ** exp))
+
+
+def load_pending_finished(home: Path) -> list[dict]:
+    path = home / PENDING_FINISHED_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("未達の終了報告を読めません: %s", exc)
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        item for item in data
+        if isinstance(item, dict) and isinstance(item.get("booking_id"), int) and isinstance(item.get("report"), dict)
+    ]
+
+
+def _save_pending_finished_entries(home: Path, entries: list[dict]) -> None:
+    path = home / PENDING_FINISHED_FILE
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        _write_json_atomic(path, entries)
+    except OSError as exc:
+        log.warning("未達の終了報告を保存できません: %s", exc)
+
+
+def save_pending_finished(
+    home: Path,
+    booking_id: int,
+    report: dict,
+    server_url: str = "",
+    now: float | None = None,
+) -> None:
+    normalized = _normalize_server_url(server_url)
+    if not normalized:
+        log.warning("サーバー URL が不明なため終了報告を保留しません: booking=%s", booking_id)
+        return
+    ts = time.time() if now is None else now
+    entries = [
+        e for e in load_pending_finished(home)
+        if not (e.get("booking_id") == booking_id and _normalize_server_url(e.get("server_url", "")) == normalized)
+    ]
+    entries.append({
+        "booking_id": int(booking_id),
+        "server_url": normalized,
+        "report": report,
+        "saved_at": ts,
+        "retry_count": 0,
+        "next_retry_at": ts,
+    })
+    _save_pending_finished_entries(home, entries)
+
+
+def remove_pending_finished(home: Path, booking_id: int, server_url: str = "") -> None:
+    path = home / PENDING_FINISHED_FILE
+    if not path.exists():
+        return
+    normalized = _normalize_server_url(server_url)
+    entries = [
+        e for e in load_pending_finished(home)
+        if not (
+            e.get("booking_id") == booking_id
+            and (not normalized or _normalize_server_url(e.get("server_url", "")) == normalized)
+        )
+    ]
+    _save_pending_finished_entries(home, entries)
+
+
+def send_or_queue_finished(client: "ServerClient", home: Path, booking_id: int, report: dict) -> bool:
+    """終了報告を送り、一時的な失敗なら再送キューに保存する (再起動や非常停止のあとも再送するため)。"""
+    server_url = _normalize_server_url(getattr(client, "base_url", ""))
+    if client.finished(booking_id, report):
+        remove_pending_finished(home, booking_id, server_url)
+        return True
+    perm_code = getattr(client, "last_finished_permanent_error", None)
+    if perm_code is not None:
+        remove_pending_finished(home, booking_id, server_url)
+        log.warning(
+            "終了報告が回復しないエラー (%s) のため再送キューに入れません: booking=%s",
+            perm_code, booking_id,
+        )
+        return False
+    save_pending_finished(home, booking_id, report, server_url=server_url)
+    log.warning("終了報告を保留しました (再接続時に再送します): booking=%s", booking_id)
+    return False
+
+
+def flush_pending_finished(client: "ServerClient", home: Path, now: float | None = None) -> int:
+    """保留中の /finished を、現在接続中のサーバーと一致するものだけ送り直す。送れた件数を返す。"""
+    entries = load_pending_finished(home)
+    if not entries:
+        return 0
+    current_url = _normalize_server_url(getattr(client, "base_url", ""))
+    ts = time.time() if now is None else now
+    ttl_sec = PENDING_FINISHED_TTL_DAYS * 86400
+    sent = 0
+    changed = False
+    remaining: list[dict] = []
+    transient_failed = False
+
+    for idx, entry in enumerate(entries):
+        booking_id = int(entry["booking_id"])
+        entry_url = _normalize_server_url(entry.get("server_url", ""))
+        # URL のない古い記録は別サーバーへ誤送信する恐れがあるため送らず破棄する
+        if not entry_url:
+            log.warning("サーバー URL のない古い終了報告記録は誤送信防止のため破棄します: booking=%s", booking_id)
+            changed = True
+            continue
+        try:
+            saved_at = float(entry.get("saved_at", 0.0))
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        if saved_at <= 0.0 or ts - saved_at >= ttl_sec:
+            log.warning(
+                "保留していた終了報告が期限 (%d 日) を過ぎたため破棄します: booking=%s",
+                PENDING_FINISHED_TTL_DAYS, booking_id,
+            )
+            changed = True
+            continue
+        if not current_url or entry_url != current_url:
+            remaining.append(entry)
+            continue
+        try:
+            next_retry_at = float(entry.get("next_retry_at", 0.0))
+        except (TypeError, ValueError):
+            next_retry_at = 0.0
+        if transient_failed or ts < next_retry_at:
+            remaining.append(entry)
+            continue
+
+        report = entry["report"]
+        try:
+            ok = (
+                client.finished(booking_id, report, attempts=1)
+                if isinstance(client, ServerClient)
+                else client.finished(booking_id, report)
+            )
+        except AuthError:
+            # 変更済み分だけ先に反映してから認証エラーを伝える
+            remaining.append(entry)
+            remaining.extend(entries[idx + 1:])
+            if changed:
+                _save_pending_finished_entries(home, remaining)
+            raise
+        if ok:
+            sent += 1
+            changed = True
+            log.info("保留していた終了報告を送信しました: booking=%s", booking_id)
+            continue
+        perm_code = getattr(client, "last_finished_permanent_error", None)
+        if perm_code is not None:
+            changed = True
+            log.warning(
+                "保留していた終了報告が回復しないエラー (%s) のため再送をやめます: booking=%s",
+                perm_code, booking_id,
+            )
+            continue
+        # 通信エラー・5xx は間隔を延ばしながら再送を続け、この回の連続タイムアウトは防ぐ
+        retry_count = int(entry.get("retry_count", 0)) + 1
+        delay = _pending_finished_backoff(retry_count)
+        updated = {**entry, "retry_count": retry_count, "next_retry_at": ts + delay}
+        remaining.append(updated)
+        changed = True
+        transient_failed = True
+
+    if changed:
+        _save_pending_finished_entries(home, remaining)
+    return sent
 
 
 def screenshot_dir(cfg: AgentConfig) -> Path | None:
@@ -3953,33 +4359,255 @@ def session_photos(directory: Path, since: float, until: float | None = None) ->
     return [f for _, f in sorted(found)]
 
 
-def collect_screenshots(directory: Path, since: float, until: float | None = None,
-                        max_bytes: int = SCREENSHOT_MAX_BYTES) -> tuple[bytes | None, int, list[str]]:
-    """今回の写真を zip にまとめる。(zip, 枚数, 警告) を返す。"""
-    warnings: list[str] = []
-    files = session_photos(directory, since, until)
-    if not files:
-        return None, 0, warnings
-    buf = io.BytesIO()
-    total = 0
-    count = 0
-    # PNG・JPEG はすでに圧縮されているので、zip では圧縮しない (速い)
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-        for f in files:
-            size = f.stat().st_size
-            if total + size > max_bytes:
-                log.warning("容量の上限を超えるため送信しません: %s (%d KB)", f.name, size // 1024)
+def _zip_entry_overhead(arcname: str) -> int:
+    """ZIP_STORED の 1 エントリあたりのヘッダ容量 (ローカルヘッダ 30+L + 中央ディレクトリ 46+L)。"""
+    return 76 + 2 * len(arcname.encode("utf-8"))
+
+
+def _zip_date_time(mtime: float) -> tuple[int, int, int, int, int, int]:
+    t = dt.datetime.fromtimestamp(mtime)
+    if t.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+
+def _unique_compressed_arcname(arcname: str, ext: str, used_arcnames_lower: set[str]) -> str:
+    stem = arcname.rsplit(".", 1)[0]
+    candidate = f"{stem}{ext}"
+    if candidate.lower() not in used_arcnames_lower:
+        return candidate
+    candidate = f"{stem}_compressed{ext}"
+    if candidate.lower() not in used_arcnames_lower:
+        return candidate
+    idx = 2
+    while True:
+        candidate = f"{stem}_compressed_{idx}{ext}"
+        if candidate.lower() not in used_arcnames_lower:
+            return candidate
+        idx += 1
+
+
+def _image_has_transparency(img) -> bool:
+    if img.mode in ("RGBA", "LA"):
+        return img.getchannel("A").getextrema()[0] < 255
+    if img.mode == "P" and "transparency" in img.info:
+        return img.convert("RGBA").getchannel("A").getextrema()[0] < 255
+    return False
+
+
+def _shrink_oversized_photo(
+    path: Path,
+    arcname: str,
+    max_bytes: int,
+    used_arcnames_lower: set[str],
+) -> tuple[str, bytes, bool] | None:
+    """1 枚だけで max_bytes を超える写真を、画質を優先しつつ 1 通に収まるサイズへ再圧縮する。
+
+    透過がなければ JPEG、透過があれば WebP に変換する。まず元の解像度のまま品質を段階的に下げ、
+    それでも収まらない場合のみ解像度を段階的に縮小する。
+    戻り値は (新しい arcname, 圧縮済みバイト列, 解像度を縮小したか) または None。
+    """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            try:
+                if _image_has_transparency(img):
+                    fmt, ext, target_mode = "WEBP", ".webp", "RGBA"
+                else:
+                    fmt, ext, target_mode = "JPEG", ".jpg", "RGB"
+                new_arcname = _unique_compressed_arcname(arcname, ext, used_arcnames_lower)
+                max_payload = max_bytes - _ZIP_EOCD_BYTES - _zip_entry_overhead(new_arcname)
+                if max_payload <= 0:
+                    return None
+                work = img.convert(target_mode)
+            finally:
+                if img is not raw_img:
+                    img.close()
+    except Exception as exc:  # noqa: BLE001 - 壊れた画像や DecompressionBombError など
+        log.warning("上限超過の写真を開けませんでした: %s: %s", path.name, exc)
+        return None
+
+    def encode(image, quality: int) -> bytes:
+        buf = io.BytesIO()
+        if fmt == "JPEG":
+            image.save(buf, format="JPEG", quality=quality, optimize=True)
+        else:
+            image.save(buf, format="WEBP", quality=quality)
+        return buf.getvalue()
+
+    try:
+        for quality in (92, 85, 75, 65):
+            encoded = encode(work, quality)
+            if len(encoded) <= max_payload:
+                used_arcnames_lower.add(new_arcname.lower())
+                return new_arcname, encoded, False
+        width, height = work.size
+        for scale in (0.75, 0.5, 0.35, 0.25, 0.15):
+            new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
+            if (new_w, new_h) == (width, height) or max(new_w, new_h) < 32:
                 continue
-            zf.write(f, arcname=f.relative_to(directory).as_posix())
-            total += size
-            count += 1
-    if count < len(files):
-        warnings.append(f"容量の上限を超えたため {len(files) - count} 枚は送信しませんでした")
-    return (buf.getvalue() if count else None), count, warnings
+            resized = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            try:
+                for quality in (80, 65):
+                    encoded = encode(resized, quality)
+                    if len(encoded) <= max_payload:
+                        used_arcnames_lower.add(new_arcname.lower())
+                        return new_arcname, encoded, True
+            finally:
+                resized.close()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("上限超過の写真の再圧縮に失敗しました: %s: %s", path.name, exc)
+        return None
+    finally:
+        work.close()
+    return None
 
 
-def deliver_screenshots(agent: "HostAgent", client: "ServerClient", booking_id: int) -> None:
-    """VRChat を閉じた後・削除する前に、写真をサーバーへ送る。送れなくても削除は続ける。"""
+@dataclass
+class _ScreenshotBatch:
+    data: bytes
+    paths: list[Path]
+    recompressed_notes: list[str]
+
+
+def _iter_screenshot_batches_from_files(
+    directory: Path,
+    files: list[Path],
+    max_bytes: int,
+    skipped_out: list[Path],
+):
+    """写真を 1 通 max_bytes 以内の zip に 1 バッチずつ逐次生成する。
+
+    各ファイルを読み込んだ実サイズで判定するため TOCTOU で上限を超えることがなく、
+    上限超過写真の再圧縮もバッチ単位で逐次行うためメモリ消費を抑える。
+    """
+    if not files:
+        return
+    used_arcnames_lower = {f.relative_to(directory).as_posix().lower() for f in files}
+    buf = io.BytesIO()
+    zf: zipfile.ZipFile | None = zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED)
+    batch_paths: list[Path] = []
+    batch_notes: list[str] = []
+    current_zip_size = _ZIP_EOCD_BYTES
+
+    def flush() -> _ScreenshotBatch:
+        nonlocal buf, zf, batch_paths, batch_notes, current_zip_size
+        assert zf is not None
+        zf.close()
+        zf = None
+        zip_bytes = buf.getvalue()
+        batch = _ScreenshotBatch(zip_bytes, batch_paths, batch_notes)
+        buf = io.BytesIO()
+        zf = zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED)
+        batch_paths = []
+        batch_notes = []
+        current_zip_size = _ZIP_EOCD_BYTES
+        return batch
+
+    try:
+        for f in files:
+            arcname = f.relative_to(directory).as_posix()
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            size, mtime = st.st_size, st.st_mtime
+            item_arcname = arcname
+            payload: bytes | None = None
+            note: str | None = None
+
+            if _ZIP_EOCD_BYTES + _zip_entry_overhead(arcname) + size <= max_bytes:
+                try:
+                    raw = f.read_bytes()
+                except OSError as exc:
+                    log.warning("スクリーンショットを読み込めませんでした: %s: %s", f, exc)
+                    continue
+                actual_size = len(raw)
+                if _ZIP_EOCD_BYTES + _zip_entry_overhead(arcname) + actual_size <= max_bytes:
+                    payload = raw
+                else:
+                    size = actual_size
+
+            if payload is None:
+                shrunk = _shrink_oversized_photo(f, arcname, max_bytes, used_arcnames_lower)
+                if shrunk is None:
+                    skipped_out.append(f)
+                    log.warning(
+                        "1 枚で上限を超え、圧縮しても収まらないため送信しません (PC に残します): %s (%d KB)",
+                        f.name, size // 1024,
+                    )
+                    continue
+                item_arcname, payload, downscaled = shrunk
+                action_label = "解像度を縮小して再圧縮" if downscaled else "画質を調整して再圧縮"
+                log.warning(
+                    "1 枚で上限を超えたため%sします: %s -> %s (%d KB -> %d KB)",
+                    action_label, f.name, Path(item_arcname).name, size // 1024, len(payload) // 1024,
+                )
+                note = (
+                    f"{f.name} は 1 枚で上限を超えたため{action_label}して送信しました "
+                    f"({size // 1024} KB -> {len(payload) // 1024} KB)"
+                )
+
+            entry_bytes = _zip_entry_overhead(item_arcname) + len(payload)
+            if batch_paths and (
+                current_zip_size + entry_bytes > max_bytes
+                or len(batch_paths) >= _ZIP_MAX_ENTRIES_NO_ZIP64
+            ):
+                yield flush()
+
+            zi = zipfile.ZipInfo(item_arcname, date_time=_zip_date_time(mtime))
+            zi.compress_type = zipfile.ZIP_STORED
+            assert zf is not None
+            zf.writestr(zi, payload)
+            batch_paths.append(f)
+            if note:
+                batch_notes.append(note)
+            current_zip_size += entry_bytes
+
+        if batch_paths:
+            yield flush()
+    finally:
+        if zf is not None:
+            zf.close()
+
+
+def collect_screenshot_batches(
+    directory: Path,
+    since: float,
+    until: float | None = None,
+    max_bytes: int = SCREENSHOT_MAX_BYTES,
+) -> tuple[list[tuple[bytes, int]], list[str]]:
+    """今回の写真を 1 通 max_bytes 以内の zip のかたまりに分けて返す。([(zip, 枚数), ...], 警告)。"""
+    files = session_photos(directory, since, until)
+    skipped: list[Path] = []
+    batches: list[tuple[bytes, int]] = []
+    warnings: list[str] = []
+    for batch in _iter_screenshot_batches_from_files(directory, files, max_bytes, skipped):
+        batches.append((batch.data, len(batch.paths)))
+        warnings.extend(batch.recompressed_notes)
+    if skipped:
+        warnings.append(
+            f"1 枚で容量の上限を超え、圧縮しても収まらなかったため {len(skipped)} 枚は送信しませんでした (PC に残しています)"
+        )
+    return batches, warnings
+
+
+def deliver_screenshots(
+    agent: "HostAgent",
+    client: "ServerClient",
+    booking_id: int,
+    max_bytes: int = SCREENSHOT_MAX_BYTES,
+) -> None:
+    """VRChat を閉じた後・削除する前に、写真を上限内のかたまりに分けてサーバーへ送る。
+
+    送信に成功した写真だけを agent.delivered_photos に記録し、
+    送信失敗・413 打ち切り・圧縮不能スキップの写真は端末から削除しない。
+    """
     if agent.cfg.keep_screenshots:
         return
     directory = screenshot_dir(agent.cfg)
@@ -3989,21 +4617,125 @@ def deliver_screenshots(agent: "HostAgent", client: "ServerClient", booking_id: 
     if window is None:
         log.info("利用が始まった記録がないため、写真は送りません")
         return
-    data, count, warnings = collect_screenshots(directory, *window)
-    agent.warnings += warnings
-    if not data:
+    agent.delivered_photos = set()
+    files = session_photos(directory, *window)
+    if not files:
         log.info("送信するスクリーンショットはありません")
         return
+    skipped: list[Path] = []
     if agent.cfg.dry_run:
-        log.info("[dry-run] スクリーンショット %d 枚を送信 (%d KB)", count, len(data) // 1024)
+        batch_count = 0
+        photo_count = 0
+        for batch in _iter_screenshot_batches_from_files(directory, files, max_bytes, skipped):
+            batch_count += 1
+            photo_count += len(batch.paths)
+        if photo_count:
+            log.info("[dry-run] スクリーンショット %d 枚を送信 (%d 回)", photo_count, batch_count)
+        else:
+            log.info("[dry-run] 送信するスクリーンショットはありません")
+        if skipped:
+            agent.warnings.append(
+                f"1 枚で容量の上限を超え、圧縮しても収まらなかったため {len(skipped)} 枚は送信対象から外しました"
+            )
         return
-    log.info("スクリーンショット %d 枚を借り手に送信します (%d KB)", count, len(data) // 1024)
-    if client.upload_screenshots(booking_id, data, count):
-        log.info("スクリーンショットを送信しました")
-    else:
-        msg = f"スクリーンショット {count} 枚を送信できませんでした (PC からは削除します)"
+
+    sent_count = 0
+    failed_count = 0
+    attempted_any = False
+    hit_server_limit = False
+    server_append_supported: bool | None = None
+    unsupported_append = False
+    pending_recompress_notes: list[str] = []
+    for index, batch in enumerate(
+        _iter_screenshot_batches_from_files(directory, files, max_bytes, skipped),
+        start=1,
+    ):
+        count = len(batch.paths)
+        if not batch.data or not count:
+            continue
+        append = attempted_any
+        # 2 回目を送る前に、1 回目の応答でサーバーが追記 (append) に対応しているか確かめる。
+        # 古いサーバーは append=1 を無視して 1 回目を上書きするため、未対応なら 2 回目を送らず全写真を残す。
+        if append and server_append_supported is False:
+            unsupported_append = True
+            agent.delivered_photos.clear()
+            pending_recompress_notes.clear()
+            sent_count = 0
+            failed_count = max(0, len(files) - len(skipped))
+            break
+        attempted_any = True
+        log.info(
+            "スクリーンショット %d 回目 (%d 枚, %d KB) を借り手に送信します",
+            index, count, len(batch.data) // 1024,
+        )
+        if client.upload_screenshots(booking_id, batch.data, count, append=append):
+            batch_append_ok = bool(getattr(client, "last_upload_append_supported", False))
+            if not append:
+                server_append_supported = batch_append_ok
+            elif not batch_append_ok:
+                unsupported_append = True
+                agent.delivered_photos.clear()
+                pending_recompress_notes.clear()
+                sent_count = 0
+                failed_count = max(0, len(files) - len(skipped))
+                break
+            sent_count += count
+            agent.delivered_photos.update(p.resolve() for p in batch.paths)
+            pending_recompress_notes.extend(batch.recompressed_notes)
+        else:
+            if getattr(client, "last_upload_append_rejected", False):
+                unsupported_append = True
+                agent.delivered_photos.clear()
+                pending_recompress_notes.clear()
+                sent_count = 0
+                failed_count = max(0, len(files) - len(skipped))
+                break
+            failed_count += count
+            if getattr(client, "last_upload_too_large", False):
+                hit_server_limit = True
+                remaining_unprocessed = max(0, len(files) - sent_count - failed_count - len(skipped))
+                failed_count += remaining_unprocessed
+                break
+
+    if not unsupported_append:
+        agent.warnings.extend(pending_recompress_notes)
+    if skipped:
+        agent.warnings.append(
+            f"1 枚で容量の上限を超え、圧縮しても収まらなかったため {len(skipped)} 枚は送信しませんでした (PC に残しています)"
+        )
+    if unsupported_append:
+        msg = (
+            f"サーバーが写真の分割送信に対応していないため、上書きを防ぐ目的で送信を止め、"
+            f"スクリーンショット {failed_count} 枚をすべて PC に残しています"
+        )
         log.error(msg)
         agent.warnings.append(msg)
+    elif failed_count == 0 and sent_count > 0:
+        log.info("スクリーンショット %d 枚を送信しました", sent_count)
+    elif failed_count > 0:
+        deliverable_total = sent_count + failed_count
+        if hit_server_limit:
+            if sent_count > 0:
+                msg = (
+                    f"サーバーの容量上限に達したため、スクリーンショット {deliverable_total} 枚のうち"
+                    f"残り {failed_count} 枚を送信できませんでした ({sent_count} 枚は送信済み・未送信分は PC に残しています)"
+                )
+            else:
+                msg = (
+                    f"サーバーの容量上限を超えたため、スクリーンショット {failed_count} 枚を送信できませんでした "
+                    "(PC に残しています)"
+                )
+        elif sent_count > 0:
+            msg = (
+                f"スクリーンショット {deliverable_total} 枚のうち {failed_count} 枚を送信できませんでした "
+                f"({sent_count} 枚は送信済み・未送信分は PC に残しています)"
+            )
+        else:
+            msg = f"スクリーンショット {failed_count} 枚を送信できませんでした (PC に残しています)"
+        log.error(msg)
+        agent.warnings.append(msg)
+    elif not skipped:
+        log.info("送信するスクリーンショットはありません")
 
 
 # ---------------------------------------------------------------------------
@@ -4239,11 +4971,15 @@ class ServerClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.last_upload_too_large = False
+        self.last_upload_append_supported = False
+        self.last_upload_append_rejected = False
+        self.last_finished_permanent_error: int | None = None
 
     def _request(
         self, method: str, path: str, body: dict | None = None,
         raw: bytes | None = None, content_type: str = "application/json", timeout: float | None = None,
-        error_body: bool = False,
+        error_body: bool = False, return_413: bool = False, return_4xx: bool = False,
     ) -> dict | None:
         data = raw if raw is not None else (
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -4273,8 +5009,10 @@ class ServerClient:
                     detail = {}
                 if isinstance(detail, dict):
                     return {"error": str(detail.get("error") or detail.get("detail") or f"エラー {exc.code}")}
-            if exc.code == 413:
+            if exc.code == 413 and return_413:
                 return {"too_large": True}
+            if return_4xx and 400 <= exc.code < 500 and exc.code not in (408, 429):
+                return {"permanent_error": exc.code}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("サーバーに接続できません: %s", exc)
         return None
@@ -4325,8 +5063,16 @@ class ServerClient:
         """予約の状態と、借り手が「VRChat を起動」を押した時刻 (launch_request)。"""
         return self._request("GET", f"/api/agent/bookings/{booking_id}")
 
-    def started(self, booking_id: int) -> None:
-        self._request("POST", f"/api/agent/bookings/{booking_id}/started", {})
+    def started(self, booking_id: int) -> bool:
+        delay = 1.0
+        for attempt in range(3):
+            if self._request("POST", f"/api/agent/bookings/{booking_id}/started", {}) is not None:
+                return True
+            if attempt < 2:
+                time.sleep(delay)
+                delay *= 2
+        log.warning("開始報告を送れませんでした: booking=%s", booking_id)
+        return False
 
     def report_problem(self, booking_id: int, message: str) -> None:
         """起動の問題を予約サイトに知らせる (空文字は「直った」)。予約ページと管理画面に出る。"""
@@ -4341,29 +5087,54 @@ class ServerClient:
             error_body=True,
         )
 
-    def upload_screenshots(self, booking_id: int, data: bytes, count: int) -> bool:
+    def upload_screenshots(self, booking_id: int, data: bytes, count: int, append: bool = False) -> bool:
+        self.last_upload_too_large = False
+        self.last_upload_append_supported = False
+        self.last_upload_append_rejected = False
+        query = f"count={count}&append=1" if append else f"count={count}"
         delay = 2.0
         for attempt in range(3):
             resp = self._request(
-                "POST", f"/api/agent/bookings/{booking_id}/screenshots?count={count}",
+                "POST", f"/api/agent/bookings/{booking_id}/screenshots?{query}",
                 raw=data, content_type="application/zip", timeout=300,
+                return_413=True,
             )
             if resp is not None:
                 # 大きすぎる (413) ときは、送り直しても同じなのでやめる
-                return not resp.get("too_large")
+                if resp.get("too_large"):
+                    self.last_upload_too_large = True
+                    return False
+                self.last_upload_append_supported = bool(resp.get("append_supported"))
+                if append and not self.last_upload_append_supported:
+                    self.last_upload_append_rejected = True
+                    log.error("サーバーが写真の分割追記 (append) に対応していません: booking=%s", booking_id)
+                    return False
+                return True
             if attempt < 2:
                 time.sleep(delay)
                 delay *= 2
         return False
 
-    def finished(self, booking_id: int, report: dict) -> bool:
+    def finished(self, booking_id: int, report: dict, attempts: int = 4) -> bool:
+        self.last_finished_permanent_error = None
         delay = 2.0
-        for _ in range(4):
-            if self._request("POST", f"/api/agent/bookings/{booking_id}/finished", report) is not None:
+        for attempt in range(max(1, attempts)):
+            resp = self._request(
+                "POST",
+                f"/api/agent/bookings/{booking_id}/finished",
+                report,
+                return_4xx=True,
+            )
+            if resp is not None:
+                if resp.get("permanent_error"):
+                    code = int(resp["permanent_error"])
+                    self.last_finished_permanent_error = code
+                    log.warning("終了報告は再送しても回復しないエラー (%s) のため打ち切ります: booking=%s", code, booking_id)
+                    return False
                 return True
-            time.sleep(delay)
-            delay *= 2
-        # 届かなくても、サーバーは次回のポーリングで cleanup を指示してくるので再送される
+            if attempt < attempts - 1:
+                time.sleep(delay)
+                delay *= 2
         log.error("終了報告を送れませんでした: booking=%s", booking_id)
         return False
 
@@ -4407,7 +5178,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
             agent.cleanup_session()
         finally:
             STATUS.state, STATUS.booking_id = "idle", None  # 報告の前に幕を消す
-        client.finished(booking_id, agent.build_report())
+        send_or_queue_finished(client, home, booking_id, agent.build_report())
         return False
 
     if action != "start":
@@ -4436,7 +5207,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         agent.end_reason = "vpn_down"
         agent.errors.append("VPN が無効なため開始できませんでした")
         agent.cleanup_session()
-        client.finished(booking_id, agent.build_report())
+        send_or_queue_finished(client, home, booking_id, agent.build_report())
         return False
 
     STATUS.set_emergency(False)
@@ -4456,7 +5227,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         # 片づけが終わったらすぐ幕を消す (予約サイトへの報告は通信が悪いと時間がかかるので、その前に)
         STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
         STATUS.session_warning = ""
-    client.finished(booking_id, agent.build_report())
+    send_or_queue_finished(client, home, booking_id, agent.build_report())
     if agent.emergency:
         # 非常停止のあとは、同じ予約をすぐ始め直さないよう、受付をやめる (貸し手アプリで始め直す)
         log.warning("非常停止したので、予約の受付をやめます")
@@ -4618,6 +5389,7 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
     # 前回が途中で止まっていても、タスクマネージャー・explorer.exe 等を止めたままにしない
     for problem in recover_lockdown(home, dry_run=cfg.dry_run):
         log.warning("起動時の回復で問題: %s", problem)
+    purge_expired_unsent_photos(home, dry_run=cfg.dry_run)
     install_console_handler()
     specs_sent = False
     if cfg.ai_share:
@@ -4625,6 +5397,7 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
                          name="ai-worker", daemon=True).start()
     try:
         while not stop.is_set():
+            purge_expired_unsent_photos(home, dry_run=cfg.dry_run)
             job = client.poll()
             STATUS.last_poll_at = dt.datetime.now()
             STATUS.state = "unreachable" if job is None else "idle"
@@ -4645,6 +5418,9 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
                     log.info("Ctrl+C または非常停止により、サーバーモードを終了します")
                     return 0
                 continue  # 終わったらすぐ次を確認する
+            # 次の貸し出し確認 (poll) を遅らせないよう、待機中にのみ保留中の終了報告を送り直す
+            if job is not None:
+                flush_pending_finished(client, home)
             stop.wait(poll_interval)
     except AuthError as exc:
         log.error("%s", exc)

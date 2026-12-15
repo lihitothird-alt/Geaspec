@@ -2073,41 +2073,100 @@ def create_app(
                 f"{settings.base_url}/lenders/{lender.id}",
             )
 
+    @contextlib.asynccontextmanager
+    async def booking_screenshot_guard(booking_id: int):
+        """同一予約へのスクリーンショット更新・完了処理をプロセス内外で直列化する。"""
+        file_lock = services.ScreenshotFileLock(media_root, booking_id)
+        try:
+            await asyncio.to_thread(file_lock.acquire)
+        except BaseException:
+            file_lock.release()
+            raise
+        try:
+            yield
+        finally:
+            # await を使うとタスクキャンセル時に解放が飛びうるため同期解放する
+            file_lock.release()
+
     @app.post("/api/agent/bookings/{booking_id}/screenshots")
     async def agent_screenshots(
-        booking_id: int, request: Request, ctx: tuple[Host, Session] = Depends(agent_host)
+        booking_id: int,
+        request: Request,
+        append: bool = False,
+        ctx: tuple[Host, Session] = Depends(agent_host),
     ):
-        """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。"""
+        """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。
+
+        append=1 のときは既存の zip に追加する (上限を超える分を分割して送るため)。
+        利用開始済み (または開始時刻後の CONFIRMED) かつ /finished 前・自動公開前の予約だけ受け付ける。
+        """
         booking = agent_booking(booking_id, ctx)
+        if not services.booking_accepts_screenshots(booking, clock.utcnow()):
+            raise HTTPException(409, "booking is not accepting screenshots")
         db = ctx[1]
         limit = settings.screenshot_max_mb * 1024 * 1024
-        name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
-        path = media_root / name
+        incoming_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
+        incoming_path = media_root / incoming_name
+        merged_path: Path | None = None
+        committed = False
         size = 0
         try:
-            with path.open("wb") as f:
+            with incoming_path.open("wb") as f:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(413, "too large")
                     f.write(chunk)
-            if not zipfile.is_zipfile(path):
-                raise HTTPException(400, "not a zip file")
-            with zipfile.ZipFile(path) as zf:
-                names = [n for n in zf.namelist() if not n.endswith("/")]
-            allowed = (".png", ".jpg", ".jpeg", ".webp")
-            if not names or any(not n.lower().endswith(allowed) for n in names):
-                raise HTTPException(400, "zip must contain only images")
+            entries = await asyncio.to_thread(services.validate_screenshot_zip, incoming_path)
+            async with booking_screenshot_guard(booking_id):
+                # 他ワーカーのコミットを確実に読むためトランザクションを切り直してから再取得する
+                db.rollback()
+                booking = db.get(Booking, booking_id)
+                now = clock.utcnow()
+                if not services.booking_accepts_screenshots(booking, now):
+                    raise HTTPException(409, "booking is not accepting screenshots")
+                old_file = booking.screenshots_file
+                old_path = (media_root / old_file) if old_file else None
+                if append and old_path and old_path.is_file():
+                    merged_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
+                    merged_path = media_root / merged_name
+                    _, final_count, created_new = await asyncio.to_thread(
+                        services.merge_screenshot_zips,
+                        old_path,
+                        incoming_path,
+                        merged_path,
+                        limit,
+                        entries,
+                    )
+                    final_name = merged_name if created_new else old_file
+                    incoming_path.unlink(missing_ok=True)
+                else:
+                    final_name = incoming_name
+                    final_count = len({info.filename for info in entries})
+                booking.screenshots_file = final_name
+                booking.screenshots_count = final_count
+                booking.screenshots_updated_at = now
+                booking.screenshots_expires_at = now + dt.timedelta(days=settings.screenshot_days)
+                db.commit()
+                committed = True
+                if old_file and old_file != final_name:
+                    try:
+                        (media_root / old_file).unlink(missing_ok=True)
+                    except OSError:
+                        log.warning("古いスクリーンショット zip を削除できませんでした: %s", old_file)
+                return {"ok": True, "count": final_count, "append_supported": True}
+        except services.ScreenshotUploadError as exc:
+            if not committed:
+                incoming_path.unlink(missing_ok=True)
+                if merged_path is not None:
+                    merged_path.unlink(missing_ok=True)
+            raise HTTPException(exc.status_code, exc.detail) from exc
         except BaseException:
-            path.unlink(missing_ok=True)
+            if not committed:
+                incoming_path.unlink(missing_ok=True)
+                if merged_path is not None:
+                    merged_path.unlink(missing_ok=True)
             raise
-        if booking.screenshots_file:
-            (media_root / booking.screenshots_file).unlink(missing_ok=True)
-        booking.screenshots_file = name
-        booking.screenshots_count = len(names)
-        booking.screenshots_expires_at = clock.utcnow() + dt.timedelta(days=settings.screenshot_days)
-        db.commit()
-        return {"ok": True, "count": len(names)}
 
     @app.get("/api/agent/bookings/{booking_id}")
     def agent_booking_status(booking_id: int, ctx: tuple[Host, Session] = Depends(agent_host)):
@@ -2189,8 +2248,17 @@ def create_app(
                 raise ValueError
         except ValueError:
             raise HTTPException(400, "report must be a JSON object")
-        was = booking.status
-        services.mark_finished(ctx[1], booking, report, request.app.state.vpn, clock.utcnow())
+        db = ctx[1]
+        try:
+            async with booking_screenshot_guard(booking_id):
+                db.rollback()
+                booking = db.get(Booking, booking_id)
+                if not booking:
+                    raise HTTPException(404)
+                was = booking.status
+                services.mark_finished(db, booking, report, request.app.state.vpn, clock.utcnow())
+        except services.ScreenshotUploadError as exc:
+            raise HTTPException(exc.status_code, exc.detail) from exc
         if was == BookingStatus.ACTIVE and booking.status == BookingStatus.COMPLETED:
             send_mail(
                 booking.user.email,

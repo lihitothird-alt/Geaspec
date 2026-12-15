@@ -632,13 +632,20 @@ class FakeClient:
         return True
 
     upload_ok = True
+    last_upload_too_large = False
+    last_upload_append_supported = True
+    last_upload_append_rejected = False
 
     def send_specs(self, specs):
         self.specs = specs
 
-    def upload_screenshots(self, booking_id, data, count):
+    def upload_screenshots(self, booking_id, data, count, append=False):
         self.uploads = getattr(self, "uploads", [])
+        self.upload_appends = getattr(self, "upload_appends", [])
         self.uploads.append((booking_id, data, count))
+        self.upload_appends.append(append)
+        if callable(self.upload_ok):
+            return self.upload_ok(booking_id, data, count, append)
         return self.upload_ok
 
     def report_problem(self, booking_id, message):
@@ -955,6 +962,7 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         (self.shots / "notes.txt").write_text("not an image")
         patches = [
             mock.patch.object(host_agent, "kill_processes", return_value=[]),
+            mock.patch.object(host_agent, "close_processes", return_value=([], False)),
             mock.patch.object(host_agent, "delete_registry_tree", return_value=[]),
             mock.patch.object(host_agent.time, "sleep"),
         ]
@@ -1024,34 +1032,285 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
 
     def test_photos_after_session_end_are_not_collected(self):
-        self.assertEqual(host_agent.collect_screenshots(self.shots, time.time() - 600, time.time() - 300)[1], 0)
+        batches, _ = host_agent.collect_screenshot_batches(self.shots, time.time() - 600, time.time() - 300)
+        self.assertEqual(batches, [])
 
-    def test_oversized_set_skips_files_that_do_not_fit(self):
-        (self.shots / "2026-10" / "VRChat_big.png").write_bytes(b"x" * 100)
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=20)
-        self.assertEqual((count, len(warnings)), (2, 1))
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            self.assertNotIn("2026-10/VRChat_big.png", zf.namelist())
-        self.assertEqual(host_agent.collect_screenshots(self.shots, 0, max_bytes=1)[:2], (None, 0))
+    def test_splits_into_multiple_batches_within_zip_limit(self):
+        # 各ファイル約 200 バイト + zip ヘッダ約 120 バイト = 約 320 バイト/枚
+        for i in range(1, 5):
+            (self.shots / "2026-10" / f"VRChat_part_{i}.png").write_bytes(bytes([i]) * 200)
+        max_bytes = 500
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertGreaterEqual(len(batches), 3)
+        self.assertEqual(warnings, [])
+        all_files = {}
+        for data, count in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                self.assertEqual(len(zf.namelist()), count)
+                for name in zf.namelist():
+                    all_files[name] = zf.read(name)
+        expected = {
+            "2026-10/VRChat_1.png": b"png1",
+            "2026-10/VRChat_2.jpg": b"jpg2",
+            "2026-10/VRChat_part_1.png": bytes([1]) * 200,
+            "2026-10/VRChat_part_2.png": bytes([2]) * 200,
+            "2026-10/VRChat_part_3.png": bytes([3]) * 200,
+            "2026-10/VRChat_part_4.png": bytes([4]) * 200,
+        }
+        self.assertEqual(all_files, expected)
 
-    def test_413_is_not_retried(self):
+    def test_deliver_uploads_split_batches_with_append_flag(self):
+        for i in range(1, 4):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        self.assertGreaterEqual(len(client.uploads), 3)
+        self.assertEqual(client.upload_appends[0], False)
+        self.assertTrue(all(client.upload_appends[1:]))
+        sent_names = set()
+        for booking_id, data, count in client.uploads:
+            self.assertEqual(booking_id, 7)
+            self.assertLessEqual(len(data), 550)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                self.assertEqual(len(zf.namelist()), count)
+                sent_names.update(zf.namelist())
+        self.assertEqual(
+            sent_names,
+            {
+                "2026-10/VRChat_1.png",
+                "2026-10/VRChat_2.jpg",
+                "2026-10/VRChat_p1.png",
+                "2026-10/VRChat_p2.png",
+                "2026-10/VRChat_p3.png",
+            },
+        )
+        # 送信後は今回の写真をすべて PC から消す
+        for name in ("VRChat_1.png", "VRChat_2.jpg", "VRChat_p1.png", "VRChat_p2.png", "VRChat_p3.png"):
+            self.assertFalse((self.shots / "2026-10" / name).exists())
+
+    def test_single_oversized_real_png_is_recompressed_and_avoids_case_insensitive_collision(self):
+        from PIL import Image
+
+        # 圧縮されていないランダム風 PNG (> 40 KB) と、大文字拡張子違いの同名 .JPG を同時に置く
+        big_png = self.shots / "2026-10" / "VRChat_big.PNG"
+        same_jpg = self.shots / "2026-10" / "VRChat_big.JPG"
+        same_jpg.write_bytes(b"existing-jpg")
+        rng_pixels = bytes((i * 73 + (i // 3) * 19) % 256 for i in range(256 * 256 * 3))
+        Image.frombytes("RGB", (256, 256), rng_pixels).save(big_png, format="PNG", compress_level=0)
+        self.assertGreater(big_png.stat().st_size, 150_000)
+
+        max_bytes = 40_000
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertTrue(batches)
+        self.assertTrue(any("画質を調整して再圧縮" in w for w in warnings))
+        all_names = []
+        for data, _ in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                all_names.extend(zf.namelist())
+        # 既存の VRChat_big.JPG と大文字小文字無視でも衝突せず _compressed.jpg として両方届く
+        self.assertIn("2026-10/VRChat_big.JPG", all_names)
+        self.assertIn("2026-10/VRChat_big_compressed.jpg", all_names)
+        self.assertIn("2026-10/VRChat_1.png", all_names)
+
+        # 送信成功後は再圧縮元の PNG も PC から削除される
+        agent = self._agent()
+        client = FakeClient([])
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=max_bytes)
+        agent.cleanup_session()
+        self.assertFalse(big_png.exists())
+        self.assertFalse(same_jpg.exists())
+
+    def test_single_oversized_noisy_png_triggers_resolution_downscale_fallback(self):
+        import random
+        from PIL import Image
+
+        # 強いランダムノイズ画像で、品質 65 の元解像度 JPEG でも上限を超えるようにする
+        rng = random.Random(42)
+        noisy_png = self.shots / "2026-10" / "VRChat_noisy.png"
+        noise = bytes(rng.getrandbits(8) for _ in range(320 * 320 * 3))
+        Image.frombytes("RGB", (320, 320), noise).save(noisy_png, format="PNG", compress_level=0)
+
+        # 元解像度 quality=65 の JPEG サイズより小さい max_bytes を選ぶ
+        with Image.open(noisy_png) as img:
+            probe = io.BytesIO()
+            img.save(probe, format="JPEG", quality=65, optimize=True)
+            q65_size = len(probe.getvalue())
+        max_bytes = max(4_000, q65_size // 2)
+
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertTrue(any("解像度を縮小して再圧縮" in w for w in warnings))
+        extracted = {}
+        for data, _ in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for n in zf.namelist():
+                    extracted[n] = zf.read(n)
+        self.assertIn("2026-10/VRChat_noisy.jpg", extracted)
+        with Image.open(io.BytesIO(extracted["2026-10/VRChat_noisy.jpg"])) as out_img:
+            self.assertLess(out_img.size[0], 320)
+            self.assertLess(out_img.size[1], 320)
+
+    def test_single_oversized_transparent_png_is_recompressed_as_webp(self):
+        from PIL import Image
+
+        alpha_png = self.shots / "2026-10" / "VRChat_alpha.png"
+        rgba = bytes(
+            c
+            for y in range(200) for x in range(200)
+            for c in (x % 256, y % 256, (x + y) % 256, 128 if (x + y) % 2 == 0 else 255)
+        )
+        Image.frombytes("RGBA", (200, 200), rgba).save(
+            alpha_png, format="PNG", compress_level=0
+        )
+        self.assertGreater(alpha_png.stat().st_size, 100_000)
+
+        max_bytes = 30_000
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertTrue(any("再圧縮" in w for w in warnings))
+        all_entries = {}
+        for data, _ in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for n in zf.namelist():
+                    all_entries[n] = zf.read(n)
+        self.assertIn("2026-10/VRChat_alpha.webp", all_entries)
+        with Image.open(io.BytesIO(all_entries["2026-10/VRChat_alpha.webp"])) as out_img:
+            self.assertEqual(out_img.mode, "RGBA")
+
+    def test_single_uncompressible_oversized_file_is_skipped_and_kept_on_disk(self):
+        # 画像として開けない上限超過ファイルはスキップして PC に残し、他の送れた写真だけ削除する
+        corrupt = self.shots / "2026-10" / "VRChat_corrupt.png"
+        corrupt.write_bytes(b"x" * 500)
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=350)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("送信しませんでした", warnings[0])
+        sent = []
+        for data, _ in batches:
+            self.assertLessEqual(len(data), 350)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                sent.extend(zf.namelist())
+        self.assertEqual(sorted(sent), ["2026-10/VRChat_1.png", "2026-10/VRChat_2.jpg"])
+
+        # 実際の deliver + wipe では送れた 2 枚だけ削除され、スキップした corrupt は残る
+        agent = self._agent()
+        client = FakeClient([])
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=350)
+        agent.cleanup_session()
+        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertFalse((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+        self.assertTrue(corrupt.exists())
+
+        # 上限が zip 最小サイズすら下回るときは空を返す
+        empty_batches, empty_warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=50)
+        self.assertEqual(empty_batches, [])
+        self.assertEqual(len(empty_warnings), 1)
+
+    def test_413_is_not_retried_and_only_upload_treats_413_as_too_large(self):
         client = host_agent.ServerClient("https://example.invalid", "t")
         error = urllib.error.HTTPError("u", 413, "too large", {}, None)
         with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=error) as urlopen:
-            self.assertFalse(client.upload_screenshots(7, b"zip", 1))
+            self.assertFalse(client.upload_screenshots(7, b"zip", 1, append=True))
         self.assertEqual(urlopen.call_count, 1)
+        self.assertTrue(client.last_upload_too_large)
+        req = urlopen.call_args[0][0]
+        self.assertTrue(req.full_url.endswith("/api/agent/bookings/7/screenshots?count=1&append=1"))
+
+        # finished() など他の API は 413 を成功扱いしない
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=error):
+            self.assertFalse(client.finished(7, {"clean": True}))
+
+    def test_413_stops_remaining_batches_and_deletes_only_sent_photos(self):
+        for i in range(1, 4):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+        sent_names: set[str] = set()
+
+        def fail_on_second(booking_id, data, count, append):
+            if append:
+                client.last_upload_too_large = True
+                return False
+            client.last_upload_too_large = False
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                sent_names.update(zf.namelist())
+            return True
+
+        client.upload_ok = fail_on_second
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        # 2 回目で 413 になったので 3 回目以降は送らない
+        self.assertEqual(len(client.uploads), 2)
+        self.assertTrue(any("サーバーの容量上限" in w and "PC に残しています" in w for w in agent.warnings))
+        # 1 回目で送れた写真だけ削除され、413 以降で送れなかった写真は PC に残る
+        all_names = {
+            "2026-10/VRChat_1.png",
+            "2026-10/VRChat_2.jpg",
+            "2026-10/VRChat_p1.png",
+            "2026-10/VRChat_p2.png",
+            "2026-10/VRChat_p3.png",
+        }
+        unsent_names = all_names - sent_names
+        self.assertTrue(sent_names)
+        self.assertTrue(unsent_names)
+        for rel in sent_names:
+            self.assertFalse((self.shots / rel).exists(), f"sent photo should be deleted: {rel}")
+        for rel in unsent_names:
+            self.assertTrue((self.shots / rel).exists(), f"unsent photo should be kept: {rel}")
+
+    def test_transient_failure_still_attempts_subsequent_batches_and_deletes_only_sent(self):
+        for i in range(1, 3):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+        sent_names: set[str] = set()
+        failed_names: set[str] = set()
+
+        def fail_first_only(bid, data, count, append):
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                names = set(zf.namelist())
+            if not append:
+                failed_names.update(names)
+                return False
+            sent_names.update(names)
+            return True
+
+        client.upload_ok = fail_first_only
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        self.assertGreaterEqual(len(client.uploads), 2)
+        self.assertEqual(client.upload_appends[0], False)
+        self.assertTrue(all(client.upload_appends[1:]))
+        self.assertTrue(any("送信済み" in w and "PC に残しています" in w for w in agent.warnings))
+        # 成功した 2 回目以降のバッチだけ削除され、1 回目の失敗バッチは PC に残る
+        for rel in sent_names:
+            self.assertFalse((self.shots / rel).exists())
+        for rel in failed_names:
+            self.assertTrue((self.shots / rel).exists())
+
+    def test_dry_run_does_not_claim_sent_in_warnings(self):
+        from PIL import Image
+
+        big_png = self.shots / "2026-10" / "VRChat_big.png"
+        pixels = bytes((i * 73) % 256 for i in range(256 * 256 * 3))
+        Image.frombytes("RGB", (256, 256), pixels).save(big_png, format="PNG", compress_level=0)
+        agent = self._agent(dry_run=True)
+        client = FakeClient([])
+        host_agent.deliver_screenshots(agent, client, 7, max_bytes=40_000)
+        self.assertFalse(hasattr(client, "uploads"))
+        self.assertFalse(any("送信しました" in w for w in agent.warnings))
 
     def test_collect_zips_only_images(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0)
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0)
+        self.assertEqual(len(batches), 1)
+        data, count = batches[0]
         self.assertEqual(count, 2)
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             self.assertEqual(sorted(zf.namelist()), ["2026-10/VRChat_1.png", "2026-10/VRChat_2.jpg"])
         self.assertEqual(warnings, [])
-
-    def test_collect_respects_size_limit(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=5)
-        self.assertEqual(count, 1)
-        self.assertEqual(len(warnings), 1)
 
     def test_photos_are_sent_then_deleted(self):
         agent = self._agent()
@@ -1062,26 +1321,316 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         self.assertEqual(client.uploads[0][2], 2)
         self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())  # 送信のあと PC からは消える
 
-    def test_failed_upload_still_deletes_and_warns(self):
+    def test_failed_upload_keeps_unsent_photos_and_warns(self):
         agent = self._agent()
         client = FakeClient([])
         client.upload_ok = False
         agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7)
         agent.cleanup_session()
-        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
-        self.assertTrue(any("送信できませんでした" in w for w in agent.warnings))
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertTrue((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+        self.assertTrue(any("送信できませんでした" in w and "PC に残しています" in w for w in agent.warnings))
 
-    def test_crash_in_delivery_does_not_block_wipe(self):
+    def test_crash_in_delivery_keeps_unsent_photos_and_still_wipes_other_targets(self):
+        cache_dir = self.root / "LocalLow" / "VRChat" / "VRChat"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "Cookies").write_text("secret")
         agent = self._agent()
+        agent.cfg.wipe_targets = [self.shots, cache_dir]
         agent.before_wipe = mock.Mock(side_effect=RuntimeError("boom"))
         agent.cleanup_session()
-        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
+        # 未送信の写真は消さないが、VRChat のキャッシュ等ほかの削除対象は必ず消す
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertFalse(cache_dir.exists())
 
     def test_keep_screenshots_skips_upload(self):
         agent = self._agent(keep_screenshots=True)
         client = FakeClient([])
         host_agent.deliver_screenshots(agent, client, 7)
         self.assertFalse(hasattr(client, "uploads"))
+
+    def test_old_server_without_append_supported_stops_before_second_batch_and_keeps_all_photos(self):
+        for i in range(1, 4):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+
+        class FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 古いサーバー役: append=1 を知らず {"ok": true, "count": N} のみ返す (append_supported なし)
+        urls: list[str] = []
+
+        def old_server_urlopen(req, timeout=None):
+            urls.append(req.full_url)
+            return FakeResp(b'{"ok": true, "count": 2}')
+
+        client = host_agent.ServerClient("https://example.invalid", "t")
+        agent = self._agent()
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=old_server_urlopen):
+            agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+            agent.cleanup_session()
+
+        # 2 回目を送って 1 回目を上書きする前に、1 回目の応答だけで停止する
+        self.assertEqual(len(urls), 1)
+        self.assertNotIn("append=1", urls[0])
+        self.assertTrue(any("分割送信に対応していない" in w for w in agent.warnings))
+        # 1 回目分も含め、どの回の写真も PC から消さず未送信記録へ残す
+        for name in ("VRChat_1.png", "VRChat_2.jpg", "VRChat_p1.png", "VRChat_p2.png", "VRChat_p3.png"):
+            self.assertTrue((self.shots / "2026-10" / name).exists(), f"should keep {name}")
+        summary = host_agent.unsent_photos_summary(agent.home)
+        self.assertEqual(summary["count"], 5)
+
+    def test_old_server_rejects_direct_append_upload(self):
+        class FakeResp:
+            def read(self):
+                return b'{"ok": true, "count": 1}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        client = host_agent.ServerClient("https://example.invalid", "t")
+        with mock.patch.object(host_agent.urllib.request, "urlopen", return_value=FakeResp()):
+            self.assertFalse(client.upload_screenshots(7, b"zip", 1, append=True))
+        self.assertTrue(client.last_upload_append_rejected)
+
+    def test_failed_finished_is_persisted_and_flushed_after_restart_and_emergency(self):
+        home = self.root / "agent_home"
+        failing_client = FakeClient([])
+        failing_client.base_url = "https://example.invalid"
+        failing_client.finished = mock.Mock(return_value=False)
+        report = {"session_id": "booking-9", "clean": True, "end_reason": "lender_emergency_stop"}
+        self.assertFalse(host_agent.send_or_queue_finished(failing_client, home, 9, report))
+        self.assertTrue((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+        # 再起動後 (serve 起動時) にサーバーが復旧していれば poll() のあとに 1 回だけ自動で届く
+        stop = threading.Event()
+        events: list[str] = []
+        delivered: list[tuple[int, dict]] = []
+
+        class RecoveredClient:
+            base_url = "https://example.invalid"
+
+            def poll(self):
+                events.append("poll")
+                stop.set()
+                return {"action": "none"}
+
+            def send_specs(self, specs):
+                pass
+
+            def finished(self, booking_id, rep):
+                events.append("finished")
+                delivered.append((booking_id, rep))
+                return True
+
+        cfg = AgentConfig(duration_min=None, dry_run=True)
+        with mock.patch.object(host_agent, "install_console_handler"), \
+             mock.patch.object(host_agent, "recover_lockdown", return_value=[]):
+            host_agent.serve(cfg, RecoveredClient(), home, poll_interval=0.01, stop=stop)
+
+        self.assertEqual(delivered, [(9, report)])
+        self.assertEqual(events, ["poll", "finished"])
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_pending_finished_matches_server_url_drops_urlless_and_stores_no_token(self):
+        home = self.root / "agent_pending_url"
+        secret_token = "pcvr_super_secret_token_999"
+        prod_client = host_agent.ServerClient("https://prod.example/", secret_token)
+        report = {"session_id": "booking-3", "clean": True}
+
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")):
+            self.assertFalse(host_agent.send_or_queue_finished(prod_client, home, 3, report))
+
+        raw_text = (home / host_agent.PENDING_FINISHED_FILE).read_text(encoding="utf-8")
+        self.assertNotIn(secret_token, raw_text)
+        entries = host_agent.load_pending_finished(home)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["server_url"], "https://prod.example")
+
+        # URL のない古い形式の記録も混ぜる
+        entries.append({"booking_id": 1, "report": {"old": True}, "saved_at": time.time()})
+        (home / host_agent.PENDING_FINISHED_FILE).write_text(host_agent.json.dumps(entries), encoding="utf-8")
+
+        # 別サーバーへ接続している間は 1 件も送らず、URL なしの古い記録は誤送信防止のため破棄する
+        staging_client = host_agent.ServerClient("https://staging.example", "pcvr_other")
+        with mock.patch.object(host_agent.urllib.request, "urlopen") as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(staging_client, home), 0)
+        urlopen.assert_not_called()
+        remaining = host_agent.load_pending_finished(home)
+        self.assertEqual([(e["booking_id"], e["server_url"]) for e in remaining], [(3, "https://prod.example")])
+
+        # 同じサーバー (大文字・末尾スラッシュ違い) に戻したら届く
+        class FakeResp:
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        prod_again = host_agent.ServerClient("https://PROD.EXAMPLE/", secret_token)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", return_value=FakeResp()) as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(prod_again, home), 1)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_pending_finished_drops_permanent_4xx_backs_off_5xx_and_expires_after_7_days(self):
+        home = self.root / "agent_pending_retry"
+        client = host_agent.ServerClient("https://prod.example", "pcvr_tok")
+        base_now = 1_700_000_000.0
+
+        # send_or_queue_finished は回復しない 4xx (409 等) をキューに入れない
+        err409 = urllib.error.HTTPError("u", 409, "conflict", {}, None)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err409) as urlopen:
+            self.assertFalse(host_agent.send_or_queue_finished(client, home, 10, {"clean": True}))
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+        # キューに入っている記録が 400 / 403 / 422 になったら破棄される
+        for code, bid in ((400, 11), (403, 12), (422, 13)):
+            host_agent.save_pending_finished(home, bid, {"clean": True}, "https://prod.example", now=base_now)
+            err = urllib.error.HTTPError("u", code, "client error", {}, None)
+            with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err):
+                self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now), 0)
+            self.assertEqual(host_agent.load_pending_finished(home), [])
+
+        # 503 は指数バックオフで間隔を延ばし、待機中は送信せず、7 日で期限切れ破棄される
+        host_agent.save_pending_finished(home, 20, {"clean": True}, "https://prod.example", now=base_now)
+        err503 = urllib.error.HTTPError("u", 503, "busy", {}, None)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err503) as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now), 0)
+            self.assertEqual(urlopen.call_count, 1)
+            # 10 秒後はバックオフ (30 秒) 内なので送らない
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 10), 0)
+            self.assertEqual(urlopen.call_count, 1)
+            # 31 秒後に 2 回目を試み、次は 60 秒待つ
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 31), 0)
+            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 80), 0)
+            self.assertEqual(urlopen.call_count, 2)
+            # 7 日過ぎたら送らずに破棄する
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 7 * 86400 + 1), 0)
+            self.assertEqual(urlopen.call_count, 2)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_serve_does_not_delay_poll_or_flush_when_offline(self):
+        home = self.root / "agent_poll_order"
+        host_agent.save_pending_finished(home, 30, {"clean": True}, "https://example.invalid")
+        stop = threading.Event()
+        calls: list[str] = []
+
+        class OfflineClient:
+            base_url = "https://example.invalid"
+
+            def poll(self):
+                calls.append("poll")
+                stop.set()
+                return None  # サーバー未達
+
+            def finished(self, booking_id, rep):
+                calls.append("finished")
+                return False
+
+        cfg = AgentConfig(duration_min=None, dry_run=True)
+        with mock.patch.object(host_agent, "install_console_handler"), \
+             mock.patch.object(host_agent, "recover_lockdown", return_value=[]):
+            host_agent.serve(cfg, OfflineClient(), home, poll_interval=0.01, stop=stop)
+
+        # オフライン時は poll() だけ行い、タイムアウトする finished 再送で遅延させない
+        self.assertEqual(calls, ["poll"])
+
+    def test_unsent_photos_do_not_mix_into_next_session_and_expire_after_7_days_safely(self):
+        lender_photo = self.shots / "2026-10" / "VRChat_lender.png"
+        lender_photo.write_bytes(b"lender-own-photo")
+        self._make_old("VRChat_lender.png")
+
+        # セッション 1: 送信失敗で VRChat_1.png, VRChat_2.jpg が残り記録される
+        agent1 = self._agent()
+        agent1.session_id = "booking-1"
+        client1 = FakeClient([])
+        client1.upload_ok = False
+        agent1.before_wipe = lambda: host_agent.deliver_screenshots(agent1, client1, 1)
+        agent1.cleanup_session()
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertTrue((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+        self.assertTrue(lender_photo.exists())
+        self.assertEqual(host_agent.unsent_photos_summary(agent1.home)["count"], 2)
+
+        # セッション 2: 新しく撮った 1 枚だけが送られ、セッション 1 の残りや貸し手の写真は混ざらない
+        session2_start = time.time() + 10.0
+        s2_photo = self.shots / "2026-10" / "VRChat_s2.png"
+        s2_photo.write_bytes(b"session2")
+        os.utime(s2_photo, (session2_start + 5, session2_start + 5))
+        agent2 = self._agent()
+        agent2.session_id = "booking-2"
+        agent2.photos_since = session2_start
+        client2 = FakeClient([])
+        real_created = host_agent._file_created_at
+        with mock.patch.object(
+            host_agent,
+            "_file_created_at",
+            side_effect=lambda st: st.st_mtime if st.st_size == len(b"session2") else real_created(st),
+        ):
+            agent2.before_wipe = lambda: host_agent.deliver_screenshots(agent2, client2, 2)
+            agent2.cleanup_session()
+        with zipfile.ZipFile(io.BytesIO(client2.uploads[0][1])) as zf:
+            self.assertEqual(zf.namelist(), ["2026-10/VRChat_s2.png"])
+        self.assertFalse(s2_photo.exists())
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+
+        # 6 日後はまだ消えない
+        now_ts = time.time()
+        self.assertEqual(host_agent.purge_expired_unsent_photos(agent1.home, now=now_ts + 6 * 86400), 0)
+        self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
+
+        # 7 日後にセッション 1 の未送信写真だけ消え、貸し手自身の写真は絶対に消えない
+        self.assertEqual(host_agent.purge_expired_unsent_photos(agent1.home, now=now_ts + 7 * 86400 + 10), 2)
+        self.assertFalse((self.shots / "2026-10" / "VRChat_1.png").exists())
+        self.assertFalse((self.shots / "2026-10" / "VRChat_2.jpg").exists())
+        self.assertTrue(lender_photo.exists())
+        self.assertEqual(host_agent.unsent_photos_summary(agent1.home)["count"], 0)
+
+    def test_unsent_photo_modified_or_replaced_is_never_deleted_on_expiry(self):
+        # 迷う写真 (同じパスだがサイズや更新時刻が変わったファイル) は絶対に消さない
+        target = self.shots / "2026-10" / "VRChat_1.png"
+        home = self.root / "agent_safe_purge"
+        now_ts = time.time()
+        self.assertEqual(host_agent.record_unsent_photos(home, [target], "booking-10", now=now_ts), 1)
+        # 貸し手が同じパスへ別の写真を保存した想定
+        target.write_bytes(b"replaced-by-lender-photo")
+        self.assertEqual(host_agent.purge_expired_unsent_photos(home, now=now_ts + 8 * 86400), 0)
+        self.assertTrue(target.exists())
+
+    def test_started_retries_on_transient_failure(self):
+        class FakeResp:
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        client = host_agent.ServerClient("https://example.invalid", "t")
+        side_effects = [urllib.error.URLError("temp1"), urllib.error.URLError("temp2"), FakeResp()]
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=side_effects) as urlopen:
+            self.assertTrue(client.started(7))
+        self.assertEqual(urlopen.call_count, 3)
 
 
 class CliTest(unittest.TestCase):

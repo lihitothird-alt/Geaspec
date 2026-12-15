@@ -272,6 +272,16 @@
         </div>
       </li>
     </ol>
+    {% if screenshots_ready %}
+    <div class="card status-card ok">
+      <div class="ic" aria-hidden="true"><svg class="i"><use href="#i-check"/></svg></div>
+      <div>
+        <h2>スクリーンショットが届いています</h2>
+        <p><a class="btn small" href="/bookings/{{ booking.id }}/screenshots" download>スクリーンショット {{ booking.screenshots_count }} 枚をダウンロード（zip）</a></p>
+        <p class="sub">{{ booking.screenshots_expires_at|jst("%m/%d %H:%M") }} まで保存しています。それを過ぎると自動で削除されます。ダウンロードできるのはあなただけです。</p>
+      </div>
+    </div>
+    {% endif %}
   {% elif booking.status == "completed" %}
     <div class="card status-card ok">
       <div class="ic" aria-hidden="true"><svg class="i"><use href="#i-check"/></svg></div>

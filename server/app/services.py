@@ -5,6 +5,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import os
+import shutil
+import sys
+import threading
+import time
+import zipfile
+import zlib
 from pathlib import Path
 
 from sqlalchemy import func, select
@@ -540,10 +547,275 @@ def agent_poll(db: Session, host: Host, now: dt.datetime, lead_seconds: int, vpn
 
 # --- スクリーンショット ---------------------------------------------------
 
+SCREENSHOT_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+_ZIP_COPY_CHUNK = 64 * 1024
+# /finished が不達のままでも、貸し出し終了時刻と最後の写真受信の両方からこの時間たてば公開する
+SCREENSHOT_FALLBACK_GRACE = dt.timedelta(minutes=30)
+
+
+class ScreenshotUploadError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _valid_screenshot_member(name: str) -> bool:
+    if not name or name.startswith(("/", "\\")) or ":" in name or "\x00" in name:
+        return False
+    # PurePosixPath は "." や "//" を正規化して消してしまうため、生の分割片で検査する
+    raw_parts = name.replace("\\", "/").split("/")
+    if not raw_parts or any(part in ("", ".", "..") for part in raw_parts):
+        return False
+    return name.lower().endswith(SCREENSHOT_IMAGE_EXTENSIONS)
+
+
+def screenshots_ready_by_fallback(booking: Booking | None, now: dt.datetime) -> bool:
+    """/finished が未達でも、貸し出し終了時刻と最後の写真受信から一定時間 (30 分) 経過していれば公開する。"""
+    if booking is None or booking.finished_at is not None:
+        return False
+    if booking.status in (BookingStatus.CANCELLED, BookingStatus.EXPIRED, BookingStatus.PENDING_PAYMENT):
+        return False
+    if not booking.screenshots_file or not booking.screenshots_updated_at:
+        return False
+    ready_at = max(booking.slot.end_at, booking.screenshots_updated_at) + SCREENSHOT_FALLBACK_GRACE
+    return now >= ready_at
+
+
+def booking_accepts_screenshots(booking: Booking | None, now: dt.datetime) -> bool:
+    """スクリーンショットのアップロード・追記を受け付けられる予約か。
+
+    利用開始済み (ACTIVE、借り手途中終了後の COMPLETED、または開始時刻を過ぎた CONFIRMED) かつ
+    /finished 前で、自動公開逃げ道にもまだ入っていない予約だけ許可する。
+    """
+    if booking is None or booking.finished_at is not None:
+        return False
+    if screenshots_ready_by_fallback(booking, now):
+        return False
+    if booking.status in (BookingStatus.ACTIVE, BookingStatus.COMPLETED):
+        return True
+    return booking.status == BookingStatus.CONFIRMED and booking.slot.start_at <= now
+
+
+def _unlock_and_close_lock_file(fp) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        fp.close()
+
+
+class ScreenshotFileLock:
+    """複数ワーカー・複数スレッドをまたいで同じ予約のスクリーンショット更新を直列化するロック。"""
+
+    def __init__(self, media_root: Path, booking_id: int, timeout: float = 60.0) -> None:
+        lock_dir = media_root / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        self.path = lock_dir / f"booking-{booking_id}.lock"
+        self.timeout = timeout
+        self._state_lock = threading.Lock()
+        self._fp = None
+        self._cancelled = False
+
+    def acquire(self) -> None:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            with self._state_lock:
+                if self._cancelled:
+                    return
+            fp = self.path.open("a+b")
+            try:
+                fp.seek(0, os.SEEK_END)
+                if fp.tell() == 0:
+                    fp.write(b"\0")
+                    fp.flush()
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # 期限切れ掃除による unlink と競合して別 inode を掴まないよう検証する
+                    try:
+                        same_inode = os.fstat(fp.fileno()).st_ino == os.stat(self.path).st_ino
+                    except FileNotFoundError:
+                        same_inode = False
+                    if not same_inode:
+                        _unlock_and_close_lock_file(fp)
+                        continue
+            except OSError:
+                fp.close()
+                if time.monotonic() >= deadline:
+                    raise ScreenshotUploadError(503, "screenshot lock busy")
+                time.sleep(0.02)
+                continue
+            except BaseException:
+                fp.close()
+                raise
+
+            with self._state_lock:
+                if self._cancelled:
+                    _unlock_and_close_lock_file(fp)
+                    return
+                self._fp = fp
+                return
+
+    def release(self) -> None:
+        with self._state_lock:
+            self._cancelled = True
+            fp = self._fp
+            self._fp = None
+        if fp is not None:
+            _unlock_and_close_lock_file(fp)
+
+
+def cleanup_booking_lock(media_root: Path, booking_id: int) -> bool:
+    """使用中でない期限切れ予約のロックファイルだけを安全に削除する。"""
+    lock_path = media_root / ".locks" / f"booking-{booking_id}.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        fp = lock_path.open("r+b")
+    except OSError:
+        return False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            _unlock_and_close_lock_file(fp)
+            fp = None
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        else:
+            import fcntl
+
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if os.fstat(fp.fileno()).st_ino == os.stat(lock_path).st_ino:
+                    lock_path.unlink(missing_ok=True)
+                    return True
+            except FileNotFoundError:
+                return False
+            finally:
+                _unlock_and_close_lock_file(fp)
+                fp = None
+            return False
+    except OSError:
+        if fp is not None:
+            fp.close()
+        return False
+
+
+def validate_screenshot_zip(path: Path) -> list[zipfile.ZipInfo]:
+    """アップロードされた zip が画像だけを含む有効な zip か検証し、画像エントリ一覧を返す。"""
+    if not zipfile.is_zipfile(path):
+        raise ScreenshotUploadError(400, "not a zip file")
+    try:
+        with zipfile.ZipFile(path) as zf:
+            entries = [info for info in zf.infolist() if not info.is_dir()]
+            if not entries or any(not _valid_screenshot_member(info.filename) for info in entries):
+                raise ScreenshotUploadError(400, "zip must contain only images")
+            return entries
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ScreenshotUploadError(400, "not a zip file") from exc
+
+
+def merge_screenshot_zips(
+    existing_path: Path,
+    incoming_path: Path,
+    merged_path: Path,
+    limit: int,
+    incoming_entries: list[zipfile.ZipInfo] | None = None,
+) -> tuple[Path, int, bool]:
+    """既存の zip に新しい zip の画像を追加した zip を作る。
+
+    戻り値: (保存する zip のパス, 合計の枚数, 新しいファイルを作ったか)
+    同名の画像がすでに入っている場合は重複追加しない (リトライ時のべき等性)。
+    上限を超える場合は merged_path を消して 413 エラーを投げる (existing_path は壊さない)。
+    """
+    entries = incoming_entries if incoming_entries is not None else validate_screenshot_zip(incoming_path)
+    try:
+        with zipfile.ZipFile(existing_path) as existing_zf:
+            existing_names = {info.filename for info in existing_zf.infolist() if not info.is_dir()}
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ScreenshotUploadError(500, "existing zip is unreadable") from exc
+
+    new_entries: list[zipfile.ZipInfo] = []
+    seen_new: set[str] = set()
+    for info in entries:
+        if info.filename not in existing_names and info.filename not in seen_new:
+            seen_new.add(info.filename)
+            new_entries.append(info)
+
+    if not new_entries:
+        return existing_path, len(existing_names), False
+
+    old_size = existing_path.stat().st_size
+    if old_size > limit:
+        raise ScreenshotUploadError(413, "too large")
+
+    shutil.copyfile(existing_path, merged_path)
+    running_bytes = old_size
+    try:
+        with zipfile.ZipFile(incoming_path) as src, zipfile.ZipFile(
+            merged_path, "a", compression=zipfile.ZIP_STORED
+        ) as dst:
+            for info in new_entries:
+                running_bytes += 76 + 2 * len(info.filename.encode("utf-8"))
+                if running_bytes > limit:
+                    raise ScreenshotUploadError(413, "too large")
+                date_time = info.date_time if info.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                dest_info = zipfile.ZipInfo(info.filename, date_time=date_time)
+                dest_info.compress_type = zipfile.ZIP_STORED
+                with src.open(info) as reader, dst.open(dest_info, "w") as writer:
+                    while chunk := reader.read(_ZIP_COPY_CHUNK):
+                        running_bytes += len(chunk)
+                        if running_bytes > limit:
+                            raise ScreenshotUploadError(413, "too large")
+                        writer.write(chunk)
+        if merged_path.stat().st_size > limit:
+            raise ScreenshotUploadError(413, "too large")
+    except ScreenshotUploadError:
+        merged_path.unlink(missing_ok=True)
+        raise
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        merged_path.unlink(missing_ok=True)
+        raise ScreenshotUploadError(400, "not a zip file") from exc
+    except BaseException:
+        merged_path.unlink(missing_ok=True)
+        raise
+
+    return merged_path, len(existing_names) + len(new_entries), True
+
 
 def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) -> bool:
+    """借り手がスクリーンショット zip をダウンロードできる状態か。
+
+    原則 /finished 完了後 (finished_at あり) のみ公開する。
+    /finished が届かなかった場合でも、貸し出し終了時刻と最終写真受信の両方から
+    30 分経過していれば受け取れるようにする (その時点で追記も 409 で締め切る)。
+    """
+    ready = booking.finished_at is not None or screenshots_ready_by_fallback(booking, now)
     return bool(
-        booking.screenshots_file
+        ready
+        and booking.screenshots_file
         and booking.screenshots_expires_at
         and booking.screenshots_expires_at > now
         and (media_root / booking.screenshots_file).is_file()
@@ -551,7 +823,7 @@ def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) 
 
 
 def purge_expired_screenshots(db: Session, media_root: Path, now: dt.datetime) -> int:
-    """保存期間を過ぎたスクリーンショットを削除する。"""
+    """保存期間を過ぎたスクリーンショットと、使用中でないロックファイルを削除する。"""
     expired = db.scalars(
         select(Booking).where(Booking.screenshots_file != "", Booking.screenshots_expires_at <= now)
     ).all()
@@ -562,6 +834,7 @@ def purge_expired_screenshots(db: Session, media_root: Path, now: dt.datetime) -
             log.exception("スクリーンショットを削除できません: booking=%s", b.id)
             continue
         b.screenshots_file = ""
+        cleanup_booking_lock(media_root, b.id)
     if expired:
         db.commit()
         log.info("期限切れのスクリーンショットを %d 件削除しました", len(expired))
