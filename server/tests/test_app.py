@@ -609,7 +609,7 @@ def test_screenshots_reach_only_the_borrower(setup, now, tmp_path):
     app, user, agent = finish_session(setup, now)
     data = make_zip(["2026-10/VRChat_1.png", "2026-10/VRChat_2.png"])
     r = agent.post("/api/agent/bookings/1/screenshots?count=2", content=data, headers={"Content-Type": "application/zip"})
-    assert r.json() == {"ok": True, "count": 2}
+    assert r.json() == {"ok": True, "count": 2, "append_supported": True}
     agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
 
     page = user.get("/bookings/1").text
@@ -669,7 +669,8 @@ def test_screenshot_upload_rejects_non_images_and_other_hosts(setup, now, tmp_pa
 def test_screenshot_upload_rejects_unstarted_finished_cancelled_and_expired_bookings(setup, now, tmp_path):
     app, vpn, user, agent = setup
     user.post("/slots/1/book")
-    # 未開始 (CONFIRMED) にはアップロードできない
+    # 開始時刻前の未開始 (CONFIRMED) にはアップロードできない
+    now["t"] = dt.datetime(2026, 10, 10, 3, 59)
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 409
     assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["a.png"])).status_code == 409
 
@@ -696,6 +697,88 @@ def test_screenshot_upload_rejects_unstarted_finished_cancelled_and_expired_book
             s.commit()
         assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["x.png"])).status_code == 409
         assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["x.png"])).status_code == 409
+
+
+def test_screenshot_upload_confirmed_before_start_rejected_and_after_start_accepted(setup, now, tmp_path):
+    """/started が失敗して CONFIRMED のままでも、開始時刻前なら 409・開始時刻後なら受け付ける。"""
+    app, vpn, user, agent = setup
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 3, 59, 59)
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["early.png"])).status_code == 409
+
+    # 開始時刻 (04:00) を過ぎたら /started 未到達の CONFIRMED のままでも受け付ける
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0, 0)
+    r1 = agent.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["p1.png"]))
+    assert r1.status_code == 200 and r1.json() == {"ok": True, "count": 1, "append_supported": True}
+    r2 = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["p2.png"]))
+    assert r2.status_code == 200 and r2.json() == {"ok": True, "count": 2, "append_supported": True}
+    agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
+    with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
+        assert zf.namelist() == ["p1.png", "p2.png"]
+
+
+def test_screenshots_fallback_after_30min_without_finished_and_blocks_late_append(setup, now, tmp_path):
+    """/finished 不達でも、貸し出し終了時刻と最終写真受信の両方から 30 分たてば公開し以降の追記を 409 で遮断する。"""
+    app, vpn, user, agent = setup
+    user.post("/slots/1/book")
+    now["t"] = dt.datetime(2026, 10, 10, 4, 0)
+    agent.post("/api/agent/bookings/1/started")
+    # 枠の終了時刻は 05:00。04:55 に 1 回目、05:05 に 2 回目を受信 (/finished は届かない)
+    now["t"] = dt.datetime(2026, 10, 10, 4, 55)
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["p1.png"])).status_code == 200
+    now["t"] = dt.datetime(2026, 10, 10, 5, 5)
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["p2.png"])).status_code == 200
+
+    # 終了時刻 (05:00) から 34 分後でも、最終写真受信 (05:05) から 29 分なのでまだ非公開
+    now["t"] = dt.datetime(2026, 10, 10, 5, 34)
+    assert user.get("/bookings/1/screenshots").status_code == 404
+    assert "ダウンロード（zip）" not in user.get("/bookings/1").text
+
+    # 両方から 30 分経過 (05:35) で、finished_at が None のままでも予約ページ表示 & ダウンロード可
+    now["t"] = dt.datetime(2026, 10, 10, 5, 35)
+    assert "スクリーンショット 2 枚をダウンロード" in user.get("/bookings/1").text
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        assert zf.namelist() == ["p1.png", "p2.png"]
+
+    # 受け取れるようになった後の追記・上書きは競合防止のため 409 で拒否される
+    assert agent.post("/api/agent/bookings/1/screenshots?append=1", content=make_zip(["late.png"])).status_code == 409
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["late2.png"])).status_code == 409
+
+
+def test_agent_finished_returns_503_when_lock_busy_and_purge_cleans_unused_locks(setup, now, tmp_path, monkeypatch):
+    from app import services
+
+    app, user, agent = finish_session(setup, now)
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 200
+    lock_file = tmp_path / "media" / ".locks" / "booking-1.lock"
+    assert lock_file.exists()
+
+    # /finished のロック待ち切れは 500 ではなく 503 を返す
+    def busy_acquire(self):
+        raise services.ScreenshotUploadError(503, "screenshot lock busy")
+
+    monkeypatch.setattr(services.ScreenshotFileLock, "acquire", busy_acquire)
+    r503 = agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
+    assert r503.status_code == 503
+    monkeypatch.undo()
+
+    # 使用中のロックファイルは掃除で消さない
+    held = services.ScreenshotFileLock(tmp_path / "media", 1)
+    held.acquire()
+    try:
+        assert services.cleanup_booking_lock(tmp_path / "media", 1) is False
+        assert lock_file.exists()
+    finally:
+        held.release()
+
+    # 期限切れ掃除で使用中でないロックファイルも片づく
+    assert agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"}).status_code == 200
+    now["t"] = dt.datetime(2026, 10, 17, 5, 1)
+    agent.get("/api/agent/poll")
+    assert list((tmp_path / "media" / "screenshots").iterdir()) == []
+    assert not lock_file.exists()
 
 
 def test_screenshots_allowed_after_borrower_end_now_and_hidden_until_finished(setup, now, tmp_path):
@@ -745,17 +828,17 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
     part3 = make_zip(["2026-10/VRChat_5.png"])
 
     r1 = agent.post("/api/agent/bookings/1/screenshots?count=2", content=part1)
-    assert r1.status_code == 200 and r1.json() == {"ok": True, "count": 2}
+    assert r1.status_code == 200 and r1.json() == {"ok": True, "count": 2, "append_supported": True}
     # 分割送信途中は借り手には公開しない
     assert user.get("/bookings/1/screenshots").status_code == 404
 
     r2 = agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2)
-    assert r2.status_code == 200 and r2.json() == {"ok": True, "count": 4}
+    assert r2.status_code == 200 and r2.json() == {"ok": True, "count": 4, "append_supported": True}
     # 同じバッチの再送 (通信タイムアウト後のリトライ) でも重複追加しない
     r2_retry = agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2)
-    assert r2_retry.status_code == 200 and r2_retry.json() == {"ok": True, "count": 4}
+    assert r2_retry.status_code == 200 and r2_retry.json() == {"ok": True, "count": 4, "append_supported": True}
     r3 = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part3)
-    assert r3.status_code == 200 and r3.json() == {"ok": True, "count": 5}
+    assert r3.status_code == 200 and r3.json() == {"ok": True, "count": 5, "append_supported": True}
 
     # 中間ファイルは消され、最新の 1 ファイルだけが残る
     files = list((tmp_path / "media" / "screenshots").iterdir())
@@ -763,7 +846,7 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
 
     # /finished 前の append=0 (既定) は置き換え、再度全バッチを入れて /finished する
     r_replace = agent.post("/api/agent/bookings/1/screenshots?count=2", content=part1)
-    assert r_replace.status_code == 200 and r_replace.json() == {"ok": True, "count": 2}
+    assert r_replace.status_code == 200 and r_replace.json() == {"ok": True, "count": 2, "append_supported": True}
     assert agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2).status_code == 200
     assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part3).status_code == 200
     assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
@@ -789,7 +872,7 @@ def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now
 def test_screenshots_append_without_existing_zip_creates_new(setup, now, tmp_path):
     app, user, agent = finish_session(setup, now)
     r = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["only_part2.png"]))
-    assert r.status_code == 200 and r.json() == {"ok": True, "count": 1}
+    assert r.status_code == 200 and r.json() == {"ok": True, "count": 1, "append_supported": True}
     agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
     with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
         assert zf.namelist() == ["only_part2.png"]

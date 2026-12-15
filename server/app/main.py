@@ -2077,11 +2077,16 @@ def create_app(
     async def booking_screenshot_guard(booking_id: int):
         """同一予約へのスクリーンショット更新・完了処理をプロセス内外で直列化する。"""
         file_lock = services.ScreenshotFileLock(media_root, booking_id)
-        await asyncio.to_thread(file_lock.acquire)
+        try:
+            await asyncio.to_thread(file_lock.acquire)
+        except BaseException:
+            file_lock.release()
+            raise
         try:
             yield
         finally:
-            await asyncio.to_thread(file_lock.release)
+            # await を使うとタスクキャンセル時に解放が飛びうるため同期解放する
+            file_lock.release()
 
     @app.post("/api/agent/bookings/{booking_id}/screenshots")
     async def agent_screenshots(
@@ -2093,10 +2098,10 @@ def create_app(
         """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。
 
         append=1 のときは既存の zip に追加する (上限を超える分を分割して送るため)。
-        利用開始済みかつ /finished 前の予約だけ受け付ける。
+        利用開始済み (または開始時刻後の CONFIRMED) かつ /finished 前・自動公開前の予約だけ受け付ける。
         """
         booking = agent_booking(booking_id, ctx)
-        if not services.booking_accepts_screenshots(booking):
+        if not services.booking_accepts_screenshots(booking, clock.utcnow()):
             raise HTTPException(409, "booking is not accepting screenshots")
         db = ctx[1]
         limit = settings.screenshot_max_mb * 1024 * 1024
@@ -2117,7 +2122,8 @@ def create_app(
                 # 他ワーカーのコミットを確実に読むためトランザクションを切り直してから再取得する
                 db.rollback()
                 booking = db.get(Booking, booking_id)
-                if not services.booking_accepts_screenshots(booking):
+                now = clock.utcnow()
+                if not services.booking_accepts_screenshots(booking, now):
                     raise HTTPException(409, "booking is not accepting screenshots")
                 old_file = booking.screenshots_file
                 old_path = (media_root / old_file) if old_file else None
@@ -2139,7 +2145,8 @@ def create_app(
                     final_count = len({info.filename for info in entries})
                 booking.screenshots_file = final_name
                 booking.screenshots_count = final_count
-                booking.screenshots_expires_at = clock.utcnow() + dt.timedelta(days=settings.screenshot_days)
+                booking.screenshots_updated_at = now
+                booking.screenshots_expires_at = now + dt.timedelta(days=settings.screenshot_days)
                 db.commit()
                 committed = True
                 if old_file and old_file != final_name:
@@ -2147,7 +2154,7 @@ def create_app(
                         (media_root / old_file).unlink(missing_ok=True)
                     except OSError:
                         log.warning("古いスクリーンショット zip を削除できませんでした: %s", old_file)
-                return {"ok": True, "count": final_count}
+                return {"ok": True, "count": final_count, "append_supported": True}
         except services.ScreenshotUploadError as exc:
             if not committed:
                 incoming_path.unlink(missing_ok=True)
@@ -2242,13 +2249,16 @@ def create_app(
         except ValueError:
             raise HTTPException(400, "report must be a JSON object")
         db = ctx[1]
-        async with booking_screenshot_guard(booking_id):
-            db.rollback()
-            booking = db.get(Booking, booking_id)
-            if not booking:
-                raise HTTPException(404)
-            was = booking.status
-            services.mark_finished(db, booking, report, request.app.state.vpn, clock.utcnow())
+        try:
+            async with booking_screenshot_guard(booking_id):
+                db.rollback()
+                booking = db.get(Booking, booking_id)
+                if not booking:
+                    raise HTTPException(404)
+                was = booking.status
+                services.mark_finished(db, booking, report, request.app.state.vpn, clock.utcnow())
+        except services.ScreenshotUploadError as exc:
+            raise HTTPException(exc.status_code, exc.detail) from exc
         if was == BookingStatus.ACTIVE and booking.status == BookingStatus.COMPLETED:
             send_mail(
                 booking.user.email,

@@ -670,3 +670,31 @@ class VdHandoffTest(unittest.TestCase):
         with mock.patch.object(h.subprocess, "Popen") as popen:
             self.assertIsNone(c.open_streamer())
         popen.assert_called_once_with([str(exe)], cwd=str(exe.parent))
+
+    def test_unsent_photos_notice_shows_count_and_date_without_filenames(self):
+        c = self.controller()
+        self.assertEqual(c.unsent_photos_notice(), "")
+
+        shots = self.root / "Pictures" / "VRChat"
+        shots.mkdir(parents=True)
+        p1 = shots / "secret_borrower_selfie_1.png"
+        p2 = shots / "secret_borrower_selfie_2.jpg"
+        p1.write_bytes(b"img1")
+        p2.write_bytes(b"img2")
+
+        now_ts = dt.datetime(2026, 12, 15, 12, 0, 0).timestamp()
+        h.record_unsent_photos(c.home, [p1, p2], session_id="booking-55", now=now_ts)
+        notice = c.unsent_photos_notice(now=now_ts + 60)
+        expected_date = dt.datetime.fromtimestamp(now_ts + 7 * 86400).strftime("%Y/%m/%d")
+        self.assertIn("2 枚", notice)
+        self.assertIn(expected_date, notice)
+        # ファイル名・拡張子・中身は貸し手の画面に一切出さない
+        self.assertNotIn("secret_borrower_selfie", notice)
+        self.assertNotIn(".png", notice)
+        self.assertNotIn(".jpg", notice)
+        self.assertNotIn(str(shots), notice)
+
+        # 7 日過ぎると自動削除され、案内も消える
+        self.assertEqual(c.unsent_photos_notice(now=now_ts + 7 * 86400 + 60), "")
+        self.assertFalse(p1.exists())
+        self.assertFalse(p2.exists())

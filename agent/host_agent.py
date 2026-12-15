@@ -2673,6 +2673,7 @@ class HostAgent:
         self._recover_vd_steamvr_driver()
         if self._aborting():
             return
+        purge_expired_unsent_photos(self.home, dry_run=self.cfg.dry_run)
         self._wipe_all()
         self._write_state("prepared")
         if self._aborting():
@@ -3812,9 +3813,11 @@ class HostAgent:
         if self.delivered_photos is not None:
             delivered = {p.resolve() for p in self.delivered_photos}
             targets = [f for f in candidates if f.resolve() in delivered]
-            kept = len(candidates) - len(targets)
-            if kept:
-                log.warning("未送信またはスキップされた写真 %d 枚は削除せず残します: %s", kept, directory)
+            kept_files = [f for f in candidates if f.resolve() not in delivered]
+            if kept_files:
+                log.warning("未送信またはスキップされた写真 %d 枚は削除せず残します: %s", len(kept_files), directory)
+                if not self.cfg.dry_run:
+                    record_unsent_photos(self.home, kept_files, session_id=self.session_id)
         else:
             targets = candidates
         errors: list[str] = []
@@ -3936,6 +3939,265 @@ SCREENSHOT_MAX_BYTES = 25 * 1000 * 1000
 _ZIP_EOCD_BYTES = 22
 # 65,535 件以上で ZIP64 EOCD (+76 バイト) が付与されるのを避けるための 1 バッチ上限
 _ZIP_MAX_ENTRIES_NO_ZIP64 = 65534
+UNSENT_PHOTOS_FILE = "unsent_photos.json"
+UNSENT_PHOTO_RETENTION_DAYS = 7
+PENDING_FINISHED_FILE = "pending_finished.json"
+
+
+def _write_json_atomic(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _file_created_at_ns(st: os.stat_result) -> int:
+    return getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+
+
+def _load_unsent_photo_records(home: Path) -> list[dict]:
+    path = home / UNSENT_PHOTOS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("未送信写真の記録を読めません: %s", exc)
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict) and isinstance(item.get("path"), str)]
+
+
+def _save_unsent_photo_records(home: Path, records: list[dict]) -> None:
+    path = home / UNSENT_PHOTOS_FILE
+    if not records:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        _write_json_atomic(path, records)
+    except OSError as exc:
+        log.warning("未送信写真の記録を保存できません: %s", exc)
+
+
+def _unsent_entry_matches(entry: dict, path: Path, *, allow_cloud_sync: bool = False) -> bool:
+    """記録しておいた「その貸し出しで撮られた写真」と厳密に一致するか。迷う写真は False。"""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        if path.suffix.lower() not in SCREENSHOT_EXTENSIONS:
+            return False
+        if not allow_cloud_sync and cloud_sync_root_of(path):
+            return False
+        st = path.stat()
+        return (
+            st.st_size == int(entry["size"])
+            and st.st_mtime_ns == int(entry["mtime_ns"])
+            and _file_created_at_ns(st) == int(entry["ctime_ns"])
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def record_unsent_photos(
+    home: Path,
+    paths: Iterable[Path],
+    session_id: str,
+    now: float | None = None,
+    retention_days: int = UNSENT_PHOTO_RETENTION_DAYS,
+) -> int:
+    """送れずに残った「この貸し出しの写真」だけを指紋付きで記録する (7 日後に自動削除するため)。"""
+    ts = time.time() if now is None else now
+    expires_at = ts + retention_days * 86400
+    records = _load_unsent_photo_records(home)
+    existing_keys = {
+        (str(r.get("path", "")).lower(), r.get("size"), r.get("mtime_ns"), r.get("ctime_ns"))
+        for r in records
+    }
+    added = 0
+    for p in paths:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            if p.suffix.lower() not in SCREENSHOT_EXTENSIONS:
+                continue
+            resolved = str(p.resolve())
+            st = p.stat()
+        except OSError:
+            continue
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        ctime_ns = _file_created_at_ns(st)
+        key = (resolved.lower(), size, mtime_ns, ctime_ns)
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        records.append({
+            "path": resolved,
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "ctime_ns": ctime_ns,
+            "session_id": session_id,
+            "recorded_at": ts,
+            "expires_at": expires_at,
+        })
+        added += 1
+    if added:
+        _save_unsent_photo_records(home, records)
+    return added
+
+
+def purge_expired_unsent_photos(home: Path, now: float | None = None, dry_run: bool = False) -> int:
+    """記録しておいた未送信写真のうち、7 日を過ぎたものだけを安全に削除する。
+
+    サイズ・更新時刻・作成時刻が記録と完全一致する通常画像だけを対象にし、
+    書き換え・差し替え・シンボリックリンク・クラウド同期フォルダ等、迷う写真は絶対に消さない。
+    """
+    path = home / UNSENT_PHOTOS_FILE
+    if not path.exists():
+        return 0
+    records = _load_unsent_photo_records(home)
+    if not records:
+        path.unlink(missing_ok=True)
+        return 0
+    ts = time.time() if now is None else now
+    kept: list[dict] = []
+    deleted = 0
+    changed = False
+    for entry in records:
+        p = Path(entry["path"])
+        try:
+            expires_at = float(entry["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            changed = True
+            continue
+        if not p.exists():
+            changed = True
+            continue
+        if ts >= expires_at:
+            if not _unsent_entry_matches(entry, p, allow_cloud_sync=False):
+                log.info("記録と一致しないか削除対象外のため残します (記録のみ解除): %s", p.name)
+                changed = True
+                continue
+            if dry_run:
+                log.info("[dry-run] 期限切れの未送信写真を削除対象: %s", p)
+                kept.append(entry)
+                continue
+            try:
+                p.chmod(stat.S_IWRITE | stat.S_IREAD)
+                p.unlink(missing_ok=True)
+                deleted += 1
+                changed = True
+            except OSError as exc:
+                log.warning("期限切れの未送信写真を削除できませんでした: %s: %s", p.name, exc)
+                kept.append(entry)
+        else:
+            if _unsent_entry_matches(entry, p, allow_cloud_sync=True):
+                kept.append(entry)
+            else:
+                changed = True
+    if changed:
+        _save_unsent_photo_records(home, kept)
+    if deleted:
+        log.info("保存期限を過ぎた未送信写真を %d 枚削除しました", deleted)
+    return deleted
+
+
+def unsent_photos_summary(home: Path, now: float | None = None) -> dict:
+    """PC に残っている未送信写真の枚数と自動削除予定日を返す (ファイル名・中身は返さない)。"""
+    records = _load_unsent_photo_records(home)
+    if not records:
+        return {"count": 0, "earliest_expires_at": None, "latest_expires_at": None}
+    valid_expires: list[float] = []
+    for entry in records:
+        p = Path(entry["path"])
+        if not _unsent_entry_matches(entry, p, allow_cloud_sync=True):
+            continue
+        try:
+            valid_expires.append(float(entry["expires_at"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not valid_expires:
+        return {"count": 0, "earliest_expires_at": None, "latest_expires_at": None}
+    return {
+        "count": len(valid_expires),
+        "earliest_expires_at": min(valid_expires),
+        "latest_expires_at": max(valid_expires),
+    }
+
+
+def load_pending_finished(home: Path) -> list[dict]:
+    path = home / PENDING_FINISHED_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("未達の終了報告を読めません: %s", exc)
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        item for item in data
+        if isinstance(item, dict) and isinstance(item.get("booking_id"), int) and isinstance(item.get("report"), dict)
+    ]
+
+
+def save_pending_finished(home: Path, booking_id: int, report: dict) -> None:
+    entries = [e for e in load_pending_finished(home) if e.get("booking_id") != booking_id]
+    entries.append({"booking_id": int(booking_id), "report": report, "saved_at": time.time()})
+    try:
+        _write_json_atomic(home / PENDING_FINISHED_FILE, entries)
+    except OSError as exc:
+        log.warning("未達の終了報告を保存できません: booking=%s: %s", booking_id, exc)
+
+
+def remove_pending_finished(home: Path, booking_id: int) -> None:
+    path = home / PENDING_FINISHED_FILE
+    if not path.exists():
+        return
+    entries = [e for e in load_pending_finished(home) if e.get("booking_id") != booking_id]
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        _write_json_atomic(path, entries)
+    except OSError as exc:
+        log.warning("未達の終了報告を更新できません: %s", exc)
+
+
+def send_or_queue_finished(client: "ServerClient", home: Path, booking_id: int, report: dict) -> bool:
+    """終了報告を送り、届かなければ再送キューに保存する (再起動や非常停止のあとも再送するため)。"""
+    if client.finished(booking_id, report):
+        remove_pending_finished(home, booking_id)
+        return True
+    save_pending_finished(home, booking_id, report)
+    log.warning("終了報告を保留しました (再接続時に再送します): booking=%s", booking_id)
+    return False
+
+
+def flush_pending_finished(client: "ServerClient", home: Path) -> int:
+    """保留中の /finished をサーバーへ送り直す。送れた件数を返す。"""
+    entries = load_pending_finished(home)
+    if not entries:
+        return 0
+    sent = 0
+    for entry in entries:
+        booking_id = int(entry["booking_id"])
+        report = entry["report"]
+        try:
+            ok = (
+                client.finished(booking_id, report, attempts=1)
+                if isinstance(client, ServerClient)
+                else client.finished(booking_id, report)
+            )
+        except AuthError:
+            raise
+        if ok:
+            remove_pending_finished(home, booking_id)
+            sent += 1
+            log.info("保留していた終了報告を送信しました: booking=%s", booking_id)
+    return sent
 
 
 def screenshot_dir(cfg: AgentConfig) -> Path | None:
@@ -4256,6 +4518,9 @@ def deliver_screenshots(
     failed_count = 0
     attempted_any = False
     hit_server_limit = False
+    server_append_supported: bool | None = None
+    unsupported_append = False
+    pending_recompress_notes: list[str] = []
     for index, batch in enumerate(
         _iter_screenshot_batches_from_files(directory, files, max_bytes, skipped),
         start=1,
@@ -4264,16 +4529,42 @@ def deliver_screenshots(
         if not batch.data or not count:
             continue
         append = attempted_any
+        # 2 回目を送る前に、1 回目の応答でサーバーが追記 (append) に対応しているか確かめる。
+        # 古いサーバーは append=1 を無視して 1 回目を上書きするため、未対応なら 2 回目を送らず全写真を残す。
+        if append and server_append_supported is False:
+            unsupported_append = True
+            agent.delivered_photos.clear()
+            pending_recompress_notes.clear()
+            sent_count = 0
+            failed_count = max(0, len(files) - len(skipped))
+            break
         attempted_any = True
         log.info(
             "スクリーンショット %d 回目 (%d 枚, %d KB) を借り手に送信します",
             index, count, len(batch.data) // 1024,
         )
         if client.upload_screenshots(booking_id, batch.data, count, append=append):
+            batch_append_ok = bool(getattr(client, "last_upload_append_supported", False))
+            if not append:
+                server_append_supported = batch_append_ok
+            elif not batch_append_ok:
+                unsupported_append = True
+                agent.delivered_photos.clear()
+                pending_recompress_notes.clear()
+                sent_count = 0
+                failed_count = max(0, len(files) - len(skipped))
+                break
             sent_count += count
             agent.delivered_photos.update(p.resolve() for p in batch.paths)
-            agent.warnings.extend(batch.recompressed_notes)
+            pending_recompress_notes.extend(batch.recompressed_notes)
         else:
+            if getattr(client, "last_upload_append_rejected", False):
+                unsupported_append = True
+                agent.delivered_photos.clear()
+                pending_recompress_notes.clear()
+                sent_count = 0
+                failed_count = max(0, len(files) - len(skipped))
+                break
             failed_count += count
             if getattr(client, "last_upload_too_large", False):
                 hit_server_limit = True
@@ -4281,11 +4572,20 @@ def deliver_screenshots(
                 failed_count += remaining_unprocessed
                 break
 
+    if not unsupported_append:
+        agent.warnings.extend(pending_recompress_notes)
     if skipped:
         agent.warnings.append(
             f"1 枚で容量の上限を超え、圧縮しても収まらなかったため {len(skipped)} 枚は送信しませんでした (PC に残しています)"
         )
-    if failed_count == 0 and sent_count > 0:
+    if unsupported_append:
+        msg = (
+            f"サーバーが写真の分割送信に対応していないため、上書きを防ぐ目的で送信を止め、"
+            f"スクリーンショット {failed_count} 枚をすべて PC に残しています"
+        )
+        log.error(msg)
+        agent.warnings.append(msg)
+    elif failed_count == 0 and sent_count > 0:
         log.info("スクリーンショット %d 枚を送信しました", sent_count)
     elif failed_count > 0:
         deliverable_total = sent_count + failed_count
@@ -4547,11 +4847,13 @@ class ServerClient:
         self.token = token
         self.timeout = timeout
         self.last_upload_too_large = False
+        self.last_upload_append_supported = False
+        self.last_upload_append_rejected = False
 
     def _request(
         self, method: str, path: str, body: dict | None = None,
         raw: bytes | None = None, content_type: str = "application/json", timeout: float | None = None,
-        error_body: bool = False, return_413: bool = False,
+        error_body: bool = False, return_413: bool = False, return_404: bool = False,
     ) -> dict | None:
         data = raw if raw is not None else (
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -4583,6 +4885,8 @@ class ServerClient:
                     return {"error": str(detail.get("error") or detail.get("detail") or f"エラー {exc.code}")}
             if exc.code == 413 and return_413:
                 return {"too_large": True}
+            if exc.code == 404 and return_404:
+                return {"not_found": True}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("サーバーに接続できません: %s", exc)
         return None
@@ -4633,8 +4937,16 @@ class ServerClient:
         """予約の状態と、借り手が「VRChat を起動」を押した時刻 (launch_request)。"""
         return self._request("GET", f"/api/agent/bookings/{booking_id}")
 
-    def started(self, booking_id: int) -> None:
-        self._request("POST", f"/api/agent/bookings/{booking_id}/started", {})
+    def started(self, booking_id: int) -> bool:
+        delay = 1.0
+        for attempt in range(3):
+            if self._request("POST", f"/api/agent/bookings/{booking_id}/started", {}) is not None:
+                return True
+            if attempt < 2:
+                time.sleep(delay)
+                delay *= 2
+        log.warning("開始報告を送れませんでした: booking=%s", booking_id)
+        return False
 
     def report_problem(self, booking_id: int, message: str) -> None:
         """起動の問題を予約サイトに知らせる (空文字は「直った」)。予約ページと管理画面に出る。"""
@@ -4651,6 +4963,8 @@ class ServerClient:
 
     def upload_screenshots(self, booking_id: int, data: bytes, count: int, append: bool = False) -> bool:
         self.last_upload_too_large = False
+        self.last_upload_append_supported = False
+        self.last_upload_append_rejected = False
         query = f"count={count}&append=1" if append else f"count={count}"
         delay = 2.0
         for attempt in range(3):
@@ -4664,20 +4978,33 @@ class ServerClient:
                 if resp.get("too_large"):
                     self.last_upload_too_large = True
                     return False
+                self.last_upload_append_supported = bool(resp.get("append_supported"))
+                if append and not self.last_upload_append_supported:
+                    self.last_upload_append_rejected = True
+                    log.error("サーバーが写真の分割追記 (append) に対応していません: booking=%s", booking_id)
+                    return False
                 return True
             if attempt < 2:
                 time.sleep(delay)
                 delay *= 2
         return False
 
-    def finished(self, booking_id: int, report: dict) -> bool:
+    def finished(self, booking_id: int, report: dict, attempts: int = 4) -> bool:
         delay = 2.0
-        for _ in range(4):
-            if self._request("POST", f"/api/agent/bookings/{booking_id}/finished", report) is not None:
+        for attempt in range(max(1, attempts)):
+            resp = self._request(
+                "POST",
+                f"/api/agent/bookings/{booking_id}/finished",
+                report,
+                return_404=True,
+            )
+            if resp is not None:
+                if resp.get("not_found"):
+                    log.warning("終了報告の対象予約が見つからないため再送を打ち切ります: booking=%s", booking_id)
                 return True
-            time.sleep(delay)
-            delay *= 2
-        # 届かなくても、サーバーは次回のポーリングで cleanup を指示してくるので再送される
+            if attempt < attempts - 1:
+                time.sleep(delay)
+                delay *= 2
         log.error("終了報告を送れませんでした: booking=%s", booking_id)
         return False
 
@@ -4721,7 +5048,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
             agent.cleanup_session()
         finally:
             STATUS.state, STATUS.booking_id = "idle", None  # 報告の前に幕を消す
-        client.finished(booking_id, agent.build_report())
+        send_or_queue_finished(client, home, booking_id, agent.build_report())
         return False
 
     if action != "start":
@@ -4750,7 +5077,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         agent.end_reason = "vpn_down"
         agent.errors.append("VPN が無効なため開始できませんでした")
         agent.cleanup_session()
-        client.finished(booking_id, agent.build_report())
+        send_or_queue_finished(client, home, booking_id, agent.build_report())
         return False
 
     STATUS.set_emergency(False)
@@ -4770,7 +5097,7 @@ def run_server_job(job: dict, cfg: AgentConfig, client: ServerClient, home: Path
         # 片づけが終わったらすぐ幕を消す (予約サイトへの報告は通信が悪いと時間がかかるので、その前に)
         STATUS.state, STATUS.booking_id, STATUS.session_ends_at = "idle", None, None
         STATUS.session_warning = ""
-    client.finished(booking_id, agent.build_report())
+    send_or_queue_finished(client, home, booking_id, agent.build_report())
     if agent.emergency:
         # 非常停止のあとは、同じ予約をすぐ始め直さないよう、受付をやめる (貸し手アプリで始め直す)
         log.warning("非常停止したので、予約の受付をやめます")
@@ -4932,13 +5259,17 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
     # 前回が途中で止まっていても、タスクマネージャー・explorer.exe 等を止めたままにしない
     for problem in recover_lockdown(home, dry_run=cfg.dry_run):
         log.warning("起動時の回復で問題: %s", problem)
+    purge_expired_unsent_photos(home, dry_run=cfg.dry_run)
     install_console_handler()
     specs_sent = False
     if cfg.ai_share:
         threading.Thread(target=ai_worker, args=(client, stop, cfg.ai_model),
                          name="ai-worker", daemon=True).start()
     try:
+        flush_pending_finished(client, home)
         while not stop.is_set():
+            purge_expired_unsent_photos(home, dry_run=cfg.dry_run)
+            flush_pending_finished(client, home)
             job = client.poll()
             STATUS.last_poll_at = dt.datetime.now()
             STATUS.state = "unreachable" if job is None else "idle"

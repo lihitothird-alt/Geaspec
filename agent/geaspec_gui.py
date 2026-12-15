@@ -729,6 +729,8 @@ class AgentController:
         self._duplicate_agent = False
         self._is_admin: bool | None = None
         self._ac_sleep_seconds: int | None = None
+        self._pending_finished_checked_at = -1e9
+        self._pending_finished_thread: threading.Thread | None = None
         self.reload()
 
     def close(self) -> None:
@@ -1128,6 +1130,50 @@ class AgentController:
         if self._duplicate_agent:
             items.append((DUPLICATE_AGENT_LABEL, "ng", "普段のユーザー側を終了・アンインストールしてください"))
         return items
+
+    def unsent_photos_notice(self, now: float | None = None) -> str:
+        """送れずに PC に残っている借り手の写真の枚数と自動削除予定日 (ファイル名・中身は出さない)。"""
+        h.purge_expired_unsent_photos(self.home, now=now, dry_run=self.cfg.dry_run)
+        summary = h.unsent_photos_summary(self.home, now=now)
+        count = int(summary.get("count") or 0)
+        if count <= 0:
+            return ""
+        earliest = summary.get("earliest_expires_at")
+        latest = summary.get("latest_expires_at")
+        if earliest is None or latest is None:
+            return ""
+        d1 = dt.datetime.fromtimestamp(float(earliest)).strftime("%Y/%m/%d")
+        d2 = dt.datetime.fromtimestamp(float(latest)).strftime("%Y/%m/%d")
+        when = d1 if d1 == d2 else f"{d1}〜{d2}"
+        return (
+            f"送れなかった借り手の写真が {count} 枚この PC に残っています"
+            f"（{when} に自動で削除されます）。プライバシー保護のため中身は開かずにそのままお待ちください"
+        )
+
+    def retry_pending_finished_if_needed(self, min_interval: float = 30.0) -> None:
+        """非常停止などで待機が止まっている間も、未達の終了報告だけ裏で再送する。"""
+        if self.running() or self.needs_setup():
+            return
+        if not (self.home / h.PENDING_FINISHED_FILE).exists():
+            return
+        now_mono = time.monotonic()
+        if now_mono - self._pending_finished_checked_at < min_interval:
+            return
+        if self._pending_finished_thread and self._pending_finished_thread.is_alive():
+            return
+        self._pending_finished_checked_at = now_mono
+        client = h.ServerClient(self.server, self.token)
+
+        def run() -> None:
+            try:
+                h.flush_pending_finished(client, self.home)
+            except Exception:  # noqa: BLE001 - 次回また試す
+                pass
+
+        self._pending_finished_thread = threading.Thread(
+            target=run, name="geaspec-pending-finished", daemon=True
+        )
+        self._pending_finished_thread.start()
 
     def session_warning(self) -> str:
         """利用中の注意 (Tailscale 未接続など)。なければ空。"""
@@ -2254,6 +2300,12 @@ class HomeView:
             anchor="w", justify="left", wraplength=480,
         )
         self.session_warn_label.pack(fill="x", padx=10, pady=8)
+        self.unsent_photos_frame = tk.Frame(hero, bg=COLORS["warn_bg"], highlightbackground=COLORS["warn"], highlightthickness=1)
+        self.unsent_photos_label = tk.Label(
+            self.unsent_photos_frame, text="", font=window.font_small, fg=COLORS["ink"], bg=COLORS["warn_bg"],
+            anchor="w", justify="left", wraplength=480,
+        )
+        self.unsent_photos_label.pack(fill="x", padx=10, pady=8)
 
         # --- 次の人の Meta ユーザー名 (予約があるときだけ出す。Streamer の設定ファイル等は書き換えない) ---
         vd = self.vd_card = tk.Frame(self.main, bg=COLORS["card"], highlightbackground=COLORS["warn"],
@@ -2477,6 +2529,14 @@ class HomeView:
                 self.session_warn_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
         elif self.session_warn_frame.winfo_ismapped():
             self.session_warn_frame.pack_forget()
+        unsent_notice = c.unsent_photos_notice()
+        if unsent_notice:
+            self.unsent_photos_label.configure(text=nbsp("⚠ " + unsent_notice))
+            if not self.unsent_photos_frame.winfo_ismapped():
+                self.unsent_photos_frame.pack(fill="x", padx=(40, 18), pady=(0, 14))
+        elif self.unsent_photos_frame.winfo_ismapped():
+            self.unsent_photos_frame.pack_forget()
+        c.retry_pending_finished_if_needed()
         self.menu.entryconfigure(self.cleanup_index, state="disabled" if c.in_session() else "normal")
         busy = h.STATUS.state in ("session", "cleaning")
         self.web_button.configure(text="予約を Web で見る" if busy else "貸し出す時間を決める（Web サイト）",

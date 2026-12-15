@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 import time
 import zipfile
 import zlib
@@ -548,6 +549,8 @@ def agent_poll(db: Session, host: Host, now: dt.datetime, lead_seconds: int, vpn
 
 SCREENSHOT_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 _ZIP_COPY_CHUNK = 64 * 1024
+# /finished が不達のままでも、貸し出し終了時刻と最後の写真受信の両方からこの時間たてば公開する
+SCREENSHOT_FALLBACK_GRACE = dt.timedelta(minutes=30)
 
 
 class ScreenshotUploadError(Exception):
@@ -567,17 +570,48 @@ def _valid_screenshot_member(name: str) -> bool:
     return name.lower().endswith(SCREENSHOT_IMAGE_EXTENSIONS)
 
 
-def booking_accepts_screenshots(booking: Booking | None) -> bool:
+def screenshots_ready_by_fallback(booking: Booking | None, now: dt.datetime) -> bool:
+    """/finished が未達でも、貸し出し終了時刻と最後の写真受信から一定時間 (30 分) 経過していれば公開する。"""
+    if booking is None or booking.finished_at is not None:
+        return False
+    if booking.status in (BookingStatus.CANCELLED, BookingStatus.EXPIRED, BookingStatus.PENDING_PAYMENT):
+        return False
+    if not booking.screenshots_file or not booking.screenshots_updated_at:
+        return False
+    ready_at = max(booking.slot.end_at, booking.screenshots_updated_at) + SCREENSHOT_FALLBACK_GRACE
+    return now >= ready_at
+
+
+def booking_accepts_screenshots(booking: Booking | None, now: dt.datetime) -> bool:
     """スクリーンショットのアップロード・追記を受け付けられる予約か。
 
-    利用開始済み (ACTIVE、または借り手途中終了後の COMPLETED) かつ /finished 前の予約だけ許可する。
-    未開始・終了済み・キャンセル済み・期限切れは拒否する。
+    利用開始済み (ACTIVE、借り手途中終了後の COMPLETED、または開始時刻を過ぎた CONFIRMED) かつ
+    /finished 前で、自動公開逃げ道にもまだ入っていない予約だけ許可する。
     """
-    return bool(
-        booking is not None
-        and booking.finished_at is None
-        and booking.status in (BookingStatus.ACTIVE, BookingStatus.COMPLETED)
-    )
+    if booking is None or booking.finished_at is not None:
+        return False
+    if screenshots_ready_by_fallback(booking, now):
+        return False
+    if booking.status in (BookingStatus.ACTIVE, BookingStatus.COMPLETED):
+        return True
+    return booking.status == BookingStatus.CONFIRMED and booking.slot.start_at <= now
+
+
+def _unlock_and_close_lock_file(fp) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        fp.close()
 
 
 class ScreenshotFileLock:
@@ -588,56 +622,105 @@ class ScreenshotFileLock:
         lock_dir.mkdir(parents=True, exist_ok=True)
         self.path = lock_dir / f"booking-{booking_id}.lock"
         self.timeout = timeout
+        self._state_lock = threading.Lock()
         self._fp = None
+        self._cancelled = False
 
     def acquire(self) -> None:
-        fp = self.path.open("a+b")
-        try:
-            fp.seek(0, os.SEEK_END)
-            if fp.tell() == 0:
-                fp.write(b"\0")
-                fp.flush()
-            deadline = time.monotonic() + self.timeout
-            while True:
-                try:
-                    if sys.platform == "win32":
-                        import msvcrt
-
-                        fp.seek(0)
-                        msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self._fp = fp
+        deadline = time.monotonic() + self.timeout
+        while True:
+            with self._state_lock:
+                if self._cancelled:
                     return
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise ScreenshotUploadError(503, "screenshot lock busy")
-                    time.sleep(0.02)
-        except BaseException:
-            fp.close()
-            raise
+            fp = self.path.open("a+b")
+            try:
+                fp.seek(0, os.SEEK_END)
+                if fp.tell() == 0:
+                    fp.write(b"\0")
+                    fp.flush()
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fp.seek(0)
+                    msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # 期限切れ掃除による unlink と競合して別 inode を掴まないよう検証する
+                    try:
+                        same_inode = os.fstat(fp.fileno()).st_ino == os.stat(self.path).st_ino
+                    except FileNotFoundError:
+                        same_inode = False
+                    if not same_inode:
+                        _unlock_and_close_lock_file(fp)
+                        continue
+            except OSError:
+                fp.close()
+                if time.monotonic() >= deadline:
+                    raise ScreenshotUploadError(503, "screenshot lock busy")
+                time.sleep(0.02)
+                continue
+            except BaseException:
+                fp.close()
+                raise
+
+            with self._state_lock:
+                if self._cancelled:
+                    _unlock_and_close_lock_file(fp)
+                    return
+                self._fp = fp
+                return
 
     def release(self) -> None:
-        fp = self._fp
-        self._fp = None
-        if fp is None:
-            return
-        try:
-            if sys.platform == "win32":
-                import msvcrt
+        with self._state_lock:
+            self._cancelled = True
+            fp = self._fp
+            self._fp = None
+        if fp is not None:
+            _unlock_and_close_lock_file(fp)
 
-                fp.seek(0)
-                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
 
-                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
+def cleanup_booking_lock(media_root: Path, booking_id: int) -> bool:
+    """使用中でない期限切れ予約のロックファイルだけを安全に削除する。"""
+    lock_path = media_root / ".locks" / f"booking-{booking_id}.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        fp = lock_path.open("r+b")
+    except OSError:
+        return False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            _unlock_and_close_lock_file(fp)
+            fp = None
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        else:
+            import fcntl
+
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if os.fstat(fp.fileno()).st_ino == os.stat(lock_path).st_ino:
+                    lock_path.unlink(missing_ok=True)
+                    return True
+            except FileNotFoundError:
+                return False
+            finally:
+                _unlock_and_close_lock_file(fp)
+                fp = None
+            return False
+    except OSError:
+        if fp is not None:
             fp.close()
+        return False
 
 
 def validate_screenshot_zip(path: Path) -> list[zipfile.ZipInfo]:
@@ -725,11 +808,13 @@ def merge_screenshot_zips(
 def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) -> bool:
     """借り手がスクリーンショット zip をダウンロードできる状態か。
 
-    /finished 完了後 (finished_at あり) のみ公開することで、分割送信中の不完全な zip 公開と
-    マージ時の旧ファイル削除との競合を防ぐ。
+    原則 /finished 完了後 (finished_at あり) のみ公開する。
+    /finished が届かなかった場合でも、貸し出し終了時刻と最終写真受信の両方から
+    30 分経過していれば受け取れるようにする (その時点で追記も 409 で締め切る)。
     """
+    ready = booking.finished_at is not None or screenshots_ready_by_fallback(booking, now)
     return bool(
-        booking.finished_at is not None
+        ready
         and booking.screenshots_file
         and booking.screenshots_expires_at
         and booking.screenshots_expires_at > now
@@ -738,7 +823,7 @@ def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) 
 
 
 def purge_expired_screenshots(db: Session, media_root: Path, now: dt.datetime) -> int:
-    """保存期間を過ぎたスクリーンショットを削除する。"""
+    """保存期間を過ぎたスクリーンショットと、使用中でないロックファイルを削除する。"""
     expired = db.scalars(
         select(Booking).where(Booking.screenshots_file != "", Booking.screenshots_expires_at <= now)
     ).all()
@@ -749,6 +834,7 @@ def purge_expired_screenshots(db: Session, media_root: Path, now: dt.datetime) -
             log.exception("スクリーンショットを削除できません: booking=%s", b.id)
             continue
         b.screenshots_file = ""
+        cleanup_booking_lock(media_root, b.id)
     if expired:
         db.commit()
         log.info("期限切れのスクリーンショットを %d 件削除しました", len(expired))

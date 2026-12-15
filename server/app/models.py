@@ -182,6 +182,8 @@ class Booking(Base):
     screenshots_file: Mapped[str] = mapped_column(String(255), default="")
     screenshots_count: Mapped[int] = mapped_column(default=0)
     screenshots_expires_at: Mapped[dt.datetime | None] = mapped_column(default=None)
+    # 最後にスクリーンショットを受信した時刻 (/finished 不達時の 30 分逃げ道判定に使う)
+    screenshots_updated_at: Mapped[dt.datetime | None] = mapped_column(default=None)
     # 予約時の借り手の Meta (Quest) ユーザー名。Virtual Desktop Streamer の設定に使う
     meta_username: Mapped[str] = mapped_column(String(64), default="")
     # 貸し手が Virtual Desktop Streamer に借り手の Meta ユーザー名を貼り終わって「準備済み」にした時刻
