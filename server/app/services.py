@@ -5,7 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-from pathlib import Path
+import shutil
+import zipfile
+import zlib
+from pathlib import Path, PurePosixPath
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -539,6 +542,106 @@ def agent_poll(db: Session, host: Host, now: dt.datetime, lead_seconds: int, vpn
 
 
 # --- スクリーンショット ---------------------------------------------------
+
+SCREENSHOT_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+_ZIP_COPY_CHUNK = 64 * 1024
+
+
+class ScreenshotUploadError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _valid_screenshot_member(name: str) -> bool:
+    if not name or name.startswith(("/", "\\")):
+        return False
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return False
+    return name.lower().endswith(SCREENSHOT_IMAGE_EXTENSIONS)
+
+
+def validate_screenshot_zip(path: Path) -> list[zipfile.ZipInfo]:
+    """アップロードされた zip が画像だけを含む有効な zip か検証し、画像エントリ一覧を返す。"""
+    if not zipfile.is_zipfile(path):
+        raise ScreenshotUploadError(400, "not a zip file")
+    try:
+        with zipfile.ZipFile(path) as zf:
+            entries = [info for info in zf.infolist() if not info.is_dir()]
+            if not entries or any(not _valid_screenshot_member(info.filename) for info in entries):
+                raise ScreenshotUploadError(400, "zip must contain only images")
+            return entries
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        raise ScreenshotUploadError(400, "not a zip file") from exc
+
+
+def merge_screenshot_zips(
+    existing_path: Path,
+    incoming_path: Path,
+    merged_path: Path,
+    limit: int,
+) -> tuple[Path, int, bool]:
+    """既存の zip に新しい zip の画像を追加した zip を作る。
+
+    戻り値: (保存する zip のパス, 合計の枚数, 新しいファイルを作ったか)
+    同名の画像がすでに入っている場合は重複追加しない (リトライ時のべき等性)。
+    上限を超える場合は merged_path を消して 413 エラーを投げる (existing_path は壊さない)。
+    """
+    entries = validate_screenshot_zip(incoming_path)
+    try:
+        with zipfile.ZipFile(existing_path) as existing_zf:
+            existing_names = {info.filename for info in existing_zf.infolist() if not info.is_dir()}
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ScreenshotUploadError(500, "existing zip is unreadable") from exc
+
+    new_entries: list[zipfile.ZipInfo] = []
+    seen_new: set[str] = set()
+    for info in entries:
+        if info.filename not in existing_names and info.filename not in seen_new:
+            seen_new.add(info.filename)
+            new_entries.append(info)
+
+    if not new_entries:
+        return existing_path, len(existing_names), False
+
+    old_size = existing_path.stat().st_size
+    if old_size > limit:
+        raise ScreenshotUploadError(413, "too large")
+
+    shutil.copyfile(existing_path, merged_path)
+    running_bytes = old_size
+    try:
+        with zipfile.ZipFile(incoming_path) as src, zipfile.ZipFile(
+            merged_path, "a", compression=zipfile.ZIP_STORED
+        ) as dst:
+            for info in new_entries:
+                running_bytes += 76 + 2 * len(info.filename.encode("utf-8"))
+                if running_bytes > limit:
+                    raise ScreenshotUploadError(413, "too large")
+                date_time = info.date_time if info.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                dest_info = zipfile.ZipInfo(info.filename, date_time=date_time)
+                dest_info.compress_type = zipfile.ZIP_STORED
+                with src.open(info) as reader, dst.open(dest_info, "w") as writer:
+                    while chunk := reader.read(_ZIP_COPY_CHUNK):
+                        running_bytes += len(chunk)
+                        if running_bytes > limit:
+                            raise ScreenshotUploadError(413, "too large")
+                        writer.write(chunk)
+        if merged_path.stat().st_size > limit:
+            raise ScreenshotUploadError(413, "too large")
+    except ScreenshotUploadError:
+        merged_path.unlink(missing_ok=True)
+        raise
+    except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+        merged_path.unlink(missing_ok=True)
+        raise ScreenshotUploadError(400, "not a zip file") from exc
+    except BaseException:
+        merged_path.unlink(missing_ok=True)
+        raise
+
+    return merged_path, len(existing_names) + len(new_entries), True
 
 
 def screenshots_available(booking: Booking, media_root: Path, now: dt.datetime) -> bool:

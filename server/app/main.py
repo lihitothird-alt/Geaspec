@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import weakref
 import zipfile
 from pathlib import Path
 from typing import Iterator
@@ -99,6 +100,7 @@ def create_app(
     vr_host = urlsplit(settings.vr_base_url).hostname if settings.vr_base_url else None
     # パスワードの再設定メールを最後に送った時刻 (ユーザー番号ごと)
     reset_sent: dict[int, float] = {}
+    screenshot_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
     @app.middleware("http")
     async def force_https(request: Request, call_next):
@@ -2075,39 +2077,73 @@ def create_app(
 
     @app.post("/api/agent/bookings/{booking_id}/screenshots")
     async def agent_screenshots(
-        booking_id: int, request: Request, ctx: tuple[Host, Session] = Depends(agent_host)
+        booking_id: int,
+        request: Request,
+        append: bool = False,
+        ctx: tuple[Host, Session] = Depends(agent_host),
     ):
-        """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。"""
+        """セッション中に撮った写真 (zip) を受け取り、借り手だけがダウンロードできるよう保管する。
+
+        append=1 のときは既存の zip に追加する (上限を超える分を分割して送るため)。
+        """
         booking = agent_booking(booking_id, ctx)
         db = ctx[1]
         limit = settings.screenshot_max_mb * 1024 * 1024
-        name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
-        path = media_root / name
+        incoming_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
+        incoming_path = media_root / incoming_name
+        merged_path: Path | None = None
+        committed = False
         size = 0
         try:
-            with path.open("wb") as f:
+            with incoming_path.open("wb") as f:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(413, "too large")
                     f.write(chunk)
-            if not zipfile.is_zipfile(path):
-                raise HTTPException(400, "not a zip file")
-            with zipfile.ZipFile(path) as zf:
-                names = [n for n in zf.namelist() if not n.endswith("/")]
-            allowed = (".png", ".jpg", ".jpeg", ".webp")
-            if not names or any(not n.lower().endswith(allowed) for n in names):
-                raise HTTPException(400, "zip must contain only images")
+            entries = await asyncio.to_thread(services.validate_screenshot_zip, incoming_path)
+            lock = screenshot_locks.get(booking.id)
+            if lock is None:
+                lock = asyncio.Lock()
+                screenshot_locks[booking.id] = lock
+            async with lock:
+                db.refresh(booking)
+                old_file = booking.screenshots_file
+                old_path = (media_root / old_file) if old_file else None
+                if append and old_path and old_path.is_file():
+                    merged_name = f"screenshots/booking-{booking.id}-{secrets.token_hex(8)}.zip"
+                    merged_path = media_root / merged_name
+                    _, final_count, created_new = await asyncio.to_thread(
+                        services.merge_screenshot_zips, old_path, incoming_path, merged_path, limit
+                    )
+                    final_name = merged_name if created_new else old_file
+                    incoming_path.unlink(missing_ok=True)
+                else:
+                    final_name = incoming_name
+                    final_count = len({info.filename for info in entries})
+                booking.screenshots_file = final_name
+                booking.screenshots_count = final_count
+                booking.screenshots_expires_at = clock.utcnow() + dt.timedelta(days=settings.screenshot_days)
+                db.commit()
+                committed = True
+                if old_file and old_file != final_name:
+                    try:
+                        (media_root / old_file).unlink(missing_ok=True)
+                    except OSError:
+                        log.warning("古いスクリーンショット zip を削除できませんでした: %s", old_file)
+                return {"ok": True, "count": final_count}
+        except services.ScreenshotUploadError as exc:
+            if not committed:
+                incoming_path.unlink(missing_ok=True)
+                if merged_path is not None:
+                    merged_path.unlink(missing_ok=True)
+            raise HTTPException(exc.status_code, exc.detail) from exc
         except BaseException:
-            path.unlink(missing_ok=True)
+            if not committed:
+                incoming_path.unlink(missing_ok=True)
+                if merged_path is not None:
+                    merged_path.unlink(missing_ok=True)
             raise
-        if booking.screenshots_file:
-            (media_root / booking.screenshots_file).unlink(missing_ok=True)
-        booking.screenshots_file = name
-        booking.screenshots_count = len(names)
-        booking.screenshots_expires_at = clock.utcnow() + dt.timedelta(days=settings.screenshot_days)
-        db.commit()
-        return {"ok": True, "count": len(names)}
 
     @app.get("/api/agent/bookings/{booking_id}")
     def agent_booking_status(booking_id: int, ctx: tuple[Host, Session] = Depends(agent_host)):

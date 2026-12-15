@@ -3914,9 +3914,9 @@ class HostAgent:
 # ---------------------------------------------------------------------------
 
 SCREENSHOT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
-# 予約サイトの手前 (Cloudflare) が大きい送信を 413 で断るので、1 回分はこれ以下にする。
-# サーバーは送り直すと前の zip を置き換えるので、分割はせず、入らない写真は送らない
+# 予約サイトの手前 (Cloudflare) やメール/送信制限で 413 にならないよう、1 通の zip は 25 MB 以内に分ける
 SCREENSHOT_MAX_BYTES = 25 * 1000 * 1000
+_ZIP_EOCD_BYTES = 22
 
 
 def screenshot_dir(cfg: AgentConfig) -> Path | None:
@@ -3953,33 +3953,228 @@ def session_photos(directory: Path, since: float, until: float | None = None) ->
     return [f for _, f in sorted(found)]
 
 
-def collect_screenshots(directory: Path, since: float, until: float | None = None,
-                        max_bytes: int = SCREENSHOT_MAX_BYTES) -> tuple[bytes | None, int, list[str]]:
-    """今回の写真を zip にまとめる。(zip, 枚数, 警告) を返す。"""
+def _zip_entry_overhead(arcname: str) -> int:
+    """ZIP_STORED の 1 エントリあたりのヘッダ容量 (ローカルヘッダ 30+L + 中央ディレクトリ 46+L)。"""
+    return 76 + 2 * len(arcname.encode("utf-8"))
+
+
+def _zip_date_time(mtime: float) -> tuple[int, int, int, int, int, int]:
+    t = dt.datetime.fromtimestamp(mtime)
+    if t.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+
+def _unique_compressed_arcname(arcname: str, ext: str, used_arcnames: set[str]) -> str:
+    stem = arcname.rsplit(".", 1)[0]
+    candidate = f"{stem}{ext}"
+    if candidate not in used_arcnames:
+        return candidate
+    candidate = f"{stem}_compressed{ext}"
+    if candidate not in used_arcnames:
+        return candidate
+    idx = 2
+    while True:
+        candidate = f"{stem}_compressed_{idx}{ext}"
+        if candidate not in used_arcnames:
+            return candidate
+        idx += 1
+
+
+def _image_has_transparency(img) -> bool:
+    if img.mode in ("RGBA", "LA"):
+        return img.getchannel("A").getextrema()[0] < 255
+    if img.mode == "P" and "transparency" in img.info:
+        return img.convert("RGBA").getchannel("A").getextrema()[0] < 255
+    return False
+
+
+def _shrink_oversized_photo(
+    path: Path,
+    arcname: str,
+    max_bytes: int,
+    used_arcnames: set[str],
+) -> tuple[str, bytes] | None:
+    """1 枚だけで max_bytes を超える写真を、画質を優先しつつ 1 通に収まるサイズへ再圧縮する。
+
+    透過がなければ JPEG、透過があれば WebP に変換する。まず元の解像度のまま品質を段階的に下げ、
+    それでも収まらない場合のみ解像度を段階的に縮小する。開けない・収まらない場合は None を返す。
+    """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+
+    try:
+        with Image.open(path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            try:
+                if _image_has_transparency(img):
+                    fmt, ext, target_mode = "WEBP", ".webp", "RGBA"
+                else:
+                    fmt, ext, target_mode = "JPEG", ".jpg", "RGB"
+                new_arcname = _unique_compressed_arcname(arcname, ext, used_arcnames)
+                max_payload = max_bytes - _ZIP_EOCD_BYTES - _zip_entry_overhead(new_arcname)
+                if max_payload <= 0:
+                    return None
+                work = img.convert(target_mode)
+            finally:
+                if img is not raw_img:
+                    img.close()
+    except Exception as exc:  # noqa: BLE001 - 壊れた画像や DecompressionBombError など
+        log.warning("上限超過の写真を開けませんでした: %s: %s", path.name, exc)
+        return None
+
+    def encode(image, quality: int) -> bytes:
+        buf = io.BytesIO()
+        if fmt == "JPEG":
+            image.save(buf, format="JPEG", quality=quality, optimize=True)
+        else:
+            image.save(buf, format="WEBP", quality=quality)
+        return buf.getvalue()
+
+    try:
+        for quality in (92, 85, 75, 65):
+            encoded = encode(work, quality)
+            if len(encoded) <= max_payload:
+                used_arcnames.add(new_arcname)
+                return new_arcname, encoded
+        width, height = work.size
+        for scale in (0.75, 0.5, 0.35, 0.25, 0.15):
+            new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
+            if (new_w, new_h) == (width, height) or max(new_w, new_h) < 32:
+                continue
+            resized = work.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            try:
+                for quality in (80, 65):
+                    encoded = encode(resized, quality)
+                    if len(encoded) <= max_payload:
+                        used_arcnames.add(new_arcname)
+                        return new_arcname, encoded
+            finally:
+                resized.close()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("上限超過の写真の再圧縮に失敗しました: %s: %s", path.name, exc)
+        return None
+    finally:
+        work.close()
+    return None
+
+
+def plan_screenshot_batches(
+    directory: Path,
+    since: float,
+    until: float | None = None,
+    max_bytes: int = SCREENSHOT_MAX_BYTES,
+) -> tuple[list[list[tuple[str, Path | bytes, float]]], list[str]]:
+    """今回の写真を 1 通 max_bytes 以内のかたまり (zip の設計図) に分ける。
+
+    各要素は (arcname, ファイルパス または 圧縮済みバイト列, mtime)。
+    通常の写真はファイルパスのまま保持し、送信直前に 1 通ずつ zip を作る (メモリ消費を抑えるため)。
+    """
     warnings: list[str] = []
     files = session_photos(directory, since, until)
     if not files:
-        return None, 0, warnings
+        return [], warnings
+
+    used_arcnames = {f.relative_to(directory).as_posix() for f in files}
+    batches: list[list[tuple[str, Path | bytes, float]]] = []
+    current: list[tuple[str, Path | bytes, float]] = []
+    current_zip_size = _ZIP_EOCD_BYTES
+    skipped_oversized = 0
+
+    for f in files:
+        arcname = f.relative_to(directory).as_posix()
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        size, mtime = st.st_size, st.st_mtime
+        single_zip_size = _ZIP_EOCD_BYTES + _zip_entry_overhead(arcname) + size
+        if single_zip_size > max_bytes:
+            shrunk = _shrink_oversized_photo(f, arcname, max_bytes, used_arcnames)
+            if shrunk is None:
+                skipped_oversized += 1
+                log.warning(
+                    "1 枚で上限を超え、圧縮しても収まらないため送信しません: %s (%d KB)",
+                    f.name, size // 1024,
+                )
+                continue
+            item_arcname, payload = shrunk
+            item_source: Path | bytes = payload
+            item_size = len(payload)
+            log.warning(
+                "1 枚で上限を超えたため再圧縮して送信します: %s -> %s (%d KB -> %d KB)",
+                f.name, Path(item_arcname).name, size // 1024, item_size // 1024,
+            )
+            warnings.append(
+                f"{f.name} は 1 枚で上限を超えたため再圧縮して送信しました "
+                f"({size // 1024} KB -> {item_size // 1024} KB)"
+            )
+        else:
+            item_arcname, item_source, item_size = arcname, f, size
+
+        entry_bytes = _zip_entry_overhead(item_arcname) + item_size
+        if current and current_zip_size + entry_bytes > max_bytes:
+            batches.append(current)
+            current = []
+            current_zip_size = _ZIP_EOCD_BYTES
+        current.append((item_arcname, item_source, mtime))
+        current_zip_size += entry_bytes
+
+    if current:
+        batches.append(current)
+    if skipped_oversized:
+        warnings.append(
+            f"1 枚で容量の上限を超え、圧縮しても収まらなかったため {skipped_oversized} 枚は送信しませんでした"
+        )
+    return batches, warnings
+
+
+def _build_screenshot_zip(batch: list[tuple[str, Path | bytes, float]]) -> tuple[bytes | None, int]:
+    """1 回分の写真を ZIP_STORED の zip バイト列にまとめる。"""
     buf = io.BytesIO()
-    total = 0
     count = 0
     # PNG・JPEG はすでに圧縮されているので、zip では圧縮しない (速い)
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-        for f in files:
-            size = f.stat().st_size
-            if total + size > max_bytes:
-                log.warning("容量の上限を超えるため送信しません: %s (%d KB)", f.name, size // 1024)
-                continue
-            zf.write(f, arcname=f.relative_to(directory).as_posix())
-            total += size
-            count += 1
-    if count < len(files):
-        warnings.append(f"容量の上限を超えたため {len(files) - count} 枚は送信しませんでした")
-    return (buf.getvalue() if count else None), count, warnings
+        for arcname, source, mtime in batch:
+            if isinstance(source, bytes):
+                zi = zipfile.ZipInfo(arcname, date_time=_zip_date_time(mtime))
+                zi.compress_type = zipfile.ZIP_STORED
+                zf.writestr(zi, source)
+                count += 1
+            else:
+                try:
+                    zf.write(source, arcname=arcname)
+                    count += 1
+                except OSError as exc:
+                    log.warning("スクリーンショットを読み込めませんでした: %s: %s", source, exc)
+    return (buf.getvalue() if count else None), count
 
 
-def deliver_screenshots(agent: "HostAgent", client: "ServerClient", booking_id: int) -> None:
-    """VRChat を閉じた後・削除する前に、写真をサーバーへ送る。送れなくても削除は続ける。"""
+def collect_screenshot_batches(
+    directory: Path,
+    since: float,
+    until: float | None = None,
+    max_bytes: int = SCREENSHOT_MAX_BYTES,
+) -> tuple[list[tuple[bytes, int]], list[str]]:
+    """今回の写真を 1 通 max_bytes 以内の zip のかたまりに分けて返す。([(zip, 枚数), ...], 警告)。"""
+    planned, warnings = plan_screenshot_batches(directory, since, until, max_bytes=max_bytes)
+    batches: list[tuple[bytes, int]] = []
+    for batch in planned:
+        data, count = _build_screenshot_zip(batch)
+        if data and count:
+            batches.append((data, count))
+    return batches, warnings
+
+
+def deliver_screenshots(
+    agent: "HostAgent",
+    client: "ServerClient",
+    booking_id: int,
+    max_bytes: int = SCREENSHOT_MAX_BYTES,
+) -> None:
+    """VRChat を閉じた後・削除する前に、写真を上限内のかたまりに分けてサーバーへ送る。送れなくても削除は続ける。"""
     if agent.cfg.keep_screenshots:
         return
     directory = screenshot_dir(agent.cfg)
@@ -3989,19 +4184,62 @@ def deliver_screenshots(agent: "HostAgent", client: "ServerClient", booking_id: 
     if window is None:
         log.info("利用が始まった記録がないため、写真は送りません")
         return
-    data, count, warnings = collect_screenshots(directory, *window)
+    planned, warnings = plan_screenshot_batches(directory, *window, max_bytes=max_bytes)
     agent.warnings += warnings
-    if not data:
+    if not planned:
         log.info("送信するスクリーンショットはありません")
         return
+    total_batches = len(planned)
+    total_count = sum(len(b) for b in planned)
     if agent.cfg.dry_run:
-        log.info("[dry-run] スクリーンショット %d 枚を送信 (%d KB)", count, len(data) // 1024)
+        log.info("[dry-run] スクリーンショット %d 枚を送信 (%d 回)", total_count, total_batches)
         return
-    log.info("スクリーンショット %d 枚を借り手に送信します (%d KB)", count, len(data) // 1024)
-    if client.upload_screenshots(booking_id, data, count):
-        log.info("スクリーンショットを送信しました")
-    else:
-        msg = f"スクリーンショット {count} 枚を送信できませんでした (PC からは削除します)"
+    sent_count = 0
+    failed_count = 0
+    attempted_any = False
+    hit_server_limit = False
+    for index, batch in enumerate(planned, start=1):
+        data, count = _build_screenshot_zip(batch)
+        if not data or not count:
+            continue
+        append = attempted_any
+        attempted_any = True
+        if total_batches == 1:
+            log.info("スクリーンショット %d 枚を借り手に送信します (%d KB)", count, len(data) // 1024)
+        else:
+            log.info(
+                "スクリーンショット %d/%d 回目 (%d 枚, %d KB) を借り手に送信します",
+                index, total_batches, count, len(data) // 1024,
+            )
+        if client.upload_screenshots(booking_id, data, count, append=append):
+            sent_count += count
+        else:
+            failed_count += count
+            if getattr(client, "last_upload_too_large", False):
+                hit_server_limit = True
+                failed_count += sum(len(rest) for rest in planned[index:])
+                break
+    if failed_count == 0 and sent_count > 0:
+        log.info("スクリーンショット %d 枚を送信しました", sent_count)
+    elif failed_count > 0:
+        if hit_server_limit:
+            if sent_count > 0:
+                msg = (
+                    f"サーバーの容量上限に達したため、スクリーンショット {total_count} 枚のうち"
+                    f"残り {failed_count} 枚を送信できませんでした ({sent_count} 枚は送信済み・PC からは削除します)"
+                )
+            else:
+                msg = (
+                    f"サーバーの容量上限を超えたため、スクリーンショット {failed_count} 枚を送信できませんでした "
+                    "(PC からは削除します)"
+                )
+        elif sent_count > 0:
+            msg = (
+                f"スクリーンショット {total_count} 枚のうち {failed_count} 枚を送信できませんでした "
+                f"({sent_count} 枚は送信済み・PC からは削除します)"
+            )
+        else:
+            msg = f"スクリーンショット {failed_count} 枚を送信できませんでした (PC からは削除します)"
         log.error(msg)
         agent.warnings.append(msg)
 
@@ -4239,11 +4477,12 @@ class ServerClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.last_upload_too_large = False
 
     def _request(
         self, method: str, path: str, body: dict | None = None,
         raw: bytes | None = None, content_type: str = "application/json", timeout: float | None = None,
-        error_body: bool = False,
+        error_body: bool = False, return_413: bool = False,
     ) -> dict | None:
         data = raw if raw is not None else (
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -4273,7 +4512,7 @@ class ServerClient:
                     detail = {}
                 if isinstance(detail, dict):
                     return {"error": str(detail.get("error") or detail.get("detail") or f"エラー {exc.code}")}
-            if exc.code == 413:
+            if exc.code == 413 and return_413:
                 return {"too_large": True}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("サーバーに接続できません: %s", exc)
@@ -4341,16 +4580,22 @@ class ServerClient:
             error_body=True,
         )
 
-    def upload_screenshots(self, booking_id: int, data: bytes, count: int) -> bool:
+    def upload_screenshots(self, booking_id: int, data: bytes, count: int, append: bool = False) -> bool:
+        self.last_upload_too_large = False
+        query = f"count={count}&append=1" if append else f"count={count}"
         delay = 2.0
         for attempt in range(3):
             resp = self._request(
-                "POST", f"/api/agent/bookings/{booking_id}/screenshots?count={count}",
+                "POST", f"/api/agent/bookings/{booking_id}/screenshots?{query}",
                 raw=data, content_type="application/zip", timeout=300,
+                return_413=True,
             )
             if resp is not None:
                 # 大きすぎる (413) ときは、送り直しても同じなのでやめる
-                return not resp.get("too_large")
+                if resp.get("too_large"):
+                    self.last_upload_too_large = True
+                    return False
+                return True
             if attempt < 2:
                 time.sleep(delay)
                 delay *= 2

@@ -632,13 +632,18 @@ class FakeClient:
         return True
 
     upload_ok = True
+    last_upload_too_large = False
 
     def send_specs(self, specs):
         self.specs = specs
 
-    def upload_screenshots(self, booking_id, data, count):
+    def upload_screenshots(self, booking_id, data, count, append=False):
         self.uploads = getattr(self, "uploads", [])
+        self.upload_appends = getattr(self, "upload_appends", [])
         self.uploads.append((booking_id, data, count))
+        self.upload_appends.append(append)
+        if callable(self.upload_ok):
+            return self.upload_ok(booking_id, data, count, append)
         return self.upload_ok
 
     def report_problem(self, booking_id, message):
@@ -955,6 +960,7 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         (self.shots / "notes.txt").write_text("not an image")
         patches = [
             mock.patch.object(host_agent, "kill_processes", return_value=[]),
+            mock.patch.object(host_agent, "close_processes", return_value=([], False)),
             mock.patch.object(host_agent, "delete_registry_tree", return_value=[]),
             mock.patch.object(host_agent.time, "sleep"),
         ]
@@ -1024,34 +1030,190 @@ class ScreenshotDeliveryTest(unittest.TestCase):
         self.assertTrue((self.shots / "2026-10" / "VRChat_1.png").exists())
 
     def test_photos_after_session_end_are_not_collected(self):
-        self.assertEqual(host_agent.collect_screenshots(self.shots, time.time() - 600, time.time() - 300)[1], 0)
+        batches, _ = host_agent.collect_screenshot_batches(self.shots, time.time() - 600, time.time() - 300)
+        self.assertEqual(batches, [])
 
-    def test_oversized_set_skips_files_that_do_not_fit(self):
-        (self.shots / "2026-10" / "VRChat_big.png").write_bytes(b"x" * 100)
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=20)
-        self.assertEqual((count, len(warnings)), (2, 1))
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            self.assertNotIn("2026-10/VRChat_big.png", zf.namelist())
-        self.assertEqual(host_agent.collect_screenshots(self.shots, 0, max_bytes=1)[:2], (None, 0))
+    def test_splits_into_multiple_batches_within_zip_limit(self):
+        # 各ファイル約 200 バイト + zip ヘッダ約 120 バイト = 約 320 バイト/枚
+        for i in range(1, 5):
+            (self.shots / "2026-10" / f"VRChat_part_{i}.png").write_bytes(bytes([i]) * 200)
+        max_bytes = 500
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertGreaterEqual(len(batches), 3)
+        self.assertEqual(warnings, [])
+        all_files = {}
+        for data, count in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                self.assertEqual(len(zf.namelist()), count)
+                for name in zf.namelist():
+                    all_files[name] = zf.read(name)
+        expected = {
+            "2026-10/VRChat_1.png": b"png1",
+            "2026-10/VRChat_2.jpg": b"jpg2",
+            "2026-10/VRChat_part_1.png": bytes([1]) * 200,
+            "2026-10/VRChat_part_2.png": bytes([2]) * 200,
+            "2026-10/VRChat_part_3.png": bytes([3]) * 200,
+            "2026-10/VRChat_part_4.png": bytes([4]) * 200,
+        }
+        self.assertEqual(all_files, expected)
 
-    def test_413_is_not_retried(self):
+    def test_deliver_uploads_split_batches_with_append_flag(self):
+        for i in range(1, 4):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        self.assertGreaterEqual(len(client.uploads), 3)
+        self.assertEqual(client.upload_appends[0], False)
+        self.assertTrue(all(client.upload_appends[1:]))
+        sent_names = set()
+        for booking_id, data, count in client.uploads:
+            self.assertEqual(booking_id, 7)
+            self.assertLessEqual(len(data), 550)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                self.assertEqual(len(zf.namelist()), count)
+                sent_names.update(zf.namelist())
+        self.assertEqual(
+            sent_names,
+            {
+                "2026-10/VRChat_1.png",
+                "2026-10/VRChat_2.jpg",
+                "2026-10/VRChat_p1.png",
+                "2026-10/VRChat_p2.png",
+                "2026-10/VRChat_p3.png",
+            },
+        )
+        # 送信後は今回の写真をすべて PC から消す
+        for name in ("VRChat_1.png", "VRChat_2.jpg", "VRChat_p1.png", "VRChat_p2.png", "VRChat_p3.png"):
+            self.assertFalse((self.shots / "2026-10" / name).exists())
+
+    def test_single_oversized_real_png_is_recompressed_and_avoids_collision(self):
+        from PIL import Image
+
+        # 圧縮されていないランダム風 PNG (> 40 KB) と、同名の .jpg を同時に置く
+        big_png = self.shots / "2026-10" / "VRChat_big.png"
+        same_jpg = self.shots / "2026-10" / "VRChat_big.jpg"
+        same_jpg.write_bytes(b"existing-jpg")
+        rng_pixels = bytes((i * 73 + (i // 3) * 19) % 256 for i in range(256 * 256 * 3))
+        Image.frombytes("RGB", (256, 256), rng_pixels).save(big_png, format="PNG", compress_level=0)
+        self.assertGreater(big_png.stat().st_size, 150_000)
+
+        max_bytes = 40_000
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertTrue(batches)
+        self.assertTrue(any("再圧縮して送信しました" in w for w in warnings))
+        all_names = []
+        for data, _ in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                all_names.extend(zf.namelist())
+        # 既存の VRChat_big.jpg とは衝突せず _compressed.jpg として両方届く
+        self.assertIn("2026-10/VRChat_big.jpg", all_names)
+        self.assertIn("2026-10/VRChat_big_compressed.jpg", all_names)
+        self.assertIn("2026-10/VRChat_1.png", all_names)
+
+    def test_single_oversized_transparent_png_is_recompressed_as_webp(self):
+        from PIL import Image
+
+        alpha_png = self.shots / "2026-10" / "VRChat_alpha.png"
+        rgba = bytes(
+            c
+            for y in range(200) for x in range(200)
+            for c in (x % 256, y % 256, (x + y) % 256, 128 if (x + y) % 2 == 0 else 255)
+        )
+        Image.frombytes("RGBA", (200, 200), rgba).save(
+            alpha_png, format="PNG", compress_level=0
+        )
+        self.assertGreater(alpha_png.stat().st_size, 100_000)
+
+        max_bytes = 30_000
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=max_bytes)
+        self.assertTrue(any("再圧縮して送信しました" in w for w in warnings))
+        all_entries = {}
+        for data, _ in batches:
+            self.assertLessEqual(len(data), max_bytes)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for n in zf.namelist():
+                    all_entries[n] = zf.read(n)
+        self.assertIn("2026-10/VRChat_alpha.webp", all_entries)
+        with Image.open(io.BytesIO(all_entries["2026-10/VRChat_alpha.webp"])) as out_img:
+            self.assertEqual(out_img.mode, "RGBA")
+
+    def test_single_uncompressible_oversized_file_is_skipped_without_blocking_others(self):
+        # 画像として開けない上限超過ファイルはスキップして警告し、他の写真は送る
+        (self.shots / "2026-10" / "VRChat_corrupt.png").write_bytes(b"x" * 500)
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=350)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("送信しませんでした", warnings[0])
+        sent = []
+        for data, _ in batches:
+            self.assertLessEqual(len(data), 350)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                sent.extend(zf.namelist())
+        self.assertEqual(sorted(sent), ["2026-10/VRChat_1.png", "2026-10/VRChat_2.jpg"])
+        # 上限が zip 最小サイズすら下回るときは空を返す
+        empty_batches, empty_warnings = host_agent.collect_screenshot_batches(self.shots, 0, max_bytes=50)
+        self.assertEqual(empty_batches, [])
+        self.assertEqual(len(empty_warnings), 1)
+
+    def test_413_is_not_retried_and_only_upload_treats_413_as_too_large(self):
         client = host_agent.ServerClient("https://example.invalid", "t")
         error = urllib.error.HTTPError("u", 413, "too large", {}, None)
         with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=error) as urlopen:
-            self.assertFalse(client.upload_screenshots(7, b"zip", 1))
+            self.assertFalse(client.upload_screenshots(7, b"zip", 1, append=True))
         self.assertEqual(urlopen.call_count, 1)
+        self.assertTrue(client.last_upload_too_large)
+        req = urlopen.call_args[0][0]
+        self.assertTrue(req.full_url.endswith("/api/agent/bookings/7/screenshots?count=1&append=1"))
+
+        # finished() など他の API は 413 を成功扱いしない
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=error):
+            self.assertFalse(client.finished(7, {"clean": True}))
+
+    def test_413_stops_remaining_batches_and_warns(self):
+        for i in range(1, 4):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+
+        def fail_on_second(booking_id, data, count, append):
+            if append:
+                client.last_upload_too_large = True
+                return False
+            client.last_upload_too_large = False
+            return True
+
+        client.upload_ok = fail_on_second
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        # 2 回目で 413 になったので 3 回目以降は送らない
+        self.assertEqual(len(client.uploads), 2)
+        self.assertTrue(any("サーバーの容量上限" in w and "送信済み" in w for w in agent.warnings))
+
+    def test_transient_failure_still_attempts_subsequent_batches(self):
+        for i in range(1, 3):
+            (self.shots / "2026-10" / f"VRChat_p{i}.png").write_bytes(bytes([i]) * 300)
+        agent = self._agent()
+        client = FakeClient([])
+        # 1 回目だけ一時失敗 (last_upload_too_large=False)、2 回目以降は成功
+        client.upload_ok = lambda bid, data, count, append: append
+        agent.before_wipe = lambda: host_agent.deliver_screenshots(agent, client, 7, max_bytes=550)
+        agent.cleanup_session()
+        self.assertGreaterEqual(len(client.uploads), 2)
+        self.assertEqual(client.upload_appends[0], False)
+        self.assertTrue(all(client.upload_appends[1:]))
+        self.assertTrue(any("送信済み" in w for w in agent.warnings))
 
     def test_collect_zips_only_images(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0)
+        batches, warnings = host_agent.collect_screenshot_batches(self.shots, 0)
+        self.assertEqual(len(batches), 1)
+        data, count = batches[0]
         self.assertEqual(count, 2)
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             self.assertEqual(sorted(zf.namelist()), ["2026-10/VRChat_1.png", "2026-10/VRChat_2.jpg"])
         self.assertEqual(warnings, [])
-
-    def test_collect_respects_size_limit(self):
-        data, count, warnings = host_agent.collect_screenshots(self.shots, 0, max_bytes=5)
-        self.assertEqual(count, 1)
-        self.assertEqual(len(warnings), 1)
 
     def test_photos_are_sent_then_deleted(self):
         agent = self._agent()

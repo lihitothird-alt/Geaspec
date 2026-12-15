@@ -647,6 +647,8 @@ def test_screenshot_upload_rejects_non_images_and_other_hosts(setup, now, tmp_pa
     app, user, agent = finish_session(setup, now)
     assert agent.post("/api/agent/bookings/1/screenshots", content=b"not a zip").status_code == 400
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["evil.exe"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["../evil.png"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["/abs.png"])).status_code == 400
     assert list((tmp_path / "media" / "screenshots").iterdir()) == []
     assert TestClient(app).post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 401
 
@@ -660,6 +662,160 @@ def test_screenshot_upload_size_limit(tmp_path, now):
     agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
     assert agent.post("/api/agent/bookings/1/screenshots", content=make_zip(["a.png"])).status_code == 413
     assert list((tmp_path / "media" / "screenshots").iterdir()) == []
+
+
+def test_screenshots_append_merges_multiple_batches_and_is_idempotent(setup, now, tmp_path):
+    app, user, agent = finish_session(setup, now)
+    part1 = make_zip(["2026-10/VRChat_1.png", "2026-10/VRChat_2.png"])
+    part2 = make_zip(["2026-10/VRChat_3.jpg", "2026-10/VRChat_4.webp"])
+    part3 = make_zip(["2026-10/VRChat_5.png"])
+
+    r1 = agent.post("/api/agent/bookings/1/screenshots?count=2", content=part1)
+    assert r1.status_code == 200 and r1.json() == {"ok": True, "count": 2}
+    r2 = agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2)
+    assert r2.status_code == 200 and r2.json() == {"ok": True, "count": 4}
+    # 同じバッチの再送 (通信タイムアウト後のリトライ) でも重複追加しない
+    r2_retry = agent.post("/api/agent/bookings/1/screenshots?count=2&append=1", content=part2)
+    assert r2_retry.status_code == 200 and r2_retry.json() == {"ok": True, "count": 4}
+    r3 = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part3)
+    assert r3.status_code == 200 and r3.json() == {"ok": True, "count": 5}
+
+    # 中間ファイルは消され、最新の 1 ファイルだけが残る
+    files = list((tmp_path / "media" / "screenshots").iterdir())
+    assert len(files) == 1
+
+    agent.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
+    assert "スクリーンショット 5 枚をダウンロード" in user.get("/bookings/1").text
+
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        expected = [
+            "2026-10/VRChat_1.png",
+            "2026-10/VRChat_2.png",
+            "2026-10/VRChat_3.jpg",
+            "2026-10/VRChat_4.webp",
+            "2026-10/VRChat_5.png",
+        ]
+        assert zf.namelist() == expected
+        for name in expected:
+            assert zf.read(name) == b"\x89PNG fake " + name.encode()
+
+    # append=0 (既定) は従来どおり置き換える
+    r_replace = agent.post("/api/agent/bookings/1/screenshots?count=1", content=make_zip(["fresh.png"]))
+    assert r_replace.status_code == 200 and r_replace.json() == {"ok": True, "count": 1}
+    assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
+    with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
+        assert zf.namelist() == ["fresh.png"]
+
+
+def test_screenshots_append_without_existing_zip_creates_new(setup, now, tmp_path):
+    app, user, agent = finish_session(setup, now)
+    r = agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["only_part2.png"]))
+    assert r.status_code == 200 and r.json() == {"ok": True, "count": 1}
+    with zipfile.ZipFile(io.BytesIO(user.get("/bookings/1/screenshots").content)) as zf:
+        assert zf.namelist() == ["only_part2.png"]
+
+
+def test_screenshots_append_413_and_400_preserve_existing_zip(tmp_path, now):
+    app, _ = make_app(tmp_path, screenshot_max_mb=1)
+    token = admin_setup(TestClient(app))
+    user = TestClient(app)
+    signup(user, "u@example.com")
+    user.post("/slots/1/book")
+    agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
+
+    def make_sized_zip(name: str, payload: bytes) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(name, payload)
+        return buf.getvalue()
+
+    part1 = make_sized_zip("p1.png", b"a" * (600 * 1024))
+    part2 = make_sized_zip("p2.png", b"b" * (600 * 1024))  # 合計 1.2 MB > 1 MB
+
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1", content=part1).status_code == 200
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=part2).status_code == 413
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=make_zip(["bad.exe"])).status_code == 400
+    assert agent.post("/api/agent/bookings/1/screenshots?count=1&append=1", content=b"not a zip").status_code == 400
+
+    # 失敗しても一時ファイルは残らず、最初のバッチがそのままダウンロードできる
+    assert len(list((tmp_path / "media" / "screenshots").iterdir())) == 1
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        assert zf.namelist() == ["p1.png"]
+        assert zf.read("p1.png") == b"a" * (600 * 1024)
+
+
+def test_end_to_end_agent_deliver_splits_and_server_merges(setup, now, tmp_path):
+    pytest.importorskip("psutil")
+    PIL = pytest.importorskip("PIL.Image")
+    agent_dir = str(Path(__file__).resolve().parents[2] / "agent")
+    if agent_dir not in sys.path:
+        sys.path.insert(0, agent_dir)
+    import host_agent  # noqa: E402
+
+    app, user, agent_http = finish_session(setup, now)
+    shots = tmp_path / "Pictures" / "VRChat"
+    (shots / "2026-10").mkdir(parents=True)
+    # 通常の写真 3 枚 + 1 枚で上限を超える本物の PNG 1 枚
+    for i in range(1, 4):
+        (shots / "2026-10" / f"VRChat_{i}.png").write_bytes(bytes([i]) * 25_000)
+    big_png = shots / "2026-10" / "VRChat_8k.png"
+    pixels = bytes((i * 53 + (i // 3) * 17) % 256 for i in range(256 * 256 * 3))
+    PIL.frombytes("RGB", (256, 256), pixels).save(big_png, format="PNG", compress_level=0)
+    assert big_png.stat().st_size > 150_000
+
+    class BridgeClient:
+        def __init__(self):
+            self.calls = []
+            self.last_upload_too_large = False
+
+        def upload_screenshots(self, booking_id: int, data: bytes, count: int, append: bool = False) -> bool:
+            self.last_upload_too_large = False
+            assert len(data) <= 45_000
+            query = f"count={count}&append=1" if append else f"count={count}"
+            resp = agent_http.post(
+                f"/api/agent/bookings/{booking_id}/screenshots?{query}",
+                content=data,
+                headers={"Content-Type": "application/zip"},
+            )
+            self.calls.append((append, count, len(data), resp.status_code))
+            if resp.status_code == 413:
+                self.last_upload_too_large = True
+                return False
+            return resp.status_code == 200
+
+    cfg = host_agent.AgentConfig(duration_min=None, wipe_targets=[shots], screenshot_dir=shots)
+    agent = host_agent.HostAgent(cfg, home=tmp_path / "agent_home")
+    agent.photos_since = 0.0
+    bridge = BridgeClient()
+    host_agent.deliver_screenshots(agent, bridge, 1, max_bytes=45_000)
+
+    # 複数回に分けて送られ、初回 append=False、2 回目以降 append=True
+    assert len(bridge.calls) >= 3
+    assert bridge.calls[0][0] is False
+    assert all(call[0] is True for call in bridge.calls[1:])
+    assert all(call[3] == 200 for call in bridge.calls)
+
+    # サーバー側で 1 つの zip にまとまり、4 枚すべて借り手がダウンロードできる
+    agent_http.post("/api/agent/bookings/1/finished", json={"clean": True, "end_reason": "duration_elapsed"})
+    assert app.state.mailer.enabled is False  # 実際のメール送信は行わない
+    assert "スクリーンショット 4 枚をダウンロード" in user.get("/bookings/1").text
+    dl = user.get("/bookings/1/screenshots")
+    assert dl.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        names = set(zf.namelist())
+        assert names == {
+            "2026-10/VRChat_1.png",
+            "2026-10/VRChat_2.png",
+            "2026-10/VRChat_3.png",
+            "2026-10/VRChat_8k.jpg",
+        }
+        assert zf.read("2026-10/VRChat_1.png") == bytes([1]) * 25_000
+        assert zf.read("2026-10/VRChat_2.png") == bytes([2]) * 25_000
+        assert zf.read("2026-10/VRChat_3.png") == bytes([3]) * 25_000
 
 
 def test_site_password_gates_every_page_but_machines(tmp_path, now, monkeypatch):
