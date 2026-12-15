@@ -3942,6 +3942,9 @@ _ZIP_MAX_ENTRIES_NO_ZIP64 = 65534
 UNSENT_PHOTOS_FILE = "unsent_photos.json"
 UNSENT_PHOTO_RETENTION_DAYS = 7
 PENDING_FINISHED_FILE = "pending_finished.json"
+PENDING_FINISHED_TTL_DAYS = 7
+PENDING_FINISHED_BACKOFF_INITIAL_SEC = 30.0
+PENDING_FINISHED_BACKOFF_MAX_SEC = 3600.0
 
 
 def _write_json_atomic(path: Path, payload) -> None:
@@ -4126,6 +4129,30 @@ def unsent_photos_summary(home: Path, now: float | None = None) -> dict:
     }
 
 
+def _normalize_server_url(url: str) -> str:
+    """比較用にサーバー URL を正規化する (トークンや認証情報は含めない)。"""
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parts = urllib.parse.urlsplit(raw)
+    if not parts.scheme or not parts.netloc:
+        return ""
+    host = (parts.hostname or "").lower()
+    if not host:
+        return ""
+    try:
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return ""
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme.lower()}://{host}{port}{path}"
+
+
+def _pending_finished_backoff(retry_count: int) -> float:
+    exp = max(0, retry_count - 1)
+    return min(PENDING_FINISHED_BACKOFF_MAX_SEC, PENDING_FINISHED_BACKOFF_INITIAL_SEC * (2 ** exp))
+
+
 def load_pending_finished(home: Path) -> list[dict]:
     path = home / PENDING_FINISHED_FILE
     try:
@@ -4143,47 +4170,121 @@ def load_pending_finished(home: Path) -> list[dict]:
     ]
 
 
-def save_pending_finished(home: Path, booking_id: int, report: dict) -> None:
-    entries = [e for e in load_pending_finished(home) if e.get("booking_id") != booking_id]
-    entries.append({"booking_id": int(booking_id), "report": report, "saved_at": time.time()})
-    try:
-        _write_json_atomic(home / PENDING_FINISHED_FILE, entries)
-    except OSError as exc:
-        log.warning("未達の終了報告を保存できません: booking=%s: %s", booking_id, exc)
-
-
-def remove_pending_finished(home: Path, booking_id: int) -> None:
+def _save_pending_finished_entries(home: Path, entries: list[dict]) -> None:
     path = home / PENDING_FINISHED_FILE
-    if not path.exists():
-        return
-    entries = [e for e in load_pending_finished(home) if e.get("booking_id") != booking_id]
     if not entries:
         path.unlink(missing_ok=True)
         return
     try:
         _write_json_atomic(path, entries)
     except OSError as exc:
-        log.warning("未達の終了報告を更新できません: %s", exc)
+        log.warning("未達の終了報告を保存できません: %s", exc)
+
+
+def save_pending_finished(
+    home: Path,
+    booking_id: int,
+    report: dict,
+    server_url: str = "",
+    now: float | None = None,
+) -> None:
+    normalized = _normalize_server_url(server_url)
+    if not normalized:
+        log.warning("サーバー URL が不明なため終了報告を保留しません: booking=%s", booking_id)
+        return
+    ts = time.time() if now is None else now
+    entries = [
+        e for e in load_pending_finished(home)
+        if not (e.get("booking_id") == booking_id and _normalize_server_url(e.get("server_url", "")) == normalized)
+    ]
+    entries.append({
+        "booking_id": int(booking_id),
+        "server_url": normalized,
+        "report": report,
+        "saved_at": ts,
+        "retry_count": 0,
+        "next_retry_at": ts,
+    })
+    _save_pending_finished_entries(home, entries)
+
+
+def remove_pending_finished(home: Path, booking_id: int, server_url: str = "") -> None:
+    path = home / PENDING_FINISHED_FILE
+    if not path.exists():
+        return
+    normalized = _normalize_server_url(server_url)
+    entries = [
+        e for e in load_pending_finished(home)
+        if not (
+            e.get("booking_id") == booking_id
+            and (not normalized or _normalize_server_url(e.get("server_url", "")) == normalized)
+        )
+    ]
+    _save_pending_finished_entries(home, entries)
 
 
 def send_or_queue_finished(client: "ServerClient", home: Path, booking_id: int, report: dict) -> bool:
-    """終了報告を送り、届かなければ再送キューに保存する (再起動や非常停止のあとも再送するため)。"""
+    """終了報告を送り、一時的な失敗なら再送キューに保存する (再起動や非常停止のあとも再送するため)。"""
+    server_url = _normalize_server_url(getattr(client, "base_url", ""))
     if client.finished(booking_id, report):
-        remove_pending_finished(home, booking_id)
+        remove_pending_finished(home, booking_id, server_url)
         return True
-    save_pending_finished(home, booking_id, report)
+    perm_code = getattr(client, "last_finished_permanent_error", None)
+    if perm_code is not None:
+        remove_pending_finished(home, booking_id, server_url)
+        log.warning(
+            "終了報告が回復しないエラー (%s) のため再送キューに入れません: booking=%s",
+            perm_code, booking_id,
+        )
+        return False
+    save_pending_finished(home, booking_id, report, server_url=server_url)
     log.warning("終了報告を保留しました (再接続時に再送します): booking=%s", booking_id)
     return False
 
 
-def flush_pending_finished(client: "ServerClient", home: Path) -> int:
-    """保留中の /finished をサーバーへ送り直す。送れた件数を返す。"""
+def flush_pending_finished(client: "ServerClient", home: Path, now: float | None = None) -> int:
+    """保留中の /finished を、現在接続中のサーバーと一致するものだけ送り直す。送れた件数を返す。"""
     entries = load_pending_finished(home)
     if not entries:
         return 0
+    current_url = _normalize_server_url(getattr(client, "base_url", ""))
+    ts = time.time() if now is None else now
+    ttl_sec = PENDING_FINISHED_TTL_DAYS * 86400
     sent = 0
-    for entry in entries:
+    changed = False
+    remaining: list[dict] = []
+    transient_failed = False
+
+    for idx, entry in enumerate(entries):
         booking_id = int(entry["booking_id"])
+        entry_url = _normalize_server_url(entry.get("server_url", ""))
+        # URL のない古い記録は別サーバーへ誤送信する恐れがあるため送らず破棄する
+        if not entry_url:
+            log.warning("サーバー URL のない古い終了報告記録は誤送信防止のため破棄します: booking=%s", booking_id)
+            changed = True
+            continue
+        try:
+            saved_at = float(entry.get("saved_at", 0.0))
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        if saved_at <= 0.0 or ts - saved_at >= ttl_sec:
+            log.warning(
+                "保留していた終了報告が期限 (%d 日) を過ぎたため破棄します: booking=%s",
+                PENDING_FINISHED_TTL_DAYS, booking_id,
+            )
+            changed = True
+            continue
+        if not current_url or entry_url != current_url:
+            remaining.append(entry)
+            continue
+        try:
+            next_retry_at = float(entry.get("next_retry_at", 0.0))
+        except (TypeError, ValueError):
+            next_retry_at = 0.0
+        if transient_failed or ts < next_retry_at:
+            remaining.append(entry)
+            continue
+
         report = entry["report"]
         try:
             ok = (
@@ -4192,11 +4293,35 @@ def flush_pending_finished(client: "ServerClient", home: Path) -> int:
                 else client.finished(booking_id, report)
             )
         except AuthError:
+            # 変更済み分だけ先に反映してから認証エラーを伝える
+            remaining.append(entry)
+            remaining.extend(entries[idx + 1:])
+            if changed:
+                _save_pending_finished_entries(home, remaining)
             raise
         if ok:
-            remove_pending_finished(home, booking_id)
             sent += 1
+            changed = True
             log.info("保留していた終了報告を送信しました: booking=%s", booking_id)
+            continue
+        perm_code = getattr(client, "last_finished_permanent_error", None)
+        if perm_code is not None:
+            changed = True
+            log.warning(
+                "保留していた終了報告が回復しないエラー (%s) のため再送をやめます: booking=%s",
+                perm_code, booking_id,
+            )
+            continue
+        # 通信エラー・5xx は間隔を延ばしながら再送を続け、この回の連続タイムアウトは防ぐ
+        retry_count = int(entry.get("retry_count", 0)) + 1
+        delay = _pending_finished_backoff(retry_count)
+        updated = {**entry, "retry_count": retry_count, "next_retry_at": ts + delay}
+        remaining.append(updated)
+        changed = True
+        transient_failed = True
+
+    if changed:
+        _save_pending_finished_entries(home, remaining)
     return sent
 
 
@@ -4849,11 +4974,12 @@ class ServerClient:
         self.last_upload_too_large = False
         self.last_upload_append_supported = False
         self.last_upload_append_rejected = False
+        self.last_finished_permanent_error: int | None = None
 
     def _request(
         self, method: str, path: str, body: dict | None = None,
         raw: bytes | None = None, content_type: str = "application/json", timeout: float | None = None,
-        error_body: bool = False, return_413: bool = False, return_404: bool = False,
+        error_body: bool = False, return_413: bool = False, return_4xx: bool = False,
     ) -> dict | None:
         data = raw if raw is not None else (
             json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -4885,8 +5011,8 @@ class ServerClient:
                     return {"error": str(detail.get("error") or detail.get("detail") or f"エラー {exc.code}")}
             if exc.code == 413 and return_413:
                 return {"too_large": True}
-            if exc.code == 404 and return_404:
-                return {"not_found": True}
+            if return_4xx and 400 <= exc.code < 500 and exc.code not in (408, 429):
+                return {"permanent_error": exc.code}
         except (urllib.error.URLError, OSError, ValueError) as exc:
             log.warning("サーバーに接続できません: %s", exc)
         return None
@@ -4990,17 +5116,21 @@ class ServerClient:
         return False
 
     def finished(self, booking_id: int, report: dict, attempts: int = 4) -> bool:
+        self.last_finished_permanent_error = None
         delay = 2.0
         for attempt in range(max(1, attempts)):
             resp = self._request(
                 "POST",
                 f"/api/agent/bookings/{booking_id}/finished",
                 report,
-                return_404=True,
+                return_4xx=True,
             )
             if resp is not None:
-                if resp.get("not_found"):
-                    log.warning("終了報告の対象予約が見つからないため再送を打ち切ります: booking=%s", booking_id)
+                if resp.get("permanent_error"):
+                    code = int(resp["permanent_error"])
+                    self.last_finished_permanent_error = code
+                    log.warning("終了報告は再送しても回復しないエラー (%s) のため打ち切ります: booking=%s", code, booking_id)
+                    return False
                 return True
             if attempt < attempts - 1:
                 time.sleep(delay)
@@ -5266,10 +5396,8 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
         threading.Thread(target=ai_worker, args=(client, stop, cfg.ai_model),
                          name="ai-worker", daemon=True).start()
     try:
-        flush_pending_finished(client, home)
         while not stop.is_set():
             purge_expired_unsent_photos(home, dry_run=cfg.dry_run)
-            flush_pending_finished(client, home)
             job = client.poll()
             STATUS.last_poll_at = dt.datetime.now()
             STATUS.state = "unreachable" if job is None else "idle"
@@ -5290,6 +5418,9 @@ def serve(cfg: AgentConfig, client: ServerClient, home: Path, poll_interval: flo
                     log.info("Ctrl+C または非常停止により、サーバーモードを終了します")
                     return 0
                 continue  # 終わったらすぐ次を確認する
+            # 次の貸し出し確認 (poll) を遅らせないよう、待機中にのみ保留中の終了報告を送り直す
+            if job is not None:
+                flush_pending_finished(client, home)
             stop.wait(poll_interval)
     except AuthError as exc:
         log.error("%s", exc)

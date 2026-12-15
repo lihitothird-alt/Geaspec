@@ -698,3 +698,26 @@ class VdHandoffTest(unittest.TestCase):
         self.assertEqual(c.unsent_photos_notice(now=now_ts + 7 * 86400 + 60), "")
         self.assertFalse(p1.exists())
         self.assertFalse(p2.exists())
+
+    def test_retry_pending_finished_stops_on_401_until_relogin(self):
+        c = self.controller()
+        h.save_pending_finished(c.home, 88, {"clean": True}, server_url=c.server)
+
+        with mock.patch.object(h, "flush_pending_finished", side_effect=h.AuthError("invalid token")) as flush:
+            c.retry_pending_finished_if_needed(min_interval=0.0)
+            self.assertIsNotNone(c._pending_finished_thread)
+            c._pending_finished_thread.join(timeout=5.0)
+            self.assertEqual(flush.call_count, 1)
+            self.assertEqual(h.STATUS.state, "auth_error")
+
+            # 401 のあとはログインし直すまで 30 秒ごとの再送を止める
+            c.retry_pending_finished_if_needed(min_interval=0.0)
+            self.assertEqual(flush.call_count, 1)
+
+        # 新しいトークンを保存 (再ログイン相当) すると再送が再開する
+        self.assertIsNone(c.save_settings(c.server, "pcvr_fresh_token_123", ""))
+        self.assertNotEqual(h.STATUS.state, "auth_error")
+        with mock.patch.object(h, "flush_pending_finished", return_value=1) as flush_ok:
+            c.retry_pending_finished_if_needed(min_interval=0.0)
+            c._pending_finished_thread.join(timeout=5.0)
+            self.assertEqual(flush_ok.call_count, 1)

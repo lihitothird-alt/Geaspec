@@ -1408,19 +1408,22 @@ class ScreenshotDeliveryTest(unittest.TestCase):
     def test_failed_finished_is_persisted_and_flushed_after_restart_and_emergency(self):
         home = self.root / "agent_home"
         failing_client = FakeClient([])
+        failing_client.base_url = "https://example.invalid"
         failing_client.finished = mock.Mock(return_value=False)
         report = {"session_id": "booking-9", "clean": True, "end_reason": "lender_emergency_stop"}
         self.assertFalse(host_agent.send_or_queue_finished(failing_client, home, 9, report))
         self.assertTrue((home / host_agent.PENDING_FINISHED_FILE).exists())
 
-        # 再起動後 (serve 起動時) にサーバーが復旧していれば保留分が自動で届く
+        # 再起動後 (serve 起動時) にサーバーが復旧していれば poll() のあとに 1 回だけ自動で届く
         stop = threading.Event()
+        events: list[str] = []
         delivered: list[tuple[int, dict]] = []
 
         class RecoveredClient:
             base_url = "https://example.invalid"
 
             def poll(self):
+                events.append("poll")
                 stop.set()
                 return {"action": "none"}
 
@@ -1428,6 +1431,7 @@ class ScreenshotDeliveryTest(unittest.TestCase):
                 pass
 
             def finished(self, booking_id, rep):
+                events.append("finished")
                 delivered.append((booking_id, rep))
                 return True
 
@@ -1437,7 +1441,117 @@ class ScreenshotDeliveryTest(unittest.TestCase):
             host_agent.serve(cfg, RecoveredClient(), home, poll_interval=0.01, stop=stop)
 
         self.assertEqual(delivered, [(9, report)])
+        self.assertEqual(events, ["poll", "finished"])
         self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_pending_finished_matches_server_url_drops_urlless_and_stores_no_token(self):
+        home = self.root / "agent_pending_url"
+        secret_token = "pcvr_super_secret_token_999"
+        prod_client = host_agent.ServerClient("https://prod.example/", secret_token)
+        report = {"session_id": "booking-3", "clean": True}
+
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")):
+            self.assertFalse(host_agent.send_or_queue_finished(prod_client, home, 3, report))
+
+        raw_text = (home / host_agent.PENDING_FINISHED_FILE).read_text(encoding="utf-8")
+        self.assertNotIn(secret_token, raw_text)
+        entries = host_agent.load_pending_finished(home)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["server_url"], "https://prod.example")
+
+        # URL のない古い形式の記録も混ぜる
+        entries.append({"booking_id": 1, "report": {"old": True}, "saved_at": time.time()})
+        (home / host_agent.PENDING_FINISHED_FILE).write_text(host_agent.json.dumps(entries), encoding="utf-8")
+
+        # 別サーバーへ接続している間は 1 件も送らず、URL なしの古い記録は誤送信防止のため破棄する
+        staging_client = host_agent.ServerClient("https://staging.example", "pcvr_other")
+        with mock.patch.object(host_agent.urllib.request, "urlopen") as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(staging_client, home), 0)
+        urlopen.assert_not_called()
+        remaining = host_agent.load_pending_finished(home)
+        self.assertEqual([(e["booking_id"], e["server_url"]) for e in remaining], [(3, "https://prod.example")])
+
+        # 同じサーバー (大文字・末尾スラッシュ違い) に戻したら届く
+        class FakeResp:
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        prod_again = host_agent.ServerClient("https://PROD.EXAMPLE/", secret_token)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", return_value=FakeResp()) as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(prod_again, home), 1)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_pending_finished_drops_permanent_4xx_backs_off_5xx_and_expires_after_7_days(self):
+        home = self.root / "agent_pending_retry"
+        client = host_agent.ServerClient("https://prod.example", "pcvr_tok")
+        base_now = 1_700_000_000.0
+
+        # send_or_queue_finished は回復しない 4xx (409 等) をキューに入れない
+        err409 = urllib.error.HTTPError("u", 409, "conflict", {}, None)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err409) as urlopen:
+            self.assertFalse(host_agent.send_or_queue_finished(client, home, 10, {"clean": True}))
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+        # キューに入っている記録が 400 / 403 / 422 になったら破棄される
+        for code, bid in ((400, 11), (403, 12), (422, 13)):
+            host_agent.save_pending_finished(home, bid, {"clean": True}, "https://prod.example", now=base_now)
+            err = urllib.error.HTTPError("u", code, "client error", {}, None)
+            with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err):
+                self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now), 0)
+            self.assertEqual(host_agent.load_pending_finished(home), [])
+
+        # 503 は指数バックオフで間隔を延ばし、待機中は送信せず、7 日で期限切れ破棄される
+        host_agent.save_pending_finished(home, 20, {"clean": True}, "https://prod.example", now=base_now)
+        err503 = urllib.error.HTTPError("u", 503, "busy", {}, None)
+        with mock.patch.object(host_agent.urllib.request, "urlopen", side_effect=err503) as urlopen:
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now), 0)
+            self.assertEqual(urlopen.call_count, 1)
+            # 10 秒後はバックオフ (30 秒) 内なので送らない
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 10), 0)
+            self.assertEqual(urlopen.call_count, 1)
+            # 31 秒後に 2 回目を試み、次は 60 秒待つ
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 31), 0)
+            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 80), 0)
+            self.assertEqual(urlopen.call_count, 2)
+            # 7 日過ぎたら送らずに破棄する
+            self.assertEqual(host_agent.flush_pending_finished(client, home, now=base_now + 7 * 86400 + 1), 0)
+            self.assertEqual(urlopen.call_count, 2)
+        self.assertFalse((home / host_agent.PENDING_FINISHED_FILE).exists())
+
+    def test_serve_does_not_delay_poll_or_flush_when_offline(self):
+        home = self.root / "agent_poll_order"
+        host_agent.save_pending_finished(home, 30, {"clean": True}, "https://example.invalid")
+        stop = threading.Event()
+        calls: list[str] = []
+
+        class OfflineClient:
+            base_url = "https://example.invalid"
+
+            def poll(self):
+                calls.append("poll")
+                stop.set()
+                return None  # サーバー未達
+
+            def finished(self, booking_id, rep):
+                calls.append("finished")
+                return False
+
+        cfg = AgentConfig(duration_min=None, dry_run=True)
+        with mock.patch.object(host_agent, "install_console_handler"), \
+             mock.patch.object(host_agent, "recover_lockdown", return_value=[]):
+            host_agent.serve(cfg, OfflineClient(), home, poll_interval=0.01, stop=stop)
+
+        # オフライン時は poll() だけ行い、タイムアウトする finished 再送で遅延させない
+        self.assertEqual(calls, ["poll"])
 
     def test_unsent_photos_do_not_mix_into_next_session_and_expire_after_7_days_safely(self):
         lender_photo = self.shots / "2026-10" / "VRChat_lender.png"

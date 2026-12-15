@@ -731,6 +731,7 @@ class AgentController:
         self._ac_sleep_seconds: int | None = None
         self._pending_finished_checked_at = -1e9
         self._pending_finished_thread: threading.Thread | None = None
+        self._pending_finished_auth_failed = False
         self.reload()
 
     def close(self) -> None:
@@ -854,6 +855,9 @@ class AgentController:
                 data.pop("launch_first", None)
         h.save_config_file(self.config_path, data)
         self.reload()
+        self._pending_finished_auth_failed = False
+        if h.STATUS.state == "auth_error":
+            h.STATUS.state = "stopped"
         return None
 
     def login(self, email: str, password: str, server: str = "") -> tuple[str, bool]:
@@ -880,6 +884,9 @@ class AgentController:
             data.pop("server", None)
         h.save_config_file(self.config_path, data)
         self.reload()
+        self._pending_finished_auth_failed = False
+        if h.STATUS.state == "auth_error":
+            h.STATUS.state = "stopped"
         h.STATUS.host_state = "pending" if result.get("pending") else "ok"
         return str(result.get("host") or "この PC"), bool(result.get("pending"))
 
@@ -1151,8 +1158,13 @@ class AgentController:
         )
 
     def retry_pending_finished_if_needed(self, min_interval: float = 30.0) -> None:
-        """非常停止などで待機が止まっている間も、未達の終了報告だけ裏で再送する。"""
+        """非常停止などで待機が止まっている間も、未達の終了報告だけ裏で再送する。
+
+        認証エラー (401) が起きたらログインし直すまで再送を止める。
+        """
         if self.running() or self.needs_setup():
+            return
+        if self._pending_finished_auth_failed or h.STATUS.state == "auth_error":
             return
         if not (self.home / h.PENDING_FINISHED_FILE).exists():
             return
@@ -1167,6 +1179,10 @@ class AgentController:
         def run() -> None:
             try:
                 h.flush_pending_finished(client, self.home)
+            except h.AuthError as exc:
+                h.log.error("保留中の終了報告で認証エラーのため、ログインし直すまで再送を止めます: %s", exc)
+                self._pending_finished_auth_failed = True
+                h.STATUS.state = "auth_error"
             except Exception:  # noqa: BLE001 - 次回また試す
                 pass
 
